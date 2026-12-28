@@ -4,20 +4,72 @@ on:
     branches: [free-test]
 permissions:
   contents: read
+env:
+  BUILD: b13753
 
 jobs:
-  apple:
-    runs-on: xcode-27
-    timeout-minutes: 15
+  mac:
+    runs-on: macos-26
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: qwen3.5-2b, repo: unsloth/Qwen3.5-2B-GGUF, file: Qwen3.5-2B-Q4_K_M.gguf }
+          - { name: qwen3.5-4b, repo: unsloth/Qwen3.5-4B-GGUF, file: Qwen3.5-4B-Q4_0.gguf }
+          - { name: gemma4-e2b, repo: unsloth/gemma-4-E2B-it-qat-mobile-GGUF, file: gemma-4-E2B-it-qat-UD-Q2_K_XL.gguf }
+          - { name: lfm2.5-2.6b, repo: LiquidAI/LFM2.5-2.6B-GGUF, file: LFM2.5-2.6B-QAD-Q4_0.gguf }
+          - { name: granite4.2-3b, repo: ibm-granite/granite-4.2-3b-GGUF, file: granite-4.2-3b-Q4_K_M.gguf }
+          - { name: llama2-7b, repo: TheBloke/Llama-2-7B-GGUF, file: llama-2-7b.Q4_0.gguf, only: speed }
     steps:
       - uses: actions/checkout@v4
-      - name: This machine
+      - name: Get llama.cpp and the model
         run: |
-          sw_vers; sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; df -h /
-          system_profiler SPDisplaysDataType | head -20
-          ls -l /usr/bin/fm && (/usr/bin/fm --help; /usr/bin/fm models; /usr/bin/fm license --status) || true
-      - name: Apple's own model
+          mkdir -p llama && curl -sL "https://github.com/ggml-org/llama.cpp/releases/download/$BUILD/llama-$BUILD-bin-macos-arm64.tar.gz" | tar xz --strip-components 1 -C llama
+          curl -sL -o model.gguf "https://huggingface.co/${{ matrix.repo }}/resolve/main/${{ matrix.file }}"
+          ls -l model.gguf; du -sh llama; sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+      - name: Speed, graphics then processor
         run: |
-          swiftc -O -parse-as-library apple.swift -o apple 2>/dev/null || swiftc -O apple.swift -o apple
-          ls -l apple; codesign -dv apple || true
-          echo '{"id":"hello","system":"Reply with one JSON object.","text":"Open the Mail app"}' | ./apple || echo "ended with $?"
+          llama/llama-bench -m model.gguf -p 512 -n 64 -r 2 -ngl 99 || echo "graphics failed"
+          llama/llama-bench -m model.gguf -p 512 -n 64 -r 2 -ngl 0 -t 3 || echo "processor failed"
+      - name: The forty requests
+        if: matrix.only != 'speed'
+        run: |
+          llama/llama-server -m model.gguf -ngl 99 -c 4096 -np 1 --jinja --reasoning-budget 0 --port 8080 > server.txt 2>&1 &
+          for i in $(seq 90); do curl -sf localhost:8080/health > /dev/null && break; sleep 1; done
+          python3 bench.py ${{ matrix.name }} short || tail -40 server.txt
+          footprint $(pgrep llama-server) | head -5 || true
+          python3 bench.py ${{ matrix.name }} full || tail -40 server.txt
+          grep -i "metal\|gpu name\|buffer size" server.txt | head -20
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.only != 'speed'
+        with: { name: "${{ matrix.name }}", path: results }
+
+  # The open models that free online services run, squeezed onto a plain machine. Slow, so only their answers count, not their speed.
+  online:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+        model:
+          - { name: gemma4-26b, repo: unsloth/gemma-4-26B-A4B-it-GGUF, file: gemma-4-26B-A4B-it-UD-Q3_K_XL.gguf }
+          - { name: qwen3.8-27b, repo: unsloth/Qwen3.8-27B-GGUF, file: Qwen3.8-27B-UD-Q3_K_XL.gguf }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get llama.cpp and the model
+        run: |
+          mkdir -p llama && curl -sL "https://github.com/ggml-org/llama.cpp/releases/download/$BUILD/llama-$BUILD-bin-ubuntu-arm64.tar.gz" | tar xz --strip-components 1 -C llama
+          df -h . ; free -m; nproc
+          curl -sL -o model.gguf "https://huggingface.co/${{ matrix.model.repo }}/resolve/main/${{ matrix.model.file }}"
+          ls -l model.gguf
+      - name: Ten of the forty requests
+        run: |
+          llama/llama-server -m model.gguf -c 4096 -np 1 -t 4 --jinja --reasoning-budget 0 --port 8080 > server.txt 2>&1 &
+          for i in $(seq 300); do curl -sf localhost:8080/health > /dev/null && break; sleep 1; done
+          python3 bench.py ${{ matrix.model.name }} full ${{ matrix.part }}/4 no-grammar || tail -40 server.txt
+          free -m
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "${{ matrix.model.name }}-${{ matrix.part }}", path: results }

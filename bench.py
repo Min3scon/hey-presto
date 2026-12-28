@@ -1,0 +1,47 @@
+"""Puts the forty requests to a model on this computer and marks the first action.
+  bench.py NAME full|short [part/parts] [no-grammar]     needs llama-server on port 8080. Adds to results/NAME.jsonl"""
+import json, os, statistics as st, sys, time, urllib.request
+import cases
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+URL = os.environ.get("BENCH_URL", "http://127.0.0.1:8080/v1/chat/completions")
+GRAMMAR = r'''
+root ::= "{\"do\":" act "}"
+act ::= "\"open\",\"app\":" str | "\"url\",\"url\":" str | "\"play\"," ("\"search\":" | "\"channel\":") str | "\"focus\",\"window\":" str | "\"click\",\"id\":" id | "\"click\",\"name\":" str | "\"click\",\"x\":" num ",\"y\":" num | "\"type\",\"text\":" str (",\"enter\":true")? (",\"id\":" id)? | "\"key\",\"keys\":" str | "\"scroll\",\"by\":" "-"? num | "\"close\",\"id\":" id | "\"close\",\"window\":" str | "\"volume\",\"to\":" num | "\"look\"" | "\"ask\",\"text\":" str | "\"done\",\"say\":" str | "\"ignore\""
+id ::= "\"e" [0-9]{1,3} "\""
+num ::= [0-9]{1,4}
+str ::= "\"" ([^"\\\x00-\x1F] | "\\" ["\\/nt]){1,240} "\""
+'''
+
+def ask(system, text, grammar):
+    body = {"model": "m", "stream": True, "temperature": 0, "max_tokens": 160, "stop": ["\n"], "cache_prompt": True, "timings_per_token": True, "chat_template_kwargs": {"enable_thinking": False},
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": text}]}
+    if grammar: body["grammar"] = GRAMMAR
+    t, said, act, tm = time.time(), "", None, {}
+    with urllib.request.urlopen(urllib.request.Request(URL, json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=900) as r:
+        for l in r:
+            if not l.startswith(b"data: {"): continue
+            v = json.loads(l[6:]); tm = v.get("timings") or tm
+            if v.get("choices"): said += v["choices"][0].get("delta", {}).get("content") or ""
+            if act is None and "}" in said: act = time.time() - t
+    try: a = json.loads(said[said.index("{"):said.rindex("}") + 1])
+    except ValueError: a = None
+    return said, a, act or time.time() - t, tm
+
+def main():
+    name, which = sys.argv[1:3]; rest = sys.argv[3:]
+    part, parts = map(int, next((r for r in rest if "/" in r), "1/1").split("/")); grammar = "no-grammar" not in rest
+    system = open(os.path.join(HERE, which + ".txt"), encoding="utf-8").read()
+    os.makedirs(os.path.join(HERE, "results"), exist_ok=True); out = open(os.path.join(HERE, "results", f"{name}-{which}-{part}.jsonl"), "w", encoding="utf-8")
+    t = time.time(); ask(system, "Warm-up. Nothing on screen.\n\nUSER SAID: hello", grammar); print(f"{name} {which}: reading the instructions the first time took {time.time() - t:.1f} s", flush=True)
+    got = []
+    for i, case in enumerate(cases.CASES):
+        if i % parts != part - 1: continue
+        said, a, act, tm = ask(system, cases.describe(case[0], case[1]), grammar)
+        r = dict(name=name, prompt=which, case=i, screen=case[0], ask=case[1], said=said, right=cases.right(case, a), act=round(act, 2), read=tm.get("prompt_n"), read_speed=round(tm.get("prompt_per_second") or 0, 1), write_speed=round(tm.get("predicted_per_second") or 0, 1), wrote=tm.get("predicted_n"))
+        got.append(r); out.write(json.dumps(r) + "\n"); out.flush()
+        print(f"{'ok   ' if r['right'] else 'WRONG'} {r['act']:6.2f}s read {r['read']} at {r['read_speed']}/s wrote {r['wrote']} at {r['write_speed']}/s | {case[1]} -> {said[:150]}", flush=True)
+    a = [r["act"] for r in got]
+    print(f"TOTAL {name} {which}: right {sum(r['right'] for r in got)}/{len(got)}  first action median {st.median(a):.2f} s, slowest {max(a):.2f} s  new tokens read, median {st.median(r['read'] or 0 for r in got)}", flush=True)
+
+if __name__ == "__main__": main()
