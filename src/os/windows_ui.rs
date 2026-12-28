@@ -16,7 +16,8 @@ const POINT: u32 = WM_APP + 2;
 const SHIELD: u32 = WM_APP + 3;
 
 pub struct Hooks {
-    pub paint: Box<dyn Fn(f32) -> Painted>,
+    /// Given the scale and the height of the screen.
+    pub paint: Box<dyn Fn(f32, f32) -> Painted>,
     pub click: Box<dyn Fn(Hit)>,
     /// Middle and top of the bar, kept between runs.
     pub place: Box<dyn Fn(Option<Pt>) -> Option<Pt>>,
@@ -63,9 +64,13 @@ fn show(h: HWND, pix: &tiny_skia::Pixmap, x: i32, y: i32) {
 use windows::Win32::Foundation::POINT as POINT_;
 
 fn redraw(h: HWND, s: &mut State) {
-    let p = (s.hooks.paint)(s.scale);
+    let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe { let _ = GetMonitorInfoW(MonitorFromPoint(POINT_ { x: s.at[0], y: s.at[1] + 10 }, MONITOR_DEFAULTTONEAREST), &mut m); }
+    let r = m.rcWork;
+    let p = (s.hooks.paint)(s.scale, (r.bottom - r.top) as f32);
     s.hits = p.hits;
-    show(h, &p.pix, s.at[0] - p.pix.width() as i32 / 2, s.at[1]);
+    let (w, ht) = (p.pix.width() as i32, p.pix.height() as i32);
+    show(h, &p.pix, (s.at[0] - w / 2).min(r.right - w).max(r.left), s.at[1].min(r.bottom - ht).max(r.top));
 }
 
 unsafe extern "system" fn bar(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {

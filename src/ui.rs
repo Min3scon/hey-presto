@@ -150,8 +150,10 @@ fn power(p: &mut Pen, cx: f32, cy: f32, r: f32, c: [u8; 3]) {
 
 pub const PANEL: f32 = 600.0;
 
-/// `k` is how many real pixels one design pixel takes on this screen.
-pub fn paint_all(u: &Ui, k: f32) -> Painted {
+const ROW: f32 = 44.0;
+
+/// `k` is how many real pixels one design pixel takes on this screen, and `room` is how many the screen is high.
+pub fn paint_all(u: &Ui, k: f32, room: f32) -> Painted {
     let k = k * u.size;
     let big = 27.0;
     let calm = u.mode == Mode::Idle;
@@ -171,9 +173,11 @@ pub fn paint_all(u: &Ui, k: f32) -> Painted {
     let bar_h = 64.0 + (lines.len() as f32 - 1.0) * 33.0;
     let bar_w = (66.0 + tw + note_w + extra + 58.0).max(196.0);
     let rows = u.rows.len() as f32;
-    let panel_h = 76.0 + rows * 54.0 + 26.0 + 3.0 * 54.0 + 78.0;
+    let panel_h = 76.0 + rows * ROW + 26.0 + 3.0 * ROW + 70.0;
     let w = if u.panel { bar_w.max(PANEL) } else { bar_w } + 24.0;
     let h = bar_h + 24.0 + if u.panel { panel_h + 10.0 } else { 0.0 };
+    // The settings shrink to fit a small screen, so Quit is always in reach.
+    let k = if u.panel { k.min(room / h) } else { k };
     let mut p = Pen::new(w, h, k);
 
     // Soft edge so it reads on any background.
@@ -225,30 +229,30 @@ pub fn paint_all(u: &Ui, k: f32) -> Painted {
         p.text(hint, r - width(hint, 16.0, false), y + 36.0, 16.0, false, DIM);
         y += 64.0;
         for (i, row) in u.rows.iter().enumerate() {
-            let c = y + 27.0;
+            let c = y + ROW / 2.0;
             p.text(&row.name, l, c, 20.0, true, if row.on && row.ready { PAPER } else { DIM });
             p.text(&row.state, l + 132.0, c, 17.0, false, if row.state == "Ready" { PAPER } else { DIM });
             p.switch(r, c, row.on && row.ready, Hit::Account(i));
             let mut at = r - 62.0;
             if !row.button.is_empty() { at -= p.button(row.button, at, c, 16.0, false, Hit::Connect(i)) + 8.0 }
             if i > 0 && row.ready { p.button("Use first", at, c, 16.0, false, Hit::First(i)); }
-            y += 54.0;
+            y += ROW;
         }
         p.line(&[(l, y + 13.0), (r, y + 13.0)], 1.0, LIFT, 1.0);
         y += 26.0;
-        p.text("Text size", l, y + 27.0, 20.0, true, PAPER);
-        let used = p.button("+", r, y + 27.0, 18.0, false, Hit::Bigger);
-        p.button("−", r - used - 8.0, y + 27.0, 18.0, false, Hit::Smaller);
-        y += 54.0;
-        p.text("Only answer to \"Presto\"", l, y + 27.0, 20.0, true, PAPER);
-        p.switch(r, y + 27.0, u.name_only, Hit::NameOnly);
-        y += 54.0;
-        p.text("Microphone", l, y + 27.0, 20.0, true, PAPER);
-        let used = p.button("Change", r, y + 27.0, 16.0, false, Hit::Mic);
+        p.text("Text size", l, y + ROW / 2.0, 20.0, true, PAPER);
+        let used = p.button("+", r, y + ROW / 2.0, 18.0, false, Hit::Bigger);
+        p.button("−", r - used - 8.0, y + ROW / 2.0, 18.0, false, Hit::Smaller);
+        y += ROW;
+        p.text("Only answer to \"Presto\"", l, y + ROW / 2.0, 20.0, true, PAPER);
+        p.switch(r, y + ROW / 2.0, u.name_only, Hit::NameOnly);
+        y += ROW;
+        p.text("Microphone", l, y + ROW / 2.0, 20.0, true, PAPER);
+        let used = p.button("Change", r, y + ROW / 2.0, 16.0, false, Hit::Mic);
         let mut m = u.mic.clone();
         while width(&m, 16.0, false) > PANEL - 56.0 - 140.0 - used - 16.0 { m.pop(); }
-        p.text(&m, l + 132.0, y + 27.0, 16.0, false, DIM);
-        y += 54.0;
+        p.text(&m, l + 132.0, y + ROW / 2.0, 16.0, false, DIM);
+        y += ROW;
         p.button("Quit Hey Presto", r, y + 36.0, 17.0, false, Hit::Quit);
         p.text("Say \"stop\" or press Esc to stop a job", l, y + 36.0, 16.0, false, DIM);
     }
@@ -296,7 +300,8 @@ mod tests {
     fn every_state_draws_and_its_buttons_are_inside() {
         for (m, t) in [(Mode::Idle, ""), (Mode::Hearing, "close every tab except the crazy uncle one and the other one that has the really long name about trains in it please"), (Mode::Working, "Drawing"), (Mode::Done, "Opened Google Chrome"), (Mode::Ask, "Send it to Sam?"), (Mode::Problem, "Calculator isn't installed on this PC")] {
             for panel in [false, true] {
-                let p = paint_all(&sample(m, t, panel), 1.5);
+                let p = paint_all(&sample(m, t, panel), 1.5, 1e4);
+                assert!(paint_all(&sample(m, t, true), 1.5, 700.0).pix.height() <= 701, "{m:?}: Quit is off the bottom");
                 for (r, h) in &p.hits { assert!(r[0] >= 0.0 && r[1] >= 0.0 && r[2] <= p.pix.width() as f32 + 1.0 && r[3] <= p.pix.height() as f32 + 1.0, "{m:?} {h:?} {r:?}") }
                 if let Some(d) = std::env::var_os("PRESTO_SHOTS") { p.pix.save_png(std::path::Path::new(&d).join(format!("{m:?}-{panel}.png"))).unwrap() }
             }
