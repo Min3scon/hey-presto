@@ -83,6 +83,8 @@ pub struct App {
     /// Counts the times it was switched on, so what an earlier time started knows to end.
     ons: AtomicU64,
     looking: Mutex<()>,
+    /// The app and page the last request opened, and when. The window may not be there yet.
+    went: Mutex<Option<(Instant, String, String)>>,
     /// The last request turned out not to be for Presto.
     ignored: AtomicBool,
     /// Prints what happens, for testing from a terminal.
@@ -105,7 +107,7 @@ impl App {
         let (tx, rx) = channel();
         let ui = Ui { on: false, loading: false, mode: Mode::Idle, text: String::new(), note: String::new(), level: 0.0, panel: false, rows: vec![], size: cfg.size, name_only: cfg.name_only, mic: cfg.mic.clone() };
         let long_ago = Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now);
-        let a = Arc::new(Self { cfg: Mutex::new(cfg), ui: Mutex::new(ui), brain: Mutex::new(brain), jobs: tx, now: Mutex::new(None), next: Mutex::default(), asking: Mutex::new(None), last: Mutex::new(long_ago), hold: Mutex::new(long_ago), known: Mutex::default(), view: Mutex::new(None), text: Mutex::new(None), mic: Mutex::new(None), turn: AtomicU64::new(0), ons: AtomicU64::new(0), looking: Mutex::new(()), ignored: AtomicBool::new(false), talk, dry: talk && std::env::var_os("PRESTO_DRY").is_some() });
+        let a = Arc::new(Self { cfg: Mutex::new(cfg), ui: Mutex::new(ui), brain: Mutex::new(brain), jobs: tx, now: Mutex::new(None), next: Mutex::default(), asking: Mutex::new(None), last: Mutex::new(long_ago), hold: Mutex::new(long_ago), known: Mutex::default(), view: Mutex::new(None), text: Mutex::new(None), mic: Mutex::new(None), turn: AtomicU64::new(0), ons: AtomicU64::new(0), looking: Mutex::new(()), went: Mutex::new(None), ignored: AtomicBool::new(false), talk, dry: talk && std::env::var_os("PRESTO_DRY").is_some() });
         let b = a.clone();
         thread::Builder::new().name("hands".into()).spawn(move || b.work(rx))?;
         thread::spawn(os::load_apps);
@@ -307,9 +309,10 @@ impl App {
         if instant::points(t) { if let Some(p) = named(t) { return p } }
         // "Search for cats" means wherever they are, if that has a search of its own.
         if c.1.starts_with("search for ") && !c.1.contains(" on ") {
-            match os::windows().into_iter().find(|w| w.front).map(|w| format!("{} {}", w.app, w.title).to_lowercase()) {
-                Some(w) if w.contains("youtube") => { let (a, rest) = instant::steps(&c.1.replacen("search for", "search youtube for", 1)); return (a, rest, None) }
-                Some(w) if instant::searches(&w) => return (vec![], t.into(), None),
+            let went = self.went.lock().unwrap().clone().filter(|w| w.0.elapsed() < Duration::from_secs(8)).map(|w| (w.1, w.2));
+            match went.or_else(|| os::windows().into_iter().find(|w| w.front).map(|w| (w.app, w.title))) {
+                Some((_, title)) if title.to_lowercase().contains("youtube") => { let (a, rest) = instant::steps(&c.1.replacen("search for", "search youtube for", 1)); return (a, rest, None) }
+                Some((app, title)) if instant::searches(&app, &title) => return (vec![], t.into(), None),
                 _ => {}
             }
         }
@@ -421,6 +424,7 @@ impl App {
 
     fn begin(self: &Arc<Self>, text: &str, ended: Instant, settled: bool) {
         let (plan, rest, view) = self.plan(text);
+        if settled && let Some((app, page)) = instant::place(&plan) { *self.went.lock().unwrap() = Some((Instant::now(), app, page)) }
         self.queue(Job { text: text.into(), plan, rest, view, ended, settled: Arc::new(AtomicBool::new(settled)), stop: Arc::default(), acted: Arc::default(), yes: false });
     }
 

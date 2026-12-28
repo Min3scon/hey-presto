@@ -162,9 +162,23 @@ pub fn steps(said: &str) -> (Vec<Action>, String) {
 
 fn browser(app: &str) -> bool { ["chrome", "edge", "firefox", "safari", "brave", "opera"].iter().any(|b| app.to_lowercase().contains(b)) }
 
-/// Is this window somewhere with a search of its own?
-pub fn searches(window: &str) -> bool {
-    ["spotify", "amazon", "ebay", "reddit", "twitch", "netflix", "maps", "explorer", "finder", "steam", "discord", "github", "wikipedia", "tiktok", "instagram", "facebook", "gmail", "drive", "music", "store", "settings"].iter().any(|s| window.contains(s))
+/// Is this app, or the site in this browser, somewhere with a search of its own?
+pub fn searches(app: &str, title: &str) -> bool {
+    let (a, t) = (app.to_lowercase(), title.to_lowercase());
+    if browser(&a) || a == "msedge" {
+        return ["spotify", "amazon", "ebay", "reddit", "twitch", "netflix", "google maps", "maps.google", "github", "wikipedia", "tiktok", "instagram", "facebook", "gmail", "mail.google", "google drive", "drive.google"].iter().any(|s| t.contains(s))
+    }
+    ["spotify", "explorer", "finder", "steam", "discord", "whatsapp", "music", "microsoft store", "app store"].iter().any(|s| a.contains(s))
+}
+
+/// The app and address the last of these steps ends up in, if they go anywhere.
+pub fn place(plan: &[Action]) -> Option<(String, String)> {
+    plan.iter().rev().find_map(|a| match a {
+        Action::Open { app } => Some((app.clone(), app.clone())),
+        Action::Url { url } => Some(("chrome".into(), url.clone())),
+        Action::Play { .. } => Some(("chrome".into(), "youtube".into())),
+        _ => None,
+    })
 }
 
 /// The actions for words that are complete, unmistakable commands. None means it needs thought.
@@ -502,7 +516,8 @@ mod tests {
         assert!(a.contains("https://chess.com"), "{a}");
         for s in ["search for how to zoom in", "search for turn down for what"] { let (a, rest) = all(s); assert!(!a.contains(" | ") && rest.is_empty(), "{s}: {a} / {rest}") }
         for s in ["google is so annoying", "google maps is broken again"] { assert!(parse(s).is_none(), "{s}") }
-        assert!(searches("spotify.exe spotify premium") && !searches("chrome new tab - google chrome"));
+        assert!(searches("Spotify", "Song - Artist") && searches("chrome", "xqc - Twitch - Google Chrome") && !searches("chrome", "New Tab - Google Chrome") && !searches("claude", "music and videos"));
+        assert_eq!(place(&parse("go to youtube and turn it up").unwrap()).map(|p| p.1).as_deref(), Some("https://www.youtube.com"));
     }
 
     #[test]
