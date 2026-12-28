@@ -57,7 +57,7 @@ impl Recogniser {
 struct Ear { vad: VoiceActivityDetector, down: Option<LinearResampler>, warm: u32 }
 
 impl Ear {
-    /// Without its file, anything loud counts as talking.
+    /// Without its file, loudness alone decides.
     fn new(dir: &Path, rate: i32) -> Option<Self> {
         let silero_vad = SileroVadModelConfig { model: Some(find(dir, "silero")?), threshold: 0.5, min_silence_duration: 0.1, min_speech_duration: 0.1, window_size: 512, max_speech_duration: 30.0 };
         let vad = VoiceActivityDetector::create(&VadModelConfig { silero_vad, sample_rate: 16000, num_threads: 1, ..Default::default() }, 30.0)?;
@@ -86,7 +86,9 @@ impl Ear {
 }
 
 /// Decides when somebody is talking, so the recogniser only runs then.
-struct Gate { floor: f32, loud: u32, quiet: u32, open: bool }
+/// Loudness alone decides, until it has taken a noise for somebody talking. Then the detector has to agree, until the noise stops.
+#[derive(Default)]
+struct Gate { floor: f32, loud: u32, quiet: u32, open: bool, silent: u32, noisy: bool }
 
 impl Gate {
     /// `talking` is told whether there's anything to listen to, and says whether it's somebody talking.
@@ -97,11 +99,15 @@ impl Gate {
         // The limit is for a bang, which is far louder than the talking after it.
         let loud = rms > (self.floor * if self.open { 2.2 } else { 2.5 }).max(0.0007).max(if self.open { (voice * 0.1).min(0.008) } else { 0.0 });
         let talking = talking(loud || self.open);
-        let speech = loud && (!self.open || talking);
+        if !self.open && self.quiet >= OVER { self.noisy = false }
+        let sure = !self.noisy || talking;
+        let speech = loud && (!self.open || sure);
         if speech { self.loud += 1 } else { self.loud = 0 }
         // After a real pause, a click or two isn't somebody carrying on.
         if speech && (!self.open || self.loud >= 3 || self.quiet < THINK) { self.quiet = 0 } else { self.quiet += 1 }
-        if !self.open && self.loud >= 3 && talking { self.open = true }
+        self.silent = if talking || !self.open { 0 } else { self.silent + 1 };
+        if self.silent >= NOISE { self.noisy = true }
+        if !self.open && self.loud >= 3 && sure { self.open = true }
     }
 }
 
@@ -111,6 +117,8 @@ const READ: u32 = 4;
 const ACT: u32 = 7;
 const THINK: u32 = 10;
 const OVER: u32 = 40;
+/// Loud for this long without the detector hearing a voice is a noise. It can miss somebody talking for a second.
+const NOISE: u32 = 60;
 /// How long after the last loud moment the detector keeps listening, in frames.
 const WARM: u32 = 25;
 
@@ -123,7 +131,7 @@ fn work(audio: Receiver<Vec<f32>>, rate: i32, rec: Recogniser, mut ear: Option<E
     let mut voice = 0.0f32;
     let trace = std::env::var_os("PRESTO_TRACE").is_some();
     let mut heard = (0, 0f32, 1f32);
-    let mut gate = Gate { floor: 0.01, loud: 0, quiet: 0, open: false };
+    let mut gate = Gate { floor: 0.01, ..Default::default() };
     let (mut phrase, mut text) = (Vec::<f32>::new(), String::new());
     // How much of the phrase the words cover, and how long working them out took.
     let (mut read, mut cost) = (0, Duration::ZERO);
@@ -145,7 +153,7 @@ fn work(audio: Receiver<Vec<f32>>, rate: i32, rec: Recogniser, mut ear: Option<E
             if !gate.open {
                 before.extend(frame);
                 // Back to where the noise began, so the first word isn't lost while the detector makes up its mind.
-                let keep = if ear.is_some() && gate.quiet <= WARM { rate as usize * 3 } else { rate as usize * 2 / 5 };
+                let keep = if gate.noisy && gate.quiet <= WARM { rate as usize * 3 } else { rate as usize * 2 / 5 };
                 while before.len() > keep { before.pop_front(); }
                 continue;
             }
@@ -161,7 +169,7 @@ fn work(audio: Receiver<Vec<f32>>, rate: i32, rec: Recogniser, mut ear: Option<E
             if gate.quiet == 0 { out(Heard::Level((rms * up * 3.0).min(1.0))) }
             let long = phrase.len() / rate as usize;
             // A phrase takes longer to read the longer it is, so a very long one is taken in parts, at a pause if there is one.
-            let over = gate.quiet >= OVER || (long > 15 && gate.quiet > READ) || long > 25;
+            let over = gate.quiet >= OVER || gate.silent >= NOISE || (long > 15 && gate.quiet > READ) || long > 25;
             // Show words while they talk, but never spend more than a fifth of the time on it, and read the whole phrase once they stop.
             let due = Duration::from_secs_f32((phrase.len() - read) as f32 / rate as f32) > (cost * 5).max(Duration::from_millis(450));
             // On a slow computer, wait a little longer to be sure it's the end before reading it all again.
@@ -174,11 +182,11 @@ fn work(audio: Receiver<Vec<f32>>, rate: i32, rec: Recogniser, mut ear: Option<E
                 if trace { println!("read {:.1} s in {} ms: {new}", read as f32 / rate as f32, cost.as_millis()) }
                 if new != text { text = new; if !text.is_empty() { out(Heard::Partial(text.clone())) } }
             }
-            let ended = Instant::now() - Duration::from_secs_f32(gate.quiet as f32 * FRAME + buf.len() as f32 / rate as f32);
+            let ended = Instant::now() - Duration::from_secs_f32(if gate.silent >= NOISE { gate.silent } else { gate.quiet } as f32 * FRAME + buf.len() as f32 / rate as f32);
             // A complete command needs no more waiting. Ask more than once, because the words on screen may still be being read. Anything else gets time for a breath.
             if over || (gate.quiet >= ACT && gate.quiet % 3 == ACT % 3 && fresh && quick(&text)) {
                 out(Heard::Final(std::mem::take(&mut text), ended));
-                gate = Gate { floor: gate.floor, loud: 0, quiet: 0, open: false };
+                gate = Gate { floor: gate.floor, noisy: gate.noisy, ..Default::default() };
                 phrase.clear();
                 read = 0;
             } else if gate.quiet == THINK && !text.is_empty() { out(Heard::Pause(text.clone(), ended)) }
@@ -228,7 +236,7 @@ mod tests {
 
     #[test]
     fn a_click_or_a_bang_is_not_somebody_talking() {
-        let mut g = Gate { floor: 0.0005, loud: 0, quiet: 0, open: false };
+        let mut g = Gate { floor: 0.0005, ..Default::default() };
         for _ in 0..20 { g.hear(0.02, 0.02, |_| true) }
         assert!(g.open && g.quiet == 0);
         for i in 0..40 { g.hear(if i > 0 && i % 12 == 0 { 0.05 } else { 0.0005 }, 0.02, |_| true) }
@@ -241,15 +249,21 @@ mod tests {
 
     #[test]
     fn music_is_not_somebody_talking() {
-        let mut g = Gate { floor: 0.0005, loud: 0, quiet: 0, open: false };
+        let mut g = Gate { floor: 0.0005, ..Default::default() };
+        for _ in 0..NOISE { g.hear(0.02, 0.02, |_| false) }
+        assert!(g.open && g.quiet == 0 && !g.noisy, "loudness decides at first, whatever the detector says");
+        for _ in 0..3 { g.hear(0.02, 0.02, |_| false) }
+        assert!(g.noisy, "loud for long without a voice is a noise");
+        g = Gate { floor: g.floor, noisy: true, ..Default::default() };
         for _ in 0..50 { g.hear(0.02, 0.02, |_| false) }
-        assert!(!g.open, "music alone doesn't start a phrase");
+        assert!(!g.open, "which doesn't start another phrase");
         g.hear(0.02, 0.02, |_| true);
         assert!(g.open && g.quiet == 0, "talking over it does");
-        for _ in 0..40 { g.hear(0.02, 0.02, |_| false) }
-        assert_eq!(g.quiet, 40, "music carrying on doesn't hold it open");
-        for _ in 0..3 { g.hear(0.02, 0.02, |_| true) }
-        assert_eq!(g.quiet, 0, "carrying on talking does");
+        for _ in 0..OVER { g.hear(0.02, 0.02, |_| false) }
+        assert_eq!(g.quiet, OVER, "and the noise doesn't hold that open");
+        g = Gate { floor: g.floor, noisy: true, ..Default::default() };
+        for _ in 0..=OVER { g.hear(0.0005, 0.02, |_| false) }
+        assert!(!g.noisy, "once it stops, loudness decides again");
     }
 }
 
