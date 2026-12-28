@@ -19,6 +19,15 @@ jobs:
             target
           key: test-${{ hashFiles('Cargo.lock') }}
       - run: cargo test --locked
+      - name: The bar
+        run: |
+          mkdir -p shots
+          cargo build --locked
+          (RUST_BACKTRACE=1 target/debug/hey-presto; echo "ended with $?") &
+          sleep 12
+          screencapture -x shots/bar.png
+          pgrep -l hey-presto
+          pkill hey-presto || true
       - name: Work a real app
         run: |
           sw_vers
@@ -59,9 +68,9 @@ jobs:
         run: |
           mkdir -p shots
           # Opened the way a person would, so it has none of the permissions the runner gives its own shell.
-          open "dist/Hey Presto.app"
+          open --stdout said.txt --stderr said.txt "dist/Hey Presto.app"
           sleep 15
-          pid=$(pgrep -x "Hey Presto") || { echo "It closed"; ls ~/Library/Logs/DiagnosticReports; cat ~/Library/Logs/DiagnosticReports/*resto* || true; exit 1; }
+          pid=$(pgrep -x "Hey Presto") || { echo "It closed"; cat said.txt; sudo ls -t /Library/Logs/DiagnosticReports ~/Library/Logs/DiagnosticReports | head; log show --last 1m --style compact --predicate 'process == "Hey Presto"' | tail -40; exit 1; }
           screencapture -x shots/opened.png
           top -l 2 -s 5 -pid "$pid" -stats pid,command,cpu,mem | tail -1
           open "dist/Hey Presto.app"; sleep 2
