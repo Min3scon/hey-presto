@@ -94,11 +94,17 @@ impl App {
     fn say(self: &Arc<Self>, mode: Mode, text: &str, note: &str) {
         if self.talk { println!("{:>6} ms  [{mode:?}] {text} {note}", self.now.lock().unwrap().as_ref().map_or(0, |j| j.ended.elapsed().as_millis())) }
         self.show(|u| { u.mode = mode; u.text = text.into(); u.note = note.into() });
-        if matches!(mode, Mode::Done | Mode::Problem) {
+        if matches!(mode, Mode::Done | Mode::Problem | Mode::Ask) {
             // Clear it once there's been time to read it, unless something newer is showing.
+            // A question lapses too, so a "yeah" said to someone else later can't set it off.
             let (me, n) = (self.clone(), self.turn.fetch_add(1, Relaxed) + 1);
-            let hold = Duration::from_millis(2600 + 45 * text.len() as u64);
-            thread::spawn(move || { thread::sleep(hold); if me.turn.load(Relaxed) == n { me.show(|u| if matches!(u.mode, Mode::Done | Mode::Problem) { u.mode = Mode::Idle }) } });
+            let hold = Duration::from_millis(if mode == Mode::Ask { 20_000 } else { 2600 + 45 * text.len() as u64 });
+            thread::spawn(move || {
+                thread::sleep(hold);
+                if me.turn.load(Relaxed) != n { return }
+                *me.asking.lock().unwrap() = None;
+                me.show(|u| if matches!(u.mode, Mode::Done | Mode::Problem | Mode::Ask) { u.mode = Mode::Idle })
+            });
         } else { self.turn.fetch_add(1, Relaxed); }
     }
 
@@ -285,6 +291,7 @@ impl App {
     }
 
     fn queue(self: &Arc<Self>, j: Job) {
+        *self.asking.lock().unwrap() = None; // moving on is not a yes
         if let Some(old) = self.now.lock().unwrap().replace(j.clone()) { old.stop.store(true, Relaxed) }
         let _ = self.jobs.send(j);
     }
