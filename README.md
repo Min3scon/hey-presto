@@ -14,6 +14,8 @@ Say "open Chrome", "put on the newest video from MKBHD", "close every tab except
 
 **Mac (macOS 13 or later):** unzip it, move **Hey Presto** to Applications and open it. The first time, macOS will block it because it isn't signed by an Apple developer. Go to **System Settings → Privacy & Security** and choose **Open Anyway**. Then allow Microphone, Accessibility and Screen Recording when it asks.
 
+**The Mac version is new.** It passes its tests on a rented Mac, but nobody has used it day to day yet. Drawings on a Mac are black outlines, and work best with Chrome as your browser.
+
 ## Connect an AI
 
 Opening apps and websites, playing YouTube videos, volume, scrolling and tabs all work with no account. Anything that needs thinking uses an AI. Press the sliders on the bar to see which ones you have.
