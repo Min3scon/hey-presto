@@ -86,7 +86,7 @@ fn command(p: &Path, dir: &Path) -> Command {
 
 /// Claude Code, started once and kept ready so each request skips the start-up wait.
 /// `owed` means the last answer was complete but its closing line is still to come. `told` means it knows what was said before it started.
-struct Warm { child: Child, input: ChildStdin, lines: Receiver<String>, turns: u32, owed: bool, told: bool, model: String }
+struct Warm { child: Child, input: ChildStdin, lines: Receiver<String>, turns: u32, owed: u32, told: bool, model: String }
 
 impl Drop for Warm { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); } }
 
@@ -119,7 +119,7 @@ impl Warm {
         os::tie(&child);
         let input = child.stdin.take().unwrap();
         let lines = reader(child.stdout.take().unwrap());
-        Ok(Self { child, input, lines, turns: 0, owed: false, told: false, model: model.into() })
+        Ok(Self { child, input, lines, turns: 0, owed: 0, told: false, model: model.into() })
     }
 
     fn send(&mut self, v: Value) -> Result<()> {
@@ -139,18 +139,28 @@ impl Warm {
         let mut content = vec![];
         for p in pictures { content.push(json!({"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":base64(p)}})) }
         content.push(json!({"type":"text","text":text}));
-        self.send(json!({"type":"user","message":{"role":"user","content":content}}))?;
+        let message = json!({"type":"user","message":{"role":"user","content":content}});
+        self.send(message.clone())?;
         let (mut stopped, begun) = (None::<Instant>, Instant::now());
         let mut spoke = false;
         // Claude Code takes most of a second to close each answer, and there's no need to wait for that.
         let mut owed = std::mem::take(&mut self.owed);
+        let (mut last, mut again) = (Instant::now(), false);
         loop {
             if stop.load(Ordering::Relaxed) && stopped.is_none() {
                 stopped = Some(Instant::now());
                 self.send(json!({"type":"control_request","request_id":format!("stop{}", self.turns),"request":{"subtype":"interrupt"}}))?;
             }
             if stopped.is_some_and(|t| t.elapsed() > Duration::from_secs(3)) { bail!("Claude didn't stop in time") }
-            if !spoke && begun.elapsed() > Duration::from_secs(45) { bail!("Claude took too long to answer") }
+            if stopped.is_none() && last.elapsed() > Duration::from_secs(3) && !again {
+                // It has gone quiet. Cut it off, then carry on from what it did or ask once more.
+                self.send(json!({"type":"control_request","request_id":format!("quiet{}", self.turns),"request":{"subtype":"interrupt"}}))?;
+                owed += 1;
+                if spoke { self.owed = owed; say("\n{\"do\":\"look\"}\n"); return Ok(()) }
+                again = true;
+                self.send(message.clone())?;
+            }
+            if !spoke && begun.elapsed() > Duration::from_secs(30) { bail!("Claude took too long to answer") }
             let line = match self.lines.recv_timeout(Duration::from_millis(30)) {
                 Ok(l) => l,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
@@ -158,10 +168,10 @@ impl Warm {
             };
             let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
             match v["type"].as_str() {
-                Some("result") if owed => owed = false,
-                _ if owed => {}
-                Some("stream_event") if spoke && stopped.is_none() && v["event"]["type"] == "message_stop" => { self.owed = true; return Ok(()) }
-                Some("stream_event") => if let Some(t) = v["event"]["delta"]["text"].as_str() { spoke = true; if stopped.is_none() { say(t) } },
+                Some("result") if owed > 0 => { owed -= 1; last = Instant::now() }
+                _ if owed > 0 => {}
+                Some("stream_event") if spoke && stopped.is_none() && v["event"]["type"] == "message_stop" => { self.owed = 1; return Ok(()) }
+                Some("stream_event") => { last = Instant::now(); if let Some(t) = v["event"]["delta"]["text"].as_str() { spoke = true; if stopped.is_none() { say(t) } } }
                 Some("result") => {
                     if stopped.is_some() { return Ok(()) }
                     if v["is_error"].as_bool() == Some(true) { bail!("{}", v["result"].as_str().or(v["errors"][0].as_str()).unwrap_or("Claude had a problem")) }
@@ -175,7 +185,7 @@ impl Warm {
 
 fn system() -> String {
     let mac = "\nThis is a Mac. Shortcuts use cmd, not ctrl. There is no Paint: to draw, open https://jspaint.app first, then draw. Drawings there are black outlines only, so leave out \"color\" and \"fill\" and never promise colours. When an Apple app such as TextEdit or Pages asks about a file that was never saved, its \"Don't Save\" button is called \"Delete\".";
-    format!("{PROMPT}{}", if cfg!(target_os = "macos") { mac } else { "\nThis is a Windows PC. To draw, open Paint first." })
+    format!("{PROMPT}{}\nThe user's region is {}, so use that country's sites.", if cfg!(target_os = "macos") { mac } else { "\nThis is a Windows PC. To draw, open Paint first." }, os::region())
 }
 
 pub fn base64(b: &[u8]) -> String {
@@ -373,7 +383,7 @@ impl Brain {
 
     /// Sends one request and passes back the reply as it arrives. Tries each account in turn.
     /// Whether the AI that's next in line can see pictures.
-    pub fn sees(&self) -> bool { self.order().first().is_some_and(|a| matches!(a.kind.as_str(), "claude" | "key")) }
+    pub fn sees(&self) -> bool { self.order().first().is_some_and(|a| a.kind == "claude") }
 
     /// `plain` is for a question that has nothing to do with the screen.
     pub fn ask(&mut self, text: &str, pictures: &[Vec<u8>], plain: bool, stop: &AtomicBool, say: &mut dyn FnMut(&str)) -> Result<()> {

@@ -181,7 +181,7 @@ pub fn again(said: &str) -> Option<Vec<String>> {
     let has = |l: &[&str]| w.iter().any(|x| l.contains(x));
     let back = has(&["back", "again", "earlier"]) || s.contains("just closed") || has(&["was", "were"]) && has(&["watching", "on", "reading", "looking"]);
     if !(w[0] == "reopen" || back && matches!(w[0], "open" | "bring" | "put" | "get" | "go" | "load" | "pull" | "show" | "play")) || w.len() > 14 { return None }
-    if has(&["not", "don't", "dont", "if", "how", "why", "when", "call", "volume", "sound", "brightness", "top", "bottom", "start", "beginning", "end", "home", "sleep", "bed", "work"]) { return None }
+    if has(&["not", "don't", "dont", "if", "how", "why", "when", "call", "volume", "sound", "brightness", "top", "bottom", "start", "beginning", "end", "home", "sleep", "bed", "work", "first", "second", "third", "next", "previous", "other", "new", "music", "song", "him", "her", "them"]) { return None }
     let words: Vec<String> = w.iter().filter(|x| !FILL.contains(&format!(" {x} "))).map(|x| x.to_string()).collect();
     // "Go back" is a browser's own button, and "play it again" is the video's.
     let last = matches!(w[0], "open" | "reopen" | "bring" | "get") && has(&["it", "that", "this", "tab", "page", "video", "window", "site", "website"]) && !has(&["the"]);
@@ -194,6 +194,20 @@ pub fn fits(words: &[String], title: &str, also: &str) -> usize {
     let (t, a) = (list(title), list(also));
     let score: Vec<usize> = words.iter().map(|w| if t.iter().any(|x| same(w, x)) { 2 } else if a.contains(w) { 1 } else { 0 }).filter(|n| *n > 0).collect();
     if score.len() * 3 >= words.len() * 2 { score.iter().sum() } else { 0 }
+}
+
+/// "Show me the latest joe bartolozzi reaction video": whose videos to look up while they're still talking. Only when it's plainly a request.
+pub fn newest(said: &str) -> Option<String> {
+    let s = clean(said).1;
+    let w: Vec<&str> = s.split(' ').collect();
+    let at = w.iter().position(|w| matches!(*w, "latest" | "newest" | "recent" | "last"))?;
+    let asks = ["play", "show", "watch", "find", "put", "open", "go", "get", "pull", "bring", "load"].contains(&w[0]);
+    let tube = matches!(w[0], "play" | "watch") || w.iter().any(|w| matches!(*w, "video" | "videos" | "vid" | "youtube" | "reaction" | "upload" | "vlog" | "episode"));
+    if !asks || !tube { return None }
+    // "xqc's latest reaction" has the name in front.
+    let from = w[..at].iter().rposition(|w| matches!(*w, "and" | "then" | "me" | "us" | "play" | "watch" | "find" | "get" | "up" | "put")).map_or(1, |i| i + 1);
+    let x: Vec<&str> = w[from.min(at)..at].iter().chain(w[at + 1..].iter()).take_while(|w| !matches!(**w, "and" | "then" | "where" | "that")).filter(|w| !matches!(**w, "video" | "videos" | "vid" | "one" | "from" | "by" | "on" | "youtube" | "the" | "of" | "a" | "his" | "her" | "their" | "channel" | "upload" | "please" | "most" | "to")).map(|w| w.strip_suffix("'s").unwrap_or(w)).collect();
+    (1..=6).contains(&x.len()).then(|| x.join(" "))
 }
 
 /// Could this be about something that was open before?
@@ -268,7 +282,7 @@ fn other_words(s: &str) -> String {
 }
 
 /// An app that's installed, or a site it knows.
-fn known(x: &str) -> bool {
+pub fn known(x: &str) -> bool {
     SITES.iter().any(|y| y.0.replace(' ', "") == x.replace(' ', "")) || { let n = os::app_names(); os::best_match(x, &n.iter().map(String::as_str).collect::<Vec<_>>()).is_some() }
 }
 
@@ -370,14 +384,14 @@ fn video(s: &str) -> Option<Action> {
     // "The latest X reaction" is a kind of video, not a channel called that, so it needs the AI.
     if s.split(' ').any(|w| " reaction reactions reacting reacts review reviews gameplay stream podcast episode trailer song short shorts tutorial vlog interview highlights where with about when ".contains(&format!(" {w} "))) && NEW.iter().any(|n| s.contains(n)) { return None }
     let s = s.strip_suffix(" on").unwrap_or(s);
-    if let Some(q) = s.strip_suffix(" on youtube").filter(|q| !q.contains("video")) { return Some(Action::Play { channel: None, about: None, search: Some(q.into()) }) }
+    if let Some(q) = s.strip_suffix(" on youtube").filter(|q| !q.contains("video")) { return Some(Action::Play { channel: None, about: None, search: Some(q.into()), video: None }) }
     let s = s.strip_suffix(" on youtube").unwrap_or(s).strip_prefix("the ").unwrap_or(s);
     for n in NEW {
-        for by in ["from", "by"] { for v in ["video", "youtube video", "upload"] { if let Some(c) = s.strip_prefix(&format!("{n} {v} {by} ")) { return Some(Action::Play { channel: Some(c.into()), about: None, search: None }) } } }
+        for by in ["from", "by"] { for v in ["video", "youtube video", "upload"] { if let Some(c) = s.strip_prefix(&format!("{n} {v} {by} ")) { return Some(Action::Play { channel: Some(c.into()), about: None, search: None, video: None }) } } }
         for v in ["video", "youtube video", "upload"] {
-            if let Some(c) = s.strip_suffix(&format!(" {n} {v}")) { return Some(Action::Play { channel: Some(c.strip_suffix("'s").unwrap_or(c).into()), about: None, search: None }) }
+            if let Some(c) = s.strip_suffix(&format!(" {n} {v}")) { return Some(Action::Play { channel: Some(c.strip_suffix("'s").unwrap_or(c).into()), about: None, search: None, video: None }) }
         }
-        if let Some(c) = s.strip_prefix(&format!("{n} ")).and_then(|c| c.strip_suffix(" video")) { return Some(Action::Play { channel: Some(c.into()), about: None, search: None }) }
+        if let Some(c) = s.strip_prefix(&format!("{n} ")).and_then(|c| c.strip_suffix(" video")) { return Some(Action::Play { channel: Some(c.into()), about: None, search: None, video: None }) }
     }
     None
 }
@@ -508,7 +522,7 @@ pub fn refers(said: &str) -> bool {
 }
 
 /// Words that tie a question to the screen, the moment or what was said before.
-const CONTEXT: &str = " it its this that these those he him his she her hers they them their theirs here there i my our we your mine again same other else more too also one's ones and then now today tonight tomorrow yesterday latest newest current currently live still yet next last ago since until till screen video song picture photo image page tab window app site file button link box text comment message email reply response answer post channel stream film movie show episode clip game match level round score price title name book article letter note sale dad mum mate bro going happening weather news time left say says thing things ";
+const CONTEXT: &str = " it its this that these those he him his she her hers they them their theirs here there i my our we your mine again same other else more too also one's ones and then now today tonight tomorrow yesterday latest newest current currently live still yet next last ago since until till screen video song picture photo image page tab window app site file button link box text comment message email reply response answer post channel stream film movie show episode clip game match level round score price title name book article letter note sale dad mum mate bro going happening lyrics soundtrack check weather news time left say says thing things ";
 const OPS: &str = " plus minus times divided multiplied percent % squared cubed root half quarter third double ";
 const UNITS: &str = " ounce ounces gram grams kilo kilos kilogram kilograms pound pounds stone stones tonne tonnes inch inches foot feet yard yards mile miles metre metres meter meters centimetre centimetres cm millimetre millimetres mm kilometre kilometres kilometer kilometers km pint pints litre litres ml millilitres gallon gallons cup cups second seconds minute minutes hour hours day days week weeks month months year years celsius fahrenheit centigrade mph kph acre acres ";
 
@@ -596,6 +610,17 @@ mod tests {
         let x = ["xqc".to_string()];
         assert_eq!((fits(&x, "xQc Rage prompts his Fans - YouTube", ""), fits(&x, "Best clips - YouTube", "xQc\nSubscribe"), fits(&x, "BBC News", "")), (2, 1, 0));
         assert_eq!(cut("open the xqc video back up and turn it up"), ("open the xqc video back up".into(), "turn it up".into()));
+    }
+
+    #[test]
+    fn knows_whose_videos_to_look_up() {
+        for s in ["go show me the latest joe bartolozzi reaction video", "go on youtube and play the latest joe bartolozzi reaction", "play the newest reaction from joe bartolozzi on youtube and make it full screen"] {
+            let n = newest(s).unwrap_or_default();
+            assert!(n.contains("joe bartolozzi") && n.contains("reaction") && !n.contains("video"), "{s}: {n}")
+        }
+        assert_eq!(newest("show me xqc's latest reaction").as_deref(), Some("xqc reaction"));
+        assert_eq!(newest("go to youtube and put on ali a's most recent video").as_deref(), Some("ali a"));
+        for s in ["what's the latest news", "did you see the latest joe bartolozzi video", "open the last email", "play the latest", "open chrome"] { assert_eq!(newest(s), None, "{s}") }
     }
 
     #[test]

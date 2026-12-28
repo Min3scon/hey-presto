@@ -117,6 +117,13 @@ pub fn screens() -> Vec<[i32; 4]> {
     v
 }
 
+/// Such as "en-GB".
+pub fn region() -> String {
+    let mut b = [0u16; 85];
+    let n = unsafe { windows::Win32::Globalization::GetUserDefaultLocaleName(&mut b) }.max(1) as usize - 1;
+    String::from_utf16_lossy(&b[..n])
+}
+
 /// The time of day, for the log.
 pub fn clock() -> String {
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };

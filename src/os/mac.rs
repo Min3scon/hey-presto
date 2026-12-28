@@ -137,6 +137,11 @@ pub fn screens() -> Vec<[i32; 4]> {
     ids[..n as usize].iter().map(|i| corners(CGDisplayBounds(*i))).collect()
 }
 
+/// Such as "en_GB".
+pub fn region() -> String {
+    std::process::Command::new("defaults").args(["read", "-g", "AppleLocale"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "unknown".into())
+}
+
 /// The time in UTC, for the log.
 pub fn clock() -> String {
     let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
