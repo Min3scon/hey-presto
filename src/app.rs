@@ -1,6 +1,6 @@
 //! Joins it together: words come in, get sorted, and turn into actions.
 use crate::{
-    act::{Action, Doer, Next, View, asked_for, enters, grave, said_send, read},
+    act::{Action, Doer, Next, Page, View, asked_for, enters, grave, said_send, read},
     brain::{self, Account, Brain, everyone},
     ears::{self, Heard},
     instant, os,
@@ -85,6 +85,10 @@ pub struct App {
     looking: Mutex<()>,
     /// The app and page the last request opened, and when. The window may not be there yet.
     went: Mutex<Option<(Instant, String, String)>>,
+    /// Web pages that have been on screen, newest last.
+    pages: Mutex<VecDeque<Page>>,
+    /// Only written if somebody has put a log.txt beside the app.
+    log: Option<Mutex<std::fs::File>>,
     /// The last request turned out not to be for Presto.
     ignored: AtomicBool,
     /// Prints what happens, for testing from a terminal.
@@ -107,7 +111,7 @@ impl App {
         let (tx, rx) = channel();
         let ui = Ui { on: false, loading: false, mode: Mode::Idle, text: String::new(), note: String::new(), level: 0.0, panel: false, rows: vec![], size: cfg.size, name_only: cfg.name_only, mic: cfg.mic.clone() };
         let long_ago = Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now);
-        let a = Arc::new(Self { cfg: Mutex::new(cfg), ui: Mutex::new(ui), brain: Mutex::new(brain), jobs: tx, now: Mutex::new(None), next: Mutex::default(), asking: Mutex::new(None), last: Mutex::new(long_ago), hold: Mutex::new(long_ago), known: Mutex::default(), view: Mutex::new(None), text: Mutex::new(None), mic: Mutex::new(None), turn: AtomicU64::new(0), ons: AtomicU64::new(0), looking: Mutex::new(()), went: Mutex::new(None), ignored: AtomicBool::new(false), talk, dry: talk && std::env::var_os("PRESTO_DRY").is_some() });
+        let a = Arc::new(Self { cfg: Mutex::new(cfg), ui: Mutex::new(ui), brain: Mutex::new(brain), jobs: tx, now: Mutex::new(None), next: Mutex::default(), asking: Mutex::new(None), last: Mutex::new(long_ago), hold: Mutex::new(long_ago), known: Mutex::default(), view: Mutex::new(None), text: Mutex::new(None), mic: Mutex::new(None), turn: AtomicU64::new(0), ons: AtomicU64::new(0), looking: Mutex::new(()), went: Mutex::new(None), pages: Mutex::default(), log: log_file(talk), ignored: AtomicBool::new(false), talk, dry: talk && std::env::var_os("PRESTO_DRY").is_some() });
         let b = a.clone();
         thread::Builder::new().name("hands".into()).spawn(move || b.work(rx))?;
         thread::spawn(os::load_apps);
@@ -116,13 +120,18 @@ impl App {
 
     // ---------- screen ----------
 
+    /// Notes for finding out what happened, in the terminal or the log.
+    fn note(&self, s: impl FnOnce() -> String) {
+        if self.talk { println!("{}", s()) } else if let Some(f) = &self.log { use std::io::Write; let _ = writeln!(f.lock().unwrap(), "{} {}", os::clock(), s()); }
+    }
+
     fn show(&self, f: impl FnOnce(&mut Ui)) {
         f(&mut self.ui.lock().unwrap());
         os::repaint();
     }
 
     fn say(self: &Arc<Self>, mode: Mode, text: &str, note: &str) {
-        if self.talk { println!("{:>6} ms  [{mode:?}] {text} {note}", self.now.lock().unwrap().as_ref().map_or(0, |j| j.ended.elapsed().as_millis())) }
+        self.note(|| format!("{:>6} ms  [{mode:?}] {text} {note}", self.now.lock().unwrap().as_ref().map_or(0, |j| j.ended.elapsed().as_millis())));
         self.show(|u| { u.mode = mode; u.text = text.into(); u.note = note.into() });
         if matches!(mode, Mode::Done | Mode::Problem | Mode::Ask) {
             // Clear it once there's been time to read it, unless something newer is showing.
@@ -244,6 +253,12 @@ impl App {
         if self.view.lock().unwrap().as_ref().is_some_and(|v| v.0 >= asked) { return Duration::ZERO }
         let t = Instant::now();
         let v = View::now();
+        for p in v.pages() {
+            let mut all = self.pages.lock().unwrap();
+            all.retain(|x| x.url != p.url);
+            all.push_back(p);
+            if all.len() > 60 { all.pop_front(); }
+        }
         *self.view.lock().unwrap() = Some((t, Arc::new(v)));
         t.elapsed()
     }
@@ -274,6 +289,22 @@ impl App {
         });
     }
 
+    /// Brings back a page that was open before: its tab if that's still there, otherwise its address.
+    fn recall(&self, t: &str) -> Option<(Vec<Action>, Option<Arc<View>>)> {
+        let words = instant::again(t)?;
+        let seen = self.seen().map(|s| s.1);
+        let tab = |p: &Page| seen.as_ref().and_then(|v| v.screen.elements.iter().find(|e| e.kind == "tab" && !p.title.is_empty() && e.name.contains(&p.title)).map(|e| e.id.clone()));
+        let pages = self.pages.lock().unwrap();
+        let p = if words.is_empty() { pages.iter().rev().find(|p| tab(p).is_none())? } else {
+            // The newest of the best.
+            pages.iter().map(|p| (instant::fits(&words, &p.title, &p.also), p)).filter(|x| x.0 > 0).max_by_key(|x| x.0)?.1
+        };
+        Some(match tab(p) {
+            Some(id) => (vec![Action::Click { id: Some(id), name: None, x: None, y: None, count: 1, right: false }], seen.clone()),
+            None => (vec![Action::Url { url: p.url.clone() }], None),
+        })
+    }
+
     /// Finds what the user named on screen, with no AI.
     fn pick(&self, t: &str) -> Option<(Vec<Action>, Arc<View>)> {
         let (at, v) = self.seen()?;
@@ -295,7 +326,7 @@ impl App {
         thread::spawn(move || for a in v.areas() {
             let t = Instant::now();
             let r = os::read_text(a);
-            if me.talk { println!("read {} words in {} ms", r.len(), t.elapsed().as_millis()) }
+            me.note(|| format!("read {} words in {} ms", r.len(), t.elapsed().as_millis()));
             match me.text.lock().unwrap().as_mut().filter(|x| x.0 == at) { Some(x) => x.1.push(r), None => return }
         });
     }
@@ -305,6 +336,12 @@ impl App {
         // "Hit subscribe" and "enter" turn up in videos and chat, so only the AI or a request just before makes them real.
         let c = instant::clean(t);
         if !c.0 && (matches!(c.1.as_str(), "enter" | "back" | "down" | "forward" | "close the window") || ["hit ", "pick ", "choose "].iter().any(|p| c.1.starts_with(p))) && !self.recent() { return (vec![], t.into(), None) }
+        let (first, more) = instant::cut(t);
+        if let Some((mut a, v)) = self.recall(&first) {
+            let (b, rest) = if v.is_none() { instant::steps(&more) } else { (vec![], more) };
+            a.extend(b);
+            return (a, rest, v)
+        }
         let named = |t: &str| self.pick(t).map(|(a, v)| (a, String::new(), Some(v)));
         if instant::points(t) { if let Some(p) = named(t) { return p } }
         // "Search for cats" means wherever they are, if that has a search of its own.
@@ -395,7 +432,7 @@ impl App {
 
     /// The user has finished a phrase.
     pub fn said(self: &Arc<Self>, t: &str, ended: Instant) {
-        if self.talk { println!("heard: {t}") }
+        self.note(|| format!("heard: {t}"));
         // "Close every tab" ... "except this one" is one request with a breath in it.
         let before = self.now.lock().unwrap().as_ref().filter(|j| j.settled.load(Relaxed) && !j.acted.load(Relaxed) && j.plan.is_empty() && !j.yes).map(|j| (j.text.clone(), j.stop.clone()));
         if let Some((b, stop)) = before.filter(|_| instant::joins(t) && !instant::stop(t) && !self.unnamed(t)) {
@@ -505,7 +542,8 @@ impl App {
             if i > 0 && page(&j.plan[i - 1]) && !page(a) && !matches!(a, Action::Open { .. } | Action::Volume { .. }) && !self.dry { settle(&j.stop, true); }
             if j.stop.load(Relaxed) { return false }
             let name = match a { Action::Click { id: Some(i), .. } => v.find(i).ok().map(|e| e.name.clone()), Action::Click { .. } => instant::target(&j.text).map(|t| t.words.join(" ")), _ => None };
-            self.say(Mode::Working, &label(a, name.as_deref(), false), "");
+            let next = j.plan.get(i + 1).map(|a| label(a, None, false)).or((!j.rest.is_empty()).then(|| "the rest".into()));
+            self.say(Mode::Working, &label(a, name.as_deref(), false), &next.map(|n| format!("then {}", n.to_lowercase())).unwrap_or_default());
             match if self.dry { Ok(Next::Go) } else { d.run(a) } { Ok(Next::Done(s)) => end = s, Ok(Next::Ask(q)) => { *self.asking.lock().unwrap() = Some(q.clone()); self.say(Mode::Ask, &q, ""); return false } Ok(_) => end = if d.playing.is_empty() { label(a, name.as_deref(), true) } else { std::mem::take(&mut d.playing) }, Err(e) => { self.say(Mode::Problem, &e.to_string(), ""); return false } }
         }
         if j.rest.is_empty() { self.say(Mode::Done, &end, &seconds(j.ended.elapsed())) }
@@ -517,10 +555,13 @@ impl App {
         let page = j.plan.iter().any(|a| matches!(a, Action::Url { .. } | Action::Play { .. }));
         let mut view = fresh.unwrap_or_else(|| Arc::new(if j.plan.is_empty() || self.dry { View::now() } else { settle(&j.stop, page) }));
         // Seeing the screen costs time, so leave it out of the few requests that can't be about it.
-        let mut picture = instant::refers(&j.text) || !j.plan.is_empty();
+        let mut plain = j.plan.is_empty() && !j.yes && instant::general(&j.text);
+        let mut picture = !plain && (instant::refers(&j.text) || !j.plan.is_empty());
+        let sees = self.brain.lock().unwrap().sees();
         let already = if j.plan.is_empty() { String::new() } else { format!("\n(Already done, don't repeat: {}. Do the rest.)", j.plan.iter().map(|a| label(a, None, true)).collect::<Vec<_>>().join(", ")) };
         let mut wish = instant::clean(&j.text).1;
-        let mut ask = format!("{}\nUSER SAID: {wish}{already}", view.describe(picture));
+        let before = if instant::earlier(&wish) { let p = self.pages.lock().unwrap(); if p.is_empty() { String::new() } else { format!("PAGES OPEN EARLIER, newest first. Go back to one with url:\n{}\n", p.iter().rev().take(10).map(|p| format!("\"{}\" {}", p.title, p.url)).collect::<Vec<_>>().join("\n")) } } else { String::new() };
+        let mut ask = format!("{}\n{before}USER SAID: {wish}{already}", view.describe(picture, if sees { &wish } else { "" }));
         let sure = j.yes || !j.plan.is_empty() || instant::for_us(&j.text, false);
         // Only words plainly said to Presto can give permission for something that can't be undone.
         let mut own = if sure { wish.clone() } else { String::new() };
@@ -531,6 +572,8 @@ impl App {
         // The last things done, so a long job can carry on even if the AI starts a new conversation.
         let mut log: VecDeque<String> = VecDeque::new();
         let mut still = 0;
+        // What was just done, shown while the next step is worked out.
+        let mut last = String::new();
         // Every drawing starts by opening Paint, so do that while the AI is still thinking.
         let words = instant::clean(&j.text).1;
         if cfg!(windows) && !self.dry && ["draw ", "sketch "].iter().any(|w| words.starts_with(w)) && words.split(' ').count() < 16
@@ -539,25 +582,26 @@ impl App {
             let (me, j) = (self.clone(), j.clone());
             thread::spawn(move || {
                 while !j.settled.load(Relaxed) && !j.stop.load(Relaxed) { thread::sleep(Duration::from_millis(5)) }
-                if !j.stop.load(Relaxed) && os::blank_page().is_ok() && me.talk { println!("{:>6} ms  Paint is up", j.ended.elapsed().as_millis()) }
+                if !j.stop.load(Relaxed) && os::blank_page().is_ok() { me.note(|| format!("{:>6} ms  Paint is up", j.ended.elapsed().as_millis())) }
             });
         }
         // As many rounds as the job takes. It ends when it's finished, stopped, or nothing is happening.
         for round in 0.. {
             let t = Instant::now();
             let shots = if picture { view.pictures() } else { vec![] };
-            if self.talk { println!("{} pictures in {} ms, {} characters", shots.len(), t.elapsed().as_millis(), ask.len()) }
+            self.note(|| format!("{:>6} ms  asking, {} pictures in {} ms, {} characters", j.ended.elapsed().as_millis(), shots.len(), t.elapsed().as_millis(), ask.len()));
+            if round > 0 { self.say(Mode::Working, "Working out the next step", &last) }
             let (mut buf, mut end, mut failed) = (String::new(), None::<Next>, None::<String>);
             let r = {
                 let mut brain = self.brain.lock().unwrap();
                 let mut d = Doer { view: &view, stop: &j.stop, point: &os::point, allowed: yes, canvas: None, pen: String::new(), tools: None, playing: String::new() };
                 let mut line = |l: &str| {
                     if end.is_some() || failed.is_some() || j.stop.load(Relaxed) { return }
-                    let Some(a) = read(l) else { if self.talk && !l.trim().is_empty() { println!("not an action: {}", l.trim()) } return };
+                    let Some(a) = read(l) else { if !l.trim().is_empty() { self.note(|| format!("not an action: {}", l.trim())) } return };
                     let more = || did == 0 && *self.hold.lock().unwrap() > Instant::now() && j.ended.elapsed() < Duration::from_secs(5);
                     while (!j.settled.load(Relaxed) || more()) && !j.stop.load(Relaxed) { thread::sleep(Duration::from_millis(5)) }
                     if j.stop.load(Relaxed) { return }
-                    if self.talk { println!("{:>6} ms  {}", j.ended.elapsed().as_millis(), l.trim()) }
+                    self.note(|| format!("{:>6} ms  {}", j.ended.elapsed().as_millis(), l.trim()));
                     let name = match &a { Action::Click { id: Some(i), .. } | Action::Close { id: Some(i), .. } => view.screen.elements.iter().find(|e| e.id == *i).map(|e| e.name.clone()), Action::Click { name, .. } => name.clone(), _ => None };
                     if !matches!(a, Action::Look | Action::Done { .. } | Action::Ignore | Action::Ask { .. } | Action::Wait { .. }) {
                         first.get_or_insert_with(|| began.elapsed());
@@ -568,6 +612,7 @@ impl App {
                         if log.len() > 12 { log.pop_front(); }
                         opened |= matches!(a, Action::Url { .. });
                         self.say(Mode::Working, &label(&a, name.as_deref(), false), "");
+                        last = label(&a, name.as_deref(), true);
                     }
                     d.allowed = yes || match name.as_deref() { Some(n) => asked_for(&own, n), None => matches!(a, Action::Type { .. } | Action::Key { .. }) && said_send(&own) };
                     if name.as_deref().is_some_and(grave) || matches!(a, Action::Type { enter: true, .. } | Action::Click { x: Some(_), .. }) || matches!(&a, Action::Key { keys } if enters(keys)) { yes = false }
@@ -580,7 +625,7 @@ impl App {
                     }
                 };
                 if round == 0 && sure { self.show(|u| { u.mode = Mode::Working; u.text = sentence(&wish); u.note.clear() }) }
-                let r = brain.ask(&ask, &shots, &j.stop, &mut |t| {
+                let r = brain.ask(&ask, &shots, std::mem::take(&mut plain), &j.stop, &mut |t| {
                     buf.push_str(t);
                     while let Some(i) = buf.find('\n') { let l: String = buf.drain(..=i).collect(); line(&l) }
                     // Act the moment an action is complete rather than waiting for the next line to begin.
@@ -602,8 +647,8 @@ impl App {
                 if over { own.clear(); yes = false; did = 0; first = None; began = extra[0].ended }
                 for n in extra.iter().filter(|n| instant::for_us(&n.text, false)) { own += " "; own += &instant::clean(&n.text).1 }
                 let new = new.join(", then ");
-                ask = if over { log.clear(); format!("{}\nUSER SAID: {new}", view.describe(true)) }
-                    else { format!("The screen now:\n{}\n{}The user has just added something. If it changes the job, follow it now. If it's another job, do it after this one. If it wasn't for you, carry on.\nUSER SAID: {wish}, then: {new}", view.describe(true), so_far(&log)) };
+                ask = if over { log.clear(); format!("{}\nUSER SAID: {new}", view.describe(true, if sees { &wish } else { "" })) }
+                    else { format!("The screen now:\n{}\n{}The user has just added something. If it changes the job, follow it now. If it's another job, do it after this one. If it wasn't for you, carry on.\nUSER SAID: {wish}, then: {new}", view.describe(true, if sees { &wish } else { "" }), so_far(&log)) };
                 wish = if over { new } else { format!("{wish}, then: {new}") };
                 continue;
             }
@@ -612,11 +657,12 @@ impl App {
                 if problems > 3 { return self.say(Mode::Problem, &e, "") }
                 view = Arc::new(View::now());
                 picture = true;
-                ask = format!("That step failed: {e}\nThe screen now:\n{}\n{}Try another way, or finish with done if it can't be done.\nUSER SAID: {wish}", view.describe(true), so_far(&log));
+                ask = format!("That step failed: {e}\nThe screen now:\n{}\n{}Try another way, or finish with done if it can't be done.\nUSER SAID: {wish}", view.describe(true, if sees { &wish } else { "" }), so_far(&log));
                 continue;
             }
             match end {
                 Some(Next::Look) => {
+                    self.say(Mode::Working, "Checking the screen", &last);
                     // Looking again and again without doing anything means it's stuck.
                     still += 1;
                     if still > 12 { return self.say(Mode::Problem, "Nothing was changing, so I stopped", "") }
@@ -624,7 +670,7 @@ impl App {
                     view = Arc::new(settle(&j.stop, opened));
                     opened = false;
                     picture = true;
-                    ask = format!("The screen now:\n{}\n{}Carry on until it's finished.\nUSER SAID: {wish}", view.describe(true), so_far(&log));
+                    ask = format!("The screen now:\n{}\n{}Carry on until it's finished.\nUSER SAID: {wish}", view.describe(true, if sees { &wish } else { "" }), so_far(&log));
                 }
                 Some(Next::Ask(q)) => { *self.asking.lock().unwrap() = Some(q.clone()); return self.say(Mode::Ask, &q, "") }
                 Some(Next::Ignore) => { self.ignored.store(!j.acted.load(Relaxed), Relaxed); return self.show(|u| u.mode = Mode::Idle) }
@@ -703,6 +749,11 @@ fn label(a: &Action, name: Option<&str>, past: bool) -> String {
         Action::Volume { .. } => "Volume".into(),
         _ => p("Working", "Done"),
     }
+}
+
+fn log_file(talk: bool) -> Option<Mutex<std::fs::File>> {
+    if talk { return None }
+    std::fs::OpenOptions::new().append(true).open(std::env::current_exe().ok()?.with_file_name("log.txt")).ok().map(Mutex::new)
 }
 
 fn key_page(name: &str) -> &'static str {

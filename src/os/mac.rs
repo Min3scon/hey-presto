@@ -96,7 +96,7 @@ fn rect(pos: &CFType, size: &CFType) -> Rect {
     corners(CGRect::new(p, s))
 }
 
-fn corners(r: CGRect) -> Rect {
+pub(super) fn corners(r: CGRect) -> Rect {
     [r.origin.x, r.origin.y, r.origin.x + r.size.width, r.origin.y + r.size.height].map(|v| v.round() as i32)
 }
 
@@ -135,6 +135,13 @@ pub fn screens() -> Vec<[i32; 4]> {
     let (mut ids, mut n) = ([0; 16], 0);
     unsafe { CGGetActiveDisplayList(16, ids.as_mut_ptr(), &mut n) };
     ids[..n as usize].iter().map(|i| corners(CGDisplayBounds(*i))).collect()
+}
+
+/// The time in UTC, for the log.
+pub fn clock() -> String {
+    let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let d = s.as_secs() % 86400;
+    format!("{:02}:{:02}:{:02}.{:03}", d / 3600, d / 60 % 60, d % 60, s.subsec_millis())
 }
 
 /// How long since the mouse or keyboard was last used.
@@ -189,7 +196,9 @@ pub fn read_text(area: [i32; 4]) -> Vec<(String, [i32; 4])> {
         }
         Some(out)
     };
-    autoreleasepool(|_| go()).unwrap_or_default()
+    // Presto's own bar shows what was just said, so its words would always match.
+    let bar = super::mac_ui::bar_rect();
+    autoreleasepool(|_| go()).unwrap_or_default().into_iter().filter(|(_, r)| empty(overlap(*r, bar))).collect()
 }
 
 pub fn windows() -> Vec<Win> {

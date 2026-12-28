@@ -53,7 +53,7 @@ fn main() -> anyhow::Result<()> {
         }
         Some("see") => {
             let v = act::View::now();
-            print!("{}", v.describe(true));
+            print!("{}", v.describe(true, ""));
             if let Some(f) = a.get(1) { for (i, p) in v.pictures().iter().enumerate() { std::fs::write(format!("{f}{i}.jpg"), p)? } }
             let t = std::time::Instant::now();
             let r: Vec<_> = v.areas().into_iter().flat_map(os::read_text).collect();

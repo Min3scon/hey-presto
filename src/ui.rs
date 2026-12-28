@@ -214,7 +214,8 @@ pub fn paint_all(u: &Ui, k: f32, room: f32) -> Painted {
         right -= p.button("No", right, cy, 20.0, false, Hit::No) + 8.0;
         p.button("Yes", right, cy, 20.0, true, Hit::Yes);
     } else if u.mode == Mode::Working {
-        p.button("Stop", right, cy, 18.0, false, Hit::Stop);
+        right -= p.button("Stop", right, cy, 18.0, false, Hit::Stop);
+        if note_w > 0.0 { p.text(&u.note, right - note_w + 4.0, cy, 18.0, false, DIM); }
     } else if note_w > 0.0 {
         p.text(&u.note, right - note_w + 14.0, cy, 18.0, false, DIM);
     }

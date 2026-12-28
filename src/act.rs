@@ -137,8 +137,25 @@ impl View {
         [self.screen.area[0] + (x * self.scale) as i32, self.screen.area[1] + (y * self.scale) as i32]
     }
 
+    /// The web pages in view, so they can be brought back later. Private windows are left out.
+    pub fn pages(&self) -> Vec<Page> {
+        let e = &self.screen.elements;
+        if e.iter().any(|e| ["incognito", "inprivate", "private browsing"].iter().any(|p| e.kind == "button" && e.name.to_lowercase().starts_with(p))) { return vec![] }
+        e.iter().filter(|e| e.kind == "edit" && e.name.to_lowercase().contains("address")).filter_map(|b| {
+            let w = self.screen.windows.iter().find(|w| crate::instant::browser(&w.app) && holds(w.rect, middle(b.rect)))?;
+            let v = b.value.trim();
+            // Half an address, or a search being typed, isn't a page.
+            if v.contains(' ') || !v.trim_start_matches("https://").trim_start_matches("http://").split('/').next()?.contains('.') { return None }
+            let t = w.title.rsplit_once(" - ").map_or(w.title.as_str(), |t| t.0);
+            let title = t.strip_prefix('(').and_then(|r| r.split_once(") ")).map_or(t, |r| r.1).to_string();
+            let also = e.iter().filter(|e| w.front && e.kind == "link" && e.name.len() <= 30).take(80).map(|e| e.name.to_lowercase()).collect::<Vec<_>>().join("\n");
+            Some(Page { title, url: if v.contains("://") { v.into() } else { format!("https://{v}") }, also })
+        }).collect()
+    }
+
     /// `all` lists the front window's controls too. They slow the AI down by about half a second, so leave them out when they can't matter.
-    pub fn describe(&self, all: bool) -> String {
+    /// With `said`, only the ones likeliest to be meant, for an AI that can see the rest in the picture.
+    pub fn describe(&self, all: bool, said: &str) -> String {
         let short = |s: &str, n: usize| s.replace(['\n', '\r', '"'], " ").chars().take(n).collect::<String>();
         let a = self.screen.area;
         let mut t = format!("SCREEN {}x{}\nWINDOWS (* is in front, then the most recently used first):\n", wide(a, LONG), ((a[3] - a[1]) as f64 / self.scale) as i32);
@@ -152,7 +169,8 @@ impl View {
         t += "CONTROLS in the front window:\n";
         let mut tab = [0; 4];
         // The nearest things matter most; a long page would only slow the AI down.
-        for e in self.screen.elements[..self.main].iter().take(160) {
+        let (list, left) = likely(&self.screen.elements[..self.main], said);
+        for e in list {
             let r = e.rect;
             // A tab's own close and mute buttons say nothing the tab doesn't.
             if matches!(e.name.as_str(), "Minimise" | "Minimize" | "Restore" | "Maximise" | "Maximize") { continue }
@@ -164,6 +182,7 @@ impl View {
             if e.kind != "tab" { t += &format!(" @{},{}", c[0], c[1]) }
             t.push('\n');
         }
+        if left > 0 { t += &format!("({left} more left out. Click those by x and y from the picture.)\n") }
         let rest = &self.screen.elements[self.main..];
         if !rest.is_empty() { t += "CONTROLS on the other screens, by id only:\n" }
         for e in rest.iter().filter(|e| matches!(e.kind, "link" | "button" | "tab" | "edit")).take(50) { t += &format!("{} {} \"{}\"\n", e.id, e.kind, short(&e.name, 70)) }
@@ -181,6 +200,10 @@ impl View {
         self.screen.elements.iter().find(|e| e.id == id).ok_or_else(|| anyhow!("That control is no longer there"))
     }
 }
+
+/// A web page that has been on screen. Kept in memory only.
+#[derive(Clone)]
+pub struct Page { pub title: String, pub url: String, pub also: String }
 
 #[derive(Debug, PartialEq)]
 pub enum Next { Go, Look, Ask(String), Done(String), Ignore }
@@ -213,6 +236,21 @@ pub fn risky(name: &str) -> bool {
 fn careful(e: &Element) -> bool {
     let n = e.name.to_lowercase();
     risky(&n) || (!matches!(e.kind, "link" | "tab" | "item" | "edit" | "document") && grave(&n))
+}
+
+/// The controls worth telling the AI about, in the order they're on screen, and how many were left out.
+fn likely<'a>(all: &'a [Element], said: &str) -> (Vec<&'a Element>, usize) {
+    const DULL: &str = " the a an that this one ones it its he she they his her of on in to with where who and no other play open put go click press video says my i ";
+    let words = |t: &str| -> Vec<String> { t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 1 && !DULL.contains(&format!(" {w} "))).map(|w| w.trim_end_matches('s').to_string()).collect() };
+    let want = words(said);
+    let many = want.iter().any(|w| matches!(w.as_str(), "tab" | "all" | "every" | "everything" | "each"));
+    if said.is_empty() || many || all.len() <= 30 { return (all.iter().take(160).collect(), 0) }
+    let mut v: Vec<(usize, &Element)> = all.iter().enumerate().collect();
+    // Named by the user first, then boxes to type in, then from the top of the window down.
+    v.sort_by_cached_key(|(_, e)| { let n = words(&e.name); (std::cmp::Reverse(want.iter().filter(|w| n.contains(w)).count()), match e.kind { "edit" => 0, "tab" => 2, _ => 1 }, e.rect[1]) });
+    v.truncate(30);
+    v.sort_by_key(|x| x.0);
+    (v.into_iter().map(|x| x.1).collect(), all.len() - 30)
 }
 
 /// Any risky word in a name short enough to be a button's.
@@ -504,6 +542,19 @@ mod tests {
         for k in ["enter", "ctrl+return", "Tab Enter", "numpadenter"] { assert!(enters(k), "{k}") }
         assert!(!enters("ctrl+s") && !enters("tab"));
         assert!(asked_for("send it to sam", "Send") && !asked_for("write to sam", "Send") && !asked_for("buy it", "Buy now"));
+    }
+
+    #[test]
+    fn tells_the_ai_about_the_likeliest_controls() {
+        let e = |i: usize, kind, name: &str| Element { id: format!("e{i}"), kind, name: name.into(), value: String::new(), selected: false, rect: [0, i as i32 * 10, 50, i as i32 * 10 + 8], handle: os::nothing() };
+        let mut all: Vec<Element> = (0..60).map(|i| e(i, "link", "Something")).collect();
+        all.push(e(60, "link", "Peru travel guide"));
+        all.push(e(61, "edit", "Message"));
+        let (v, left) = likely(&all, "play the peru one");
+        assert_eq!((v.len(), left), (30, 32));
+        assert!(v.iter().any(|e| e.id == "e60") && v.iter().any(|e| e.id == "e61") && v[0].id == "e0");
+        assert_eq!(likely(&all, "close all tabs but this").1, 0);
+        assert_eq!(likely(&all, "").0.len(), 62);
     }
 
     #[test]

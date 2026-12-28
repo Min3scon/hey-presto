@@ -1,5 +1,5 @@
 //! The two see-through windows on a Mac: the bar, and the pointer that shows where Presto is working.
-use super::{Pt, mac::{ask_permission, data_dir, room}};
+use super::{Pt, mac::{ask_permission, corners, data_dir, room}};
 use crate::ui::{Hit, Painted, icon, pointer};
 use anyhow::{Result, anyhow};
 use dispatch2::{DispatchQueue, DispatchTime};
@@ -9,7 +9,7 @@ use objc2_core_foundation::{CFData, CFRetained, CGPoint};
 use objc2_core_graphics::*;
 use objc2_foundation::{NSData, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::{CALayer, CATransaction};
-use std::{cell::{Cell, OnceCell, RefCell}, ffi::c_void, ptr::null_mut, sync::atomic::{AtomicBool, Ordering::Relaxed}, time::Duration};
+use std::{cell::{Cell, OnceCell, RefCell}, ffi::c_void, ptr::null_mut, sync::atomic::{AtomicBool, Ordering::Relaxed}, sync::Mutex, time::Duration};
 
 pub struct Hooks {
     /// Given the scale and the height of the screen.
@@ -38,6 +38,8 @@ struct State {
 thread_local!(static STATE: OnceCell<State> = const { OnceCell::new() });
 static UP: AtomicBool = AtomicBool::new(false);
 static WAITING: AtomicBool = AtomicBool::new(false);
+/// Where the bar is, for the reader, which runs on another thread and may not ask the window.
+static BAR: Mutex<[i32; 4]> = Mutex::new([0; 4]);
 
 fn state(f: impl FnOnce(&State)) { STATE.with(|s| if let Some(s) = s.get() { f(s) }) }
 
@@ -68,6 +70,14 @@ pub fn quit() {
     })
 }
 
+pub fn bar_rect() -> [i32; 4] { *BAR.lock().unwrap() }
+
+fn keep(bar: &NSPanel) {
+    let z = bar.frame();
+    // Flipping is the same sum both ways.
+    *BAR.lock().unwrap() = corners(frame(z.origin.x, z.origin.y, z.size.width, z.size.height));
+}
+
 /// AppKit measures up from the bottom of the main screen; everything else here measures down from its top.
 fn frame(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, CGDisplayBounds(CGMainDisplayID()).size.height - y - h), NSSize::new(w, h))
@@ -92,6 +102,7 @@ fn redraw(s: &State) {
     CATransaction::begin();
     CATransaction::setDisableActions(true);
     s.bar.setFrame_display(frame((x - w / 2.0).min(r[2] - w).max(r[0]), y.min(r[3] - h).max(r[1]), w, h), false);
+    keep(&s.bar);
     show(&s.face, &p.pix);
     CATransaction::commit();
     s.hits.replace(p.hits);
@@ -135,6 +146,7 @@ define_class!(
                 s.at.set([c.x + held[0], c.y + held[1]]);
                 let z = s.bar.frame().size;
                 s.bar.setFrameOrigin(frame(s.at.get()[0] - z.width / 2.0, s.at.get()[1], z.width, z.height).origin);
+                keep(&s.bar);
             })
         }
 

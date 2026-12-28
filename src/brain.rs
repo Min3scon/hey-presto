@@ -86,7 +86,7 @@ fn command(p: &Path, dir: &Path) -> Command {
 
 /// Claude Code, started once and kept ready so each request skips the start-up wait.
 /// `owed` means the last answer was complete but its closing line is still to come. `told` means it knows what was said before it started.
-struct Warm { child: Child, input: ChildStdin, lines: Receiver<String>, turns: u32, owed: bool, told: bool }
+struct Warm { child: Child, input: ChildStdin, lines: Receiver<String>, turns: u32, owed: bool, told: bool, model: String }
 
 impl Drop for Warm { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); } }
 
@@ -95,6 +95,10 @@ fn reader(r: impl Read + Send + 'static) -> Receiver<String> {
     std::thread::spawn(move || for l in BufReader::new(r).lines() { let Ok(l) = l else { break }; if tx.send(l).is_err() { break } });
     rx
 }
+
+/// Sonnet gets screens right; Haiku is quicker, and just as good at a plain question.
+const SMART: &str = "claude-sonnet-5-6";
+const QUICK: &str = "claude-haiku-5-5";
 
 impl Warm {
     /// The first request on a fresh start is the slow one, so spend it now.
@@ -106,7 +110,7 @@ impl Warm {
 
     fn start(dir: &Path, a: &Account) -> Result<Self> {
         let p = find("claude").ok_or_else(|| anyhow!("Claude Code isn't installed"))?;
-        let model = if a.model.is_empty() { "claude-sonnet-5-6" } else { &a.model };
+        let model = if a.model.is_empty() { SMART } else { &a.model };
         let mut c = command(&p, dir);
         c.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--tools", "", "--strict-mcp-config",
             "--disable-slash-commands", "--no-session-persistence", "--effort", "low", "--model", model, "--system-prompt", &system()]);
@@ -115,12 +119,19 @@ impl Warm {
         os::tie(&child);
         let input = child.stdin.take().unwrap();
         let lines = reader(child.stdout.take().unwrap());
-        Ok(Self { child, input, lines, turns: 0, owed: false, told: false })
+        Ok(Self { child, input, lines, turns: 0, owed: false, told: false, model: model.into() })
     }
 
     fn send(&mut self, v: Value) -> Result<()> {
         writeln!(self.input, "{v}")?;
         Ok(self.input.flush()?)
+    }
+
+    /// Changing model takes a few milliseconds, where a second Claude kept ready would take another 400 MB.
+    fn switch(&mut self, model: &str) -> Result<()> {
+        if self.model == model { return Ok(()) }
+        self.model = model.into();
+        self.send(json!({"type":"control_request","request_id":format!("model{}", self.turns),"request":{"subtype":"set_model","model":model}}))
     }
 
     fn ask(&mut self, text: &str, pictures: &[Vec<u8>], stop: &AtomicBool, say: &mut dyn FnMut(&str)) -> Result<()> {
@@ -361,7 +372,11 @@ impl Brain {
     pub fn cool_down(&self) { if let Ok(mut w) = self.warm.try_lock() { *w = None } }
 
     /// Sends one request and passes back the reply as it arrives. Tries each account in turn.
-    pub fn ask(&mut self, text: &str, pictures: &[Vec<u8>], stop: &AtomicBool, say: &mut dyn FnMut(&str)) -> Result<()> {
+    /// Whether the AI that's next in line can see pictures.
+    pub fn sees(&self) -> bool { self.order().first().is_some_and(|a| matches!(a.kind.as_str(), "claude" | "key")) }
+
+    /// `plain` is for a question that has nothing to do with the screen.
+    pub fn ask(&mut self, text: &str, pictures: &[Vec<u8>], plain: bool, stop: &AtomicBool, say: &mut dyn FnMut(&str)) -> Result<()> {
         let mut why = String::new();
         for a in self.order() {
             let mut got = String::new();
@@ -373,7 +388,8 @@ impl Brain {
                     let r = match w.as_mut() {
                         Some(w) => {
                             let before = if std::mem::replace(&mut w.told, true) { String::new() } else { earlier(&self.past) };
-                            w.ask(&format!("{before}{text}"), pictures, stop, &mut tell)
+                            let model = if plain { QUICK } else { SMART };
+                            if a.model.is_empty() { w.switch(model) } else { Ok(()) }.and_then(|_| w.ask(&format!("{before}{text}"), pictures, stop, &mut tell))
                         }
                         None => Err(anyhow!("Claude Code didn't start")),
                     };
@@ -484,7 +500,7 @@ mod tests {
         ]);
         let mut got = String::new();
         let t = Instant::now();
-        b.ask("USER SAID: hi", &[], &AtomicBool::new(false), &mut |s| got += s).unwrap();
+        b.ask("USER SAID: hi", &[], false, &AtomicBool::new(false), &mut |s| got += s).unwrap();
         assert_eq!((got.as_str(), b.used.as_str()), (r#"{"do":"ignore"}"#, "Fresh"));
         assert!(t.elapsed() < Duration::from_secs(1), "switching took {:?}", t.elapsed());
         assert_eq!(b.resting(), vec![("Full".to_string(), "limit reached".to_string())]);
@@ -494,9 +510,9 @@ mod tests {
     #[test]
     fn says_so_when_every_account_is_used_up() {
         let mut b = brain(vec![Account::key("Full", &fake("429 Too Many Requests", "{}"), "m")]);
-        let e = b.ask("USER SAID: hi", &[], &AtomicBool::new(false), &mut |_| {}).unwrap_err().to_string();
+        let e = b.ask("USER SAID: hi", &[], false, &AtomicBool::new(false), &mut |_| {}).unwrap_err().to_string();
         assert!(e.contains("limit"), "{e}");
-        let e = b.ask("USER SAID: hi", &[], &AtomicBool::new(false), &mut |_| {}).unwrap_err().to_string();
+        let e = b.ask("USER SAID: hi", &[], false, &AtomicBool::new(false), &mut |_| {}).unwrap_err().to_string();
         assert!(e.contains("Full: limit reached"), "{e}");
     }
 

@@ -117,6 +117,12 @@ pub fn screens() -> Vec<[i32; 4]> {
     v
 }
 
+/// The time of day, for the log.
+pub fn clock() -> String {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!("{:02}:{:02}:{:02}.{:03}", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds)
+}
+
 /// How long since the mouse or keyboard was last used.
 pub fn idle() -> Duration {
     let mut i = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
@@ -491,7 +497,7 @@ pub fn place_of(e: &Handle) -> Option<[i32; 4]> {
 
 /// A stand-in for tests.
 #[cfg(test)]
-pub fn nothing() -> Handle { uia().map(|a| unsafe { Handle(a.GetRootElement().unwrap()) }).unwrap() }
+pub fn nothing() -> Handle { static ONE: Mutex<()> = Mutex::new(()); let _one = ONE.lock(); uia().map(|a| unsafe { Handle(a.GetRootElement().unwrap()) }).unwrap() }
 
 pub fn focus_element(e: &Handle) -> bool {
     unsafe { e.0.SetFocus().is_ok() }
