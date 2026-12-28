@@ -32,6 +32,9 @@ impl Recogniser {
         c.model_config.model_type = Some("nemo_transducer".into());
         c.model_config.num_threads = 2;
         c.decoding_method = Some("greedy_search".into());
+        // onnxruntime's memory pool only ever grows, to fit the longest phrase so far, so do without it.
+        let f = std::env::temp_dir().join("presto-ears.cfg");
+        if std::fs::write(&f, "EnableCpuMemArena=0\n").is_ok() { c.model_config.provider = Some(format!("cpu:{}", f.display())) }
         let r = Self(OfflineRecognizer::create(&c).ok_or_else(|| anyhow!("The speech files in {} are missing or damaged", dir.display()))?);
         r.words(16000, &vec![0.0; 16000], 1.0); // the first go is the slow one, so spend it now
         Ok(r)

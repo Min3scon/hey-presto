@@ -12,7 +12,7 @@ pub enum Action {
     Open { app: String },
     Url { url: String },
     Focus { window: String },
-    Play { channel: Option<String>, about: Option<String>, search: Option<String> },
+    Play { channel: Option<String>, about: Option<String>, search: Option<String>, video: Option<String> },
     Click { id: Option<String>, name: Option<String>, x: Option<f64>, y: Option<f64>, #[serde(default = "one")] count: u8, #[serde(default)] right: bool },
     Type { text: String, #[serde(default)] enter: bool, id: Option<String> },
     Key { keys: String },
@@ -140,10 +140,13 @@ impl View {
     /// The web pages in view, so they can be brought back later. Private windows are left out.
     pub fn pages(&self) -> Vec<Page> {
         let e = &self.screen.elements;
-        if e.iter().any(|e| ["incognito", "inprivate", "private browsing"].iter().any(|p| e.kind == "button" && e.name.to_lowercase().starts_with(p))) { return vec![] }
-        e.iter().filter(|e| e.kind == "edit" && e.name.to_lowercase().contains("address")).filter_map(|b| {
+        let has = |s: &str, l: &[&str]| { let s = s.to_lowercase(); l.iter().any(|p| s.contains(p)) };
+        const PRIVATE: &[&str] = &["incognito", "inprivate", "private browsing"];
+        if e.iter().any(|e| matches!(e.kind, "button" | "combo") && has(&e.name, PRIVATE)) { return vec![] }
+        e.iter().filter(|e| e.kind == "edit" && has(&e.name, &["address and search", "enter address", "address field"])).filter_map(|b| {
             let w = self.screen.windows.iter().find(|w| crate::instant::browser(&w.app) && holds(w.rect, middle(b.rect)))?;
             let v = b.value.trim();
+            if has(&w.title, PRIVATE) || v.len() > 300 || has(v, &["token", "code=", "key=", "oauth", "password", "session"]) { return None }
             // Half an address, or a search being typed, isn't a page.
             if v.contains(' ') || !v.trim_start_matches("https://").trim_start_matches("http://").split('/').next()?.contains('.') { return None }
             let t = w.title.rsplit_once(" - ").map_or(w.title.as_str(), |t| t.0);
@@ -206,7 +209,7 @@ impl View {
 pub struct Page { pub title: String, pub url: String, pub also: String }
 
 #[derive(Debug, PartialEq)]
-pub enum Next { Go, Look, Ask(String), Done(String), Ignore }
+pub enum Next { Go, Look, Ask(String), Done(String), Ignore, List(String) }
 
 pub struct Doer<'a> {
     pub view: &'a View,
@@ -386,7 +389,7 @@ impl Doer<'_> {
     /// Opens a page, in the tab this job has just made if it's the same site.
     fn go(&mut self, url: &str) -> Result<()> {
         if self.home.take().is_some_and(|h| crate::instant::host(url).ends_with(&h)) && os::windows().iter().any(|w| w.front && crate::instant::browser(&w.app)) {
-            let bar = os::look().elements.into_iter().find(|e| e.kind == "edit" && e.name.to_lowercase().contains("address"));
+            let bar = os::look().elements.into_iter().find(|e| e.kind == "edit" && ["address and search", "enter address", "address field"].iter().any(|n| e.name.to_lowercase().contains(n)));
             if bar.is_some_and(|b| os::focus_element(&b.handle)) {
                 os::keys(&format!("{}+a", os::MOD))?;
                 os::type_text(url);
@@ -417,7 +420,16 @@ impl Doer<'_> {
                 if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains(char::is_whitespace) { bail!("That isn't a web address") }
                 self.go(url)?
             }
-            Action::Play { channel: Some(c), about, .. } => { let (u, title) = crate::tube::latest(c, about.as_deref().unwrap_or(""))?; self.go(&u)?; self.playing = title }
+            Action::Play { video: Some(id), .. } => { let u = crate::tube::address(id)?; self.go(&u)? }
+            Action::Play { channel: Some(c), about, .. } => {
+                let ch = crate::tube::channel(c)?;
+                // Titles often don't say what kind of video it is, so that takes some understanding.
+                let extra = ch.extra(c);
+                if about.as_deref().is_some_and(|a| !a.trim().is_empty()) || !extra.is_empty() && extra.len() < c.split_whitespace().count() { return Ok(Next::List(ch.list())) }
+                let v = ch.newest().ok_or_else(|| anyhow!("{} has no videos", ch.name))?;
+                self.go(&crate::tube::address(v.id())?)?;
+                self.playing = v.title.clone()
+            }
             Action::Play { search: Some(s), .. } => { let u = crate::tube::top(s)?; self.go(&u)? }
             Action::Play { .. } => bail!("The AI didn't say what to play"),
             Action::Focus { window } => { self.canvas = None; os::focus(window)? }
