@@ -297,7 +297,15 @@ impl App {
         let pages = self.pages.lock().unwrap();
         let p = if words.is_empty() { pages.iter().rev().find(|p| tab(p).is_none())? } else {
             // The newest of the best.
-            pages.iter().map(|p| (instant::fits(&words, &p.title, &p.also), p)).filter(|x| x.0 > 0).max_by_key(|x| x.0)?.1
+            match pages.iter().map(|p| (instant::fits(&words, &p.title, &p.also), p)).filter(|x| x.0 > 0).max_by_key(|x| x.0) {
+                Some(p) => p.1,
+                // Not seen on screen yet, but it may be in another tab.
+                None => {
+                    let v = seen?;
+                    let id = v.screen.elements.iter().filter(|e| e.kind == "tab").map(|e| (instant::fits(&words, &e.name, ""), e)).filter(|x| x.0 > 0).max_by_key(|x| x.0)?.1.id.clone();
+                    return Some((vec![Action::Click { id: Some(id), name: None, x: None, y: None, count: 1, right: false }], Some(v)))
+                }
+            }
         };
         Some(match tab(p) {
             Some(id) => (vec![Action::Click { id: Some(id), name: None, x: None, y: None, count: 1, right: false }], seen.clone()),
@@ -534,7 +542,7 @@ impl App {
         if j.plan.is_empty() { return true }
         j.acted.store(true, Relaxed);
         let v = j.view.clone().unwrap_or_else(|| Arc::new(View::blank()));
-        let mut d = Doer { view: &v, stop: &j.stop, point: &os::point, allowed: true, canvas: None, pen: String::new(), tools: None, playing: String::new() };
+        let mut d = Doer { view: &v, stop: &j.stop, point: &os::point, allowed: true, canvas: None, pen: String::new(), tools: None, playing: String::new(), home: None, loading: false };
         let mut end = String::new();
         let page = |a: &Action| matches!(a, Action::Url { .. } | Action::Play { .. });
         for (i, a) in j.plan.iter().enumerate() {
@@ -552,13 +560,16 @@ impl App {
 
     fn think(self: &Arc<Self>, j: &Job) {
         let fresh = self.seen().filter(|_| !j.yes && j.plan.is_empty()).map(|v| v.1);
-        let page = j.plan.iter().any(|a| matches!(a, Action::Url { .. } | Action::Play { .. }));
-        let mut view = fresh.unwrap_or_else(|| Arc::new(if j.plan.is_empty() || self.dry { View::now() } else { settle(&j.stop, page) }));
+        let page = matches!(j.plan.last(), Some(Action::Url { .. } | Action::Play { .. }));
+        // The AI can often say what to do on a page before it has loaded, so don't wait for it.
+        let opening = page || matches!(j.plan.last(), Some(Action::Open { .. }));
+        let mut view = fresh.unwrap_or_else(|| Arc::new(if j.plan.is_empty() || self.dry { View::now() } else if opening { View::front() } else { settle(&j.stop, page) }));
         // Seeing the screen costs time, so leave it out of the few requests that can't be about it.
         let mut plain = j.plan.is_empty() && !j.yes && instant::general(&j.text);
-        let mut picture = !plain && (instant::refers(&j.text) || !j.plan.is_empty());
+        let mut picture = !plain && !opening && (instant::refers(&j.text) || !j.plan.is_empty());
         let sees = self.brain.lock().unwrap().sees();
-        let already = if j.plan.is_empty() { String::new() } else { format!("\n(Already done, don't repeat: {}. Do the rest.)", j.plan.iter().map(|a| label(a, None, true)).collect::<Vec<_>>().join(", ")) };
+        let already = if j.plan.is_empty() { String::new() } else { format!("\n(Already done, don't repeat: {}.{} Do the rest.)", j.plan.iter().map(|a| label(a, None, true)).collect::<Vec<_>>().join(", "), if page { " It's still loading, so it isn't shown here. If you know a better address on that site for this, open it now and it takes its place. Otherwise look." } else { "" }) };
+        let mut home = match j.plan.last() { Some(Action::Url { url }) if url.trim_end_matches('/').matches('/').count() == 2 => Some(instant::host(url).to_string()), _ => None };
         let mut wish = instant::clean(&j.text).1;
         let before = if instant::earlier(&wish) { let p = self.pages.lock().unwrap(); if p.is_empty() { String::new() } else { format!("PAGES OPEN EARLIER, newest first. Go back to one with url:\n{}\n", p.iter().rev().take(10).map(|p| format!("\"{}\" {}", p.title, p.url)).collect::<Vec<_>>().join("\n")) } } else { String::new() };
         let mut ask = format!("{}\n{before}USER SAID: {wish}{already}", view.describe(picture, if sees { &wish } else { "" }));
@@ -568,7 +579,7 @@ impl App {
         // A yes is for the one step that was asked about.
         let mut yes = j.yes;
         let mut began = j.ended;
-        let (mut problems, mut first, mut did, mut opened) = (0, None::<Duration>, 0, false);
+        let (mut problems, mut first, mut did, mut opened) = (0, None::<Duration>, 0, page);
         // The last things done, so a long job can carry on even if the AI starts a new conversation.
         let mut log: VecDeque<String> = VecDeque::new();
         let mut still = 0;
@@ -594,7 +605,7 @@ impl App {
             let (mut buf, mut end, mut failed) = (String::new(), None::<Next>, None::<String>);
             let r = {
                 let mut brain = self.brain.lock().unwrap();
-                let mut d = Doer { view: &view, stop: &j.stop, point: &os::point, allowed: yes, canvas: None, pen: String::new(), tools: None, playing: String::new() };
+                let mut d = Doer { view: &view, stop: &j.stop, point: &os::point, allowed: yes, canvas: None, pen: String::new(), tools: None, playing: String::new(), home: home.take(), loading: opened };
                 let mut line = |l: &str| {
                     if end.is_some() || failed.is_some() || j.stop.load(Relaxed) { return }
                     let Some(a) = read(l) else { if !l.trim().is_empty() { self.note(|| format!("not an action: {}", l.trim())) } return };
@@ -703,12 +714,14 @@ fn settle(stop: &AtomicBool, page: bool) -> View {
     let begun = Instant::now();
     thread::sleep(Duration::from_millis(if page { 500 } else { 200 }));
     let mark = |v: &View| (v.screen.windows.iter().find(|w| w.front).map(|w| w.title.clone()), v.screen.elements.len() / 4);
-    let mut v = View::front();
+    // After opening something, the other screens would only slow the AI down.
+    let front = || { let mut v = View::front(); if page { v.others.clear() } v };
+    let mut v = front();
     loop {
         let old = mark(&v);
         if stop.load(Relaxed) || begun.elapsed() > Duration::from_secs(5) { return v }
         thread::sleep(Duration::from_millis(120));
-        v = View::front();
+        v = front();
         // A page that has only drawn its frame has links nowhere yet.
         if mark(&v) == old && (!page || v.screen.elements.iter().filter(|e| e.kind == "link").count() > 6 || begun.elapsed() > Duration::from_secs(3)) { return v }
     }

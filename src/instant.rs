@@ -160,6 +160,9 @@ pub fn steps(said: &str) -> (Vec<Action>, String) {
     (done, all[left..].join(", then "))
 }
 
+/// "https://www.bbc.co.uk/news" is on "bbc.co.uk".
+pub fn host(url: &str) -> &str { url.split('/').nth(2).unwrap_or("").trim_start_matches("www.") }
+
 pub fn browser(app: &str) -> bool { ["chrome", "edge", "firefox", "safari", "brave", "opera"].iter().any(|b| app.to_lowercase().contains(b)) }
 
 /// The first step on its own, and the rest.

@@ -17,7 +17,7 @@ ACTIONS
 {"do":"close","id":"e9"}                         close a listed tab, or "window":"title" to close a window
 {"do":"volume","to":40}                          0 to 100. For play or pause use key "playpause"
 {"do":"wait","for":"text","ms":3000}             wait until this text is on screen. Without "for", just waits
-{"do":"look"}                                    stop here and get a fresh list and picture of the screen, then carry on
+{"do":"look"}                                    stop here and get a fresh list and picture of the screen, then carry on. It waits for pages to load by itself, so never use wait before it
 {"do":"ask","text":"Send it to Sam?"}            ask yes or no, then stop
 {"do":"done","say":"short result"}               finish
 

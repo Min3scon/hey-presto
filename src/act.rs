@@ -35,7 +35,7 @@ pub struct View {
     pub scale: f64,
     /// How many of the controls are in the front window. The rest are on other monitors.
     main: usize,
-    others: Vec<[i32; 4]>,
+    pub others: Vec<[i32; 4]>,
 }
 
 const LONG: i32 = 1280;
@@ -219,6 +219,10 @@ pub struct Doer<'a> {
     /// The colour the pen has now, and where the fill tool and the brush are.
     pub pen: String,
     pub tools: Option<[Pt; 2]>,
+    /// The site whose front page was opened while the AI was thinking. A better page there takes its place.
+    pub home: Option<String>,
+    /// Something is still opening, and looking waits for it anyway.
+    pub loading: bool,
     /// Title of the video just put on.
     pub playing: String,
 }
@@ -238,19 +242,24 @@ fn careful(e: &Element) -> bool {
     risky(&n) || (!matches!(e.kind, "link" | "tab" | "item" | "edit" | "document") && grave(&n))
 }
 
+/// Each one makes the AI a little slower.
+const MOST: usize = 40;
+
 /// The controls worth telling the AI about, in the order they're on screen, and how many were left out.
 fn likely<'a>(all: &'a [Element], said: &str) -> (Vec<&'a Element>, usize) {
     const DULL: &str = " the a an that this one ones it its he she they his her of on in to with where who and no other play open put go click press video says my i ";
     let words = |t: &str| -> Vec<String> { t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 1 && !DULL.contains(&format!(" {w} "))).map(|w| w.trim_end_matches('s').to_string()).collect() };
     let want = words(said);
     let many = want.iter().any(|w| matches!(w.as_str(), "tab" | "all" | "every" | "everything" | "each"));
-    if said.is_empty() || many || all.len() <= 30 { return (all.iter().take(160).collect(), 0) }
+    if said.is_empty() || many || all.len() <= MOST { return (all.iter().take(160).collect(), 0) }
+    let size = |r: [i32; 4]| (r[2] - r[0]) as i64 * (r[3] - r[1]) as i64;
+    let page = all.iter().filter(|e| e.kind == "document").map(|e| e.rect).max_by_key(|r| size(*r));
     let mut v: Vec<(usize, &Element)> = all.iter().enumerate().collect();
-    // Named by the user first, then boxes to type in, then from the top of the window down.
-    v.sort_by_cached_key(|(_, e)| { let n = words(&e.name); (std::cmp::Reverse(want.iter().filter(|w| n.contains(w)).count()), match e.kind { "edit" => 0, "tab" => 2, _ => 1 }, e.rect[1]) });
-    v.truncate(30);
+    // Named by the user first, then boxes to type in, then what's on the page itself, where the things people want have longer names than the menus.
+    v.sort_by_cached_key(|(_, e)| { let n = words(&e.name); (std::cmp::Reverse(want.iter().filter(|w| n.contains(w)).count()), match e.kind { "edit" => 0, "tab" => 2, _ => 1 }, page.is_some_and(|p| !holds(p, middle(e.rect))), e.name.chars().count() < 12, e.rect[1]) });
+    v.truncate(MOST);
     v.sort_by_key(|x| x.0);
-    (v.into_iter().map(|x| x.1).collect(), all.len() - 30)
+    (v.into_iter().map(|x| x.1).collect(), all.len() - MOST)
 }
 
 /// Any risky word in a name short enough to be a button's.
@@ -374,7 +383,26 @@ impl Doer<'_> {
         Ok(())
     }
 
+    /// Opens a page, in the tab this job has just made if it's the same site.
+    fn go(&mut self, url: &str) -> Result<()> {
+        if self.home.take().is_some_and(|h| crate::instant::host(url).ends_with(&h)) && os::windows().iter().any(|w| w.front && crate::instant::browser(&w.app)) {
+            let bar = os::look().elements.into_iter().find(|e| e.kind == "edit" && e.name.to_lowercase().contains("address"));
+            if bar.is_some_and(|b| os::focus_element(&b.handle)) {
+                os::keys(&format!("{}+a", os::MOD))?;
+                os::type_text(url);
+                return os::keys("delete enter") // delete, or the browser may finish the address its own way
+            }
+        }
+        os::open_url(url)
+    }
+
     pub fn run(&mut self, a: &Action) -> Result<Next> {
+        let r = self.act(a);
+        if !matches!(a, Action::Wait { .. }) { self.loading = matches!(a, Action::Url { .. } | Action::Play { .. }) }
+        r
+    }
+
+    fn act(&mut self, a: &Action) -> Result<Next> {
         if self.stopped() { bail!("Stopped") }
         // In a chat or an email, Enter can send something that can't be taken back.
         let enter = match a { Action::Type { enter, .. } => *enter, Action::Key { keys } => enters(keys), _ => false };
@@ -387,10 +415,10 @@ impl Doer<'_> {
             Action::Open { app } => { self.canvas = None; os::open_app(app)? }
             Action::Url { url } => {
                 if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains(char::is_whitespace) { bail!("That isn't a web address") }
-                os::open_url(url)?
+                self.go(url)?
             }
-            Action::Play { channel: Some(c), about, .. } => { let (u, title) = crate::tube::latest(c, about.as_deref().unwrap_or(""))?; os::open_url(&u)?; self.playing = title }
-            Action::Play { search: Some(s), .. } => os::open_url(&crate::tube::top(s)?)?,
+            Action::Play { channel: Some(c), about, .. } => { let (u, title) = crate::tube::latest(c, about.as_deref().unwrap_or(""))?; self.go(&u)?; self.playing = title }
+            Action::Play { search: Some(s), .. } => { let u = crate::tube::top(s)?; self.go(&u)? }
             Action::Play { .. } => bail!("The AI didn't say what to play"),
             Action::Focus { window } => { self.canvas = None; os::focus(window)? }
             Action::Click { id: Some(id), count, right, .. } => {
@@ -475,7 +503,7 @@ impl Doer<'_> {
                     s.windows.iter().any(|w| w.front && w.title.to_lowercase().contains(&t)) || s.elements.iter().any(|e| e.name.to_lowercase().contains(&t))
                 });
             }
-            Action::Wait { ms, .. } => { self.wait(ms.unwrap_or(300).min(5000), || false); }
+            Action::Wait { ms, .. } => if !self.loading { self.wait(ms.unwrap_or(300).min(1000), || false); },
             Action::Look => return Ok(Next::Look),
             Action::Ask { text } => return Ok(Next::Ask(text.clone())),
             Action::Done { say } => return Ok(Next::Done(say.clone().unwrap_or_default())),
@@ -551,7 +579,7 @@ mod tests {
         all.push(e(60, "link", "Peru travel guide"));
         all.push(e(61, "edit", "Message"));
         let (v, left) = likely(&all, "play the peru one");
-        assert_eq!((v.len(), left), (30, 32));
+        assert_eq!((v.len(), left), (40, 22));
         assert!(v.iter().any(|e| e.id == "e60") && v.iter().any(|e| e.id == "e61") && v[0].id == "e0");
         assert_eq!(likely(&all, "close all tabs but this").1, 0);
         assert_eq!(likely(&all, "").0.len(), 62);
