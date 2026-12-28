@@ -98,21 +98,22 @@ Along with your words, the company gets the names of your open windows and, when
 
 ## Speed
 
-Measured on a Windows 10 desktop, from the moment you stop talking:
+Measured on a Windows 10 desktop:
 
-| You say | Time |
+| What | Time |
 |---|---|
-| "Open Chrome", "scroll down", volume | 0.3 s TODO-MEASURE |
-| "Put on the newest video from MKBHD" | 1.4 s TODO-MEASURE |
-| "Draw a house with a red roof and a yellow sun" (Claude) | first line after 1.4 s TODO-MEASURE, finished in 5 s TODO-MEASURE |
-| "How many people live in Japan?" (Claude) | 1.5 s TODO-MEASURE |
-| "Close every tab except this one" (Claude) | 2 to 3.5 s TODO-MEASURE |
+| "Open Chrome" | starts 0.2 s after you stop talking |
+| "How many people live in Japan?" (Claude) | answered 1.8 to 2.4 s after you stop talking |
+| A sudoku with 51 empty squares (Claude) | solved in 3.6 s |
+| Its reply to a chess move (Claude) | 1.1 s on average, or 0.2 s when it had guessed the move |
+
+The puzzle and the game were on practice pages, so a real website may be slower. Claude's times also depend on your connection and how busy it is.
+
+While it waits it uses under 2% of one processor core and about 165 MB of memory, most of it the speech model. Claude's own helper takes about 400 MB more, and closes after ten minutes without use.
+
+"Draw a house with a red roof and a yellow sun" gave this:
 
 ![The house it drew](assets/house.png)
-
-Claude's times depend on your connection and how busy it is.
-
-While it waits it uses no measurable processor time TODO-MEASURE and about 135 MB TODO-MEASURE of memory, nearly all of it the speech model. Claude's own helper takes about 400 MB TODO-MEASURE more, and closes after ten minutes without use.
 
 ## Build it
 
