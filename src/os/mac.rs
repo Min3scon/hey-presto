@@ -511,6 +511,9 @@ pub fn scroll(by: i32) {
     mouse(CGEventType::MouseMoved, home, 0);
 }
 
+/// shortcut: drawings on a Mac are black. Find jspaint's row of colours when they should be coloured.
+pub fn toolbox(_: [i32; 4]) -> Option<[i32; 4]> { None }
+
 /// Press and move through every point in one go.
 pub fn stroke(points: &[Pt], mut each: impl FnMut(Pt) -> bool) -> Result<()> {
     hands()?;
