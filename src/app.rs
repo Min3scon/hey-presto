@@ -363,7 +363,7 @@ impl App {
                     while (!j.settled.load(Relaxed) || more()) && !j.stop.load(Relaxed) { thread::sleep(Duration::from_millis(5)) }
                     if j.stop.load(Relaxed) { return }
                     if self.talk { println!("{:>6} ms  {}", j.ended.elapsed().as_millis(), l.trim()) }
-                    let name = match &a { Action::Click { id: Some(i), .. } | Action::Close { id: Some(i), .. } => view.screen.elements.iter().find(|e| e.id == *i).map(|e| e.name.clone()), _ => None };
+                    let name = match &a { Action::Click { id: Some(i), .. } | Action::Close { id: Some(i), .. } => view.screen.elements.iter().find(|e| e.id == *i).map(|e| e.name.clone()), Action::Click { name, .. } => name.clone(), _ => None };
                     if !matches!(a, Action::Look | Action::Done { .. } | Action::Ignore | Action::Ask { .. } | Action::Wait { .. }) {
                         first.get_or_insert_with(|| j.ended.elapsed());
                         did += 1;

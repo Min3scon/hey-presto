@@ -13,7 +13,7 @@ pub enum Action {
     Url { url: String },
     Focus { window: String },
     Play { channel: Option<String>, search: Option<String> },
-    Click { id: Option<String>, x: Option<f64>, y: Option<f64>, #[serde(default = "one")] count: u8, #[serde(default)] right: bool },
+    Click { id: Option<String>, name: Option<String>, x: Option<f64>, y: Option<f64>, #[serde(default = "one")] count: u8, #[serde(default)] right: bool },
     Type { text: String, #[serde(default)] enter: bool, id: Option<String> },
     Key { keys: String },
     Draw { line: Vec<[f64; 2]> },
@@ -107,6 +107,21 @@ pub fn risky(name: &str) -> bool {
     w.len() <= 6 && (w.first().is_some_and(|x| RISKY.contains(x)) || w.last().is_some_and(|x| RISKY.contains(x)) || n.contains("place order") || n.contains("place your order"))
 }
 
+/// A name without the things that vary: case, curly quotes, menu dots and shortcut marks.
+fn plain(s: &str) -> String { s.to_lowercase().replace('’', "'").chars().filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '\'')).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ") }
+
+/// How well a control's name fits the one asked for. Lower is better, and 0 is exact.
+fn fit(want: &str, name: &str) -> Option<usize> {
+    let (w, n) = (plain(want), plain(name));
+    if w.is_empty() || n.is_empty() { return None }
+    if w == n { return Some(0) }
+    format!(" {n} ").contains(&format!(" {w} ")).then(|| n.len() + if n.starts_with(&w) { 0 } else { 100 })
+}
+
+fn named(want: &str, all: Vec<Element>) -> Option<Element> {
+    all.into_iter().filter_map(|e| Some((fit(want, &e.name)?, e))).min_by_key(|x| x.0).map(|x| x.1)
+}
+
 /// Did the user's own words ask for this kind of step?
 pub fn asked_for(said: &str, name: &str) -> bool {
     let said = said.to_lowercase();
@@ -158,6 +173,16 @@ impl Doer<'_> {
             Action::Click { id: Some(id), count, right, .. } => {
                 let e = self.view.find(id)?;
                 if !self.allowed && risky(&e.name) { return Ok(Next::Ask(format!("Press \"{}\"?", e.name))) }
+                let c = [(e.rect[0] + e.rect[2]) / 2, (e.rect[1] + e.rect[3]) / 2];
+                (self.point)(c);
+                if *right || *count > 1 || matches!(e.kind, "edit" | "document") || !os::press(&e.handle) { os::click(c, *count, *right) }
+            }
+            Action::Click { name: Some(want), count, right, .. } => {
+                let mut found = None;
+                self.wait(4000, || { found = named(want, os::look().elements); found.is_some() });
+                let e = found.ok_or_else(|| anyhow!("There's nothing called \"{want}\" on screen"))?;
+                // Being allowed to press "Send" doesn't stretch to "Send payment".
+                if risky(&e.name) && !(self.allowed && plain(&e.name) == plain(want)) { return Ok(Next::Ask(format!("Press \"{}\"?", e.name))) }
                 let c = [(e.rect[0] + e.rect[2]) / 2, (e.rect[1] + e.rect[3]) / 2];
                 (self.point)(c);
                 if *right || *count > 1 || matches!(e.kind, "edit" | "document") || !os::press(&e.handle) { os::click(c, *count, *right) }
@@ -258,6 +283,13 @@ mod tests {
         for n in ["Send", "Send (Ctrl+Enter)", "Delete", "Place your order", "Buy now", "Post"] { assert!(risky(n), "{n}") }
         for n in ["Blog post about trains and how they work in the snow", "Close", "Address and search bar", "Search"] { assert!(!risky(n), "{n}") }
         assert!(asked_for("send it to sam", "Send") && !asked_for("write to sam", "Send") && !asked_for("buy it", "Buy now"));
+    }
+
+    #[test]
+    fn finds_controls_by_name() {
+        assert_eq!(fit("Don't save", "Don’t Save"), Some(0));
+        assert!(fit("Save", "Save as...") < fit("Save", "Do not save") && fit("Save", "Unsaved").is_none() && fit("", "Save").is_none());
+        assert!(matches!(read(r#"{"do":"click","name":"Don't Save"}"#), Some(Action::Click { name: Some(_), id: None, .. })));
     }
 
     #[test]

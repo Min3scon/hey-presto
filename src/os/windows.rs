@@ -138,7 +138,8 @@ fn until(ms: u64, mut f: impl FnMut() -> bool) -> bool {
 
 fn by_title(name: &str) -> Option<HWND> {
     let n = name.to_lowercase();
-    let all = list();
+    // A window that's waiting on its own question box can't take part.
+    let all: Vec<HWND> = list().into_iter().filter(|h| unsafe { IsWindowEnabled(*h).as_bool() }).collect();
     all.iter().copied().find(|h| title(*h).to_lowercase() == n)
         .or_else(|| all.iter().copied().find(|h| title(*h).to_lowercase().contains(&n)))
         .or_else(|| of_app(name))
@@ -150,7 +151,10 @@ pub fn focus(name: &str) -> Result<()> {
 
 pub fn close_window(name: Option<&str>) -> Result<()> {
     let h = match name { Some(n) => by_title(n), None => front() }.ok_or_else(|| anyhow!("Couldn't find that window"))?;
+    // In front first, so that a "Save changes?" box comes up where the next step can reach it.
+    let _ = raise(h);
     unsafe { PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0))? };
+    until(700, || unsafe { !IsWindow(Some(h)).as_bool() || !IsWindowVisible(h).as_bool() || !IsWindowEnabled(h).as_bool() });
     Ok(())
 }
 
