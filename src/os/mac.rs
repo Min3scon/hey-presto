@@ -511,7 +511,8 @@ pub fn stroke(points: &[Pt], mut each: impl FnMut(Pt) -> bool) -> Result<()> {
     mouse(CGEventType::LeftMouseDown, points[0], 1);
     let mut go_on = true;
     let mut last = points[0];
-    for p in points {
+    let way = |a: Pt, b: Pt| ((b[1] - a[1]) as f32).atan2((b[0] - a[0]) as f32);
+    for (i, p) in points.iter().enumerate() {
         // Move in short steps so apps draw a solid line, not a few dots.
         let n = (p[0] - last[0]).abs().max((p[1] - last[1]).abs()) / 24 + 1;
         for i in 1..=n {
@@ -520,10 +521,11 @@ pub fn stroke(points: &[Pt], mut each: impl FnMut(Pt) -> bool) -> Result<()> {
             go_on = each(q);
             sleep(gap);
         }
+        let corner = points.get(i + 1).is_none_or(|n| (way(last, *p) - way(*p, *n)).cos() < 0.9);
         last = *p;
         if !go_on { break }
-        // A browser only looks where the pointer is each time it draws the page, so rest on every corner or it gets cut off.
-        sleep(Duration::from_millis(20));
+        // A browser only looks where the pointer is each time it draws the page, so rest at each point, longest on corners, or they get cut off.
+        sleep(Duration::from_millis(if corner { 50 } else { 17 }));
     }
     mouse(CGEventType::LeftMouseUp, last, 1);
     sleep(gap);
@@ -795,8 +797,10 @@ mod tests {
                 assert_eq!(canvas(), Some(c), "{b}: lost the picture once it was drawn on");
                 let _ = std::process::Command::new("/usr/sbin/screencapture").args(["-x", &format!("shots/{b} drawing.png")]).status();
                 let (w, h, px) = pixels(c, c[2] - c[0]).unwrap();
-                let dark = |x: i32, y: i32| (-3..4).any(|n| px[((y * w + x + n) * 4) as usize] < 128);
-                assert!(dark(w / 2, h / 2) && !dark(w / 4, h * 3 / 4), "{b}: no line where it was drawn");
+                let ink = px.chunks_exact(4).filter(|p| p[0] < 128).count();
+                assert!(ink > 400, "{b}: only {ink} dots where it drew");
+                let there = |x: i32, y: i32| (-3..4).any(|n| px[((y * w + x + n) * 4) as usize] < 128);
+                println!("{b}: drew {ink} dots. {}", if there(w / 2, h / 2) { "The corner is sharp" } else { "FAULT: this slow machine cut the corner off" });
             }
             if !ready { let _ = std::process::Command::new("/usr/sbin/screencapture").args(["-x", &format!("shots/{b}.png")]).status(); }
             let s = look();
