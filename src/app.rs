@@ -1,7 +1,7 @@
 //! Joins it together: words come in, get sorted, and turn into actions.
 use crate::{
     act::{Action, Doer, Next, View, asked_for, said_send, read},
-    brain::{Account, Brain, everyone},
+    brain::{self, Account, Brain, everyone},
     ears::{self, Heard},
     instant, os,
     ui::{Hit, Mode, Painted, Row, Ui, paint_all},
@@ -10,7 +10,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering::Relaxed}, mpsc::{Receiver, Sender, channel}},
+    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering::Relaxed}, mpsc::{Receiver, RecvTimeoutError, Sender, channel}},
     thread,
     time::{Duration, Instant},
 };
@@ -52,6 +52,8 @@ pub struct App {
     last: Mutex<Instant>,
     /// Somebody has started talking again, and it may be the rest of the request.
     more: AtomicBool,
+    /// What the last check said about each account.
+    known: Mutex<Vec<(String, String)>>,
     view: Mutex<Option<(Instant, Arc<View>)>>,
     mic: Mutex<Option<Sender<()>>>,
     turn: AtomicU64,
@@ -75,7 +77,7 @@ impl App {
         let (tx, rx) = channel();
         let ui = Ui { on: false, loading: false, mode: Mode::Idle, text: String::new(), note: String::new(), level: 0.0, panel: false, rows: vec![], size: cfg.size, name_only: cfg.name_only, mic: cfg.mic.clone() };
         let long_ago = Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now);
-        let a = Arc::new(Self { cfg: Mutex::new(cfg), ui: Mutex::new(ui), brain: Mutex::new(brain), jobs: tx, now: Mutex::new(None), asking: Mutex::new(None), last: Mutex::new(long_ago), more: AtomicBool::new(false), view: Mutex::new(None), mic: Mutex::new(None), turn: AtomicU64::new(0), talk, dry: talk && std::env::var_os("PRESTO_DRY").is_some() });
+        let a = Arc::new(Self { cfg: Mutex::new(cfg), ui: Mutex::new(ui), brain: Mutex::new(brain), jobs: tx, now: Mutex::new(None), asking: Mutex::new(None), last: Mutex::new(long_ago), more: AtomicBool::new(false), known: Mutex::default(), view: Mutex::new(None), mic: Mutex::new(None), turn: AtomicU64::new(0), talk, dry: talk && std::env::var_os("PRESTO_DRY").is_some() });
         let b = a.clone();
         thread::Builder::new().name("hands".into()).spawn(move || b.work(rx))?;
         thread::spawn(os::load_apps);
@@ -118,18 +120,40 @@ impl App {
                 let ready = a.ready();
                 let rest = resting.iter().find(|r| r.0 == a.label()).map(|r| r.1.clone());
                 let key = a.kind == "key";
-                let state = match rest { Some(r) => { let mut c = r.chars(); c.next().map(|f| f.to_uppercase().to_string()).unwrap_or_default() + c.as_str() } None if ready => "Ready".into(), None if key => "No key yet".into(), None => "Not installed".into() };
-                let button = if key { "Paste key" } else if !ready { "Get it" } else if state != "Ready" { "Sign in" } else { "" };
+                let known = me.known.lock().unwrap().iter().find(|k| k.0 == a.label()).map(|k| k.1.clone());
+                let state = match rest.or(known) { Some(r) => sentence(&r), None if ready && !a.on => "Off".into(), None if ready => "Checking".into(), None if key => "No key yet".into(), None => "Not installed".into() };
+                let button = if key { "Paste key" } else if !ready { "Get it" } else if state == "Needs signing in" { "Sign in" } else { "" };
                 Row { name: a.label().into(), state, on: a.on, ready, button }
             }).collect();
             me.show(|u| u.rows = rows);
         });
     }
 
+    /// Try each account that hasn't been tried yet, so a dead one is known about before it's needed.
+    fn check_accounts(self: &Arc<Self>, one_by_one: bool) {
+        let me = self.clone();
+        thread::spawn(move || {
+            let dir = me.brain.lock().unwrap().dir.clone();
+            let all = me.cfg.lock().unwrap().accounts.clone();
+            let todo = all.into_iter().filter(|a| a.on && a.ready()).filter(|a| { let mut k = me.known.lock().unwrap(); let new = !k.iter().any(|k| k.0 == a.label()); if new { k.push((a.label().into(), "Checking".into())) } new });
+            let mut running = vec![];
+            for a in todo.collect::<Vec<_>>() {
+                let (me, dir) = (me.clone(), dir.clone());
+                let t = thread::spawn(move || {
+                    let state = match brain::check(&a, &dir) { Ok(s) => s, Err(e) => me.brain.lock().unwrap().rest(a.label(), &e.to_string()).into() };
+                    if let Some(k) = me.known.lock().unwrap().iter_mut().find(|k| k.0 == a.label()) { k.1 = state }
+                    if me.ui.lock().unwrap().panel { me.rows() }
+                });
+                if one_by_one { let _ = t.join(); } else { running.push(t) }
+            }
+            for t in running { let _ = t.join(); }
+        });
+    }
+
     pub fn click(self: &Arc<Self>, h: Hit) {
         match h {
             Hit::Power => if self.ui.lock().unwrap().on { self.off() } else { self.on() },
-            Hit::Settings => { self.show(|u| u.panel = !u.panel); self.rows() }
+            Hit::Settings => { self.show(|u| u.panel = !u.panel); self.rows(); if self.ui.lock().unwrap().panel { self.check_accounts(false) } }
             Hit::Yes => self.answer(true),
             Hit::No => self.answer(false),
             Hit::Stop => self.stop(),
@@ -164,13 +188,13 @@ impl App {
         }
     }
 
-    fn forget_rest(&self) { if let Ok(mut b) = self.brain.try_lock() { let a = self.cfg.lock().unwrap().accounts.clone(); b.set(vec![]); b.set(a) } }
+    fn forget_rest(&self) { if let Ok(mut b) = self.brain.try_lock() { let a = self.cfg.lock().unwrap().accounts.clone(); b.set(vec![]); b.set(a) } self.known.lock().unwrap().clear() }
 
     fn change(self: &Arc<Self>, f: impl FnOnce(&mut Config)) {
         let c = { let mut c = self.cfg.lock().unwrap(); f(&mut c); c.save(); c.clone() };
         self.show(|u| { u.size = c.size; u.name_only = c.name_only; u.mic = c.mic.clone() });
         let me = self.clone();
-        thread::spawn(move || { me.brain.lock().unwrap().set(c.accounts); me.rows() });
+        thread::spawn(move || { me.brain.lock().unwrap().set(c.accounts); me.rows(); me.check_accounts(false) });
     }
 
     // ---------- listening ----------
@@ -186,7 +210,14 @@ impl App {
             let (a, b, c) = (me.clone(), me.clone(), me.clone());
             let r = ears::listen(&model_dir(), &mic, move |t| a.quick(t), move |h| b.heard(h), move |e| { c.off(); c.say(Mode::Problem, &format!("The microphone stopped: {e}"), "") });
             match r {
-                Ok(_listening) => { me.show(|u| u.loading = false); let _ = rx.recv(); }
+                Ok(_listening) => { me.show(|u| u.loading = false); 
+                    let mut first = true;
+                    while rx.recv_timeout(Duration::from_secs(20)) == Err(RecvTimeoutError::Timeout) {
+                        if std::mem::take(&mut first) { me.check_accounts(true) }
+                        // The waiting AI helper is most of the memory used, so let it go after ten quiet minutes.
+                        if me.last.lock().unwrap().elapsed() > Duration::from_secs(600) && me.now.lock().unwrap().is_none() { if let Ok(b) = me.brain.try_lock() { b.cool_down() } }
+                    }
+                }
                 Err(e) => { me.off(); me.say(Mode::Problem, &e.to_string(), "") }
             }
         });
@@ -214,16 +245,15 @@ impl App {
         match h {
             Heard::Start => {
                 self.more.store(true, Relaxed);
-                // Look at the screen and wake the AI while the user is still talking.
+                // Look at the screen while the user is still talking.
                 let me = self.clone();
                 thread::spawn(move || {
                     if me.now.lock().unwrap().is_none() { let v = View::now(); *me.view.lock().unwrap() = Some((Instant::now(), Arc::new(v))) }
-                    if let Ok(b) = me.brain.try_lock() { b.warm_up() }
                 });
             }
             Heard::Level(l) => { let show = { let mut u = self.ui.lock().unwrap(); u.level = l; u.mode == Mode::Hearing }; if show { os::repaint() } }
             // Other people's words are never shown, only what looks meant for the computer.
-            Heard::Partial(t) => { if !instant::joins(&t) { self.more.store(false, Relaxed) } if self.for_us(&t) || instant::parse(&t).is_some() { self.show(|u| if !matches!(u.mode, Mode::Working | Mode::Ask) { u.mode = Mode::Hearing; u.text = sentence(&instant::clean(&t).1); u.note.clear() }) } }
+            Heard::Partial(t) => { if !instant::joins(&t) { self.more.store(false, Relaxed) } if self.for_us(&t) || instant::parse(&t).is_some() { if let Ok(b) = self.brain.try_lock() { b.warm_up() } self.show(|u| if !matches!(u.mode, Mode::Working | Mode::Ask) { u.mode = Mode::Hearing; u.text = sentence(&instant::clean(&t).1); u.note.clear() }) } }
             Heard::Pause(t, ended) => if instant::parse(&t).is_none() && self.for_us(&t) && self.now.lock().unwrap().is_none() { self.begin(&t, None, ended, false) },
             Heard::Final(t, ended) => { if !t.is_empty() { self.said(&t, ended) } self.more.store(false, Relaxed) }
         }

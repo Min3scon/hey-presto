@@ -57,8 +57,8 @@ struct Gate { floor: f32, loud: u32, quiet: u32, open: bool }
 impl Gate {
     fn hear(&mut self, rms: f32) {
         // Track the room's own noise: drop to it at once, creep up slowly.
-        self.floor = if rms < self.floor { rms.max(0.0003) } else { (self.floor * 1.004).min(0.03) };
-        let speech = rms > (self.floor * if self.open { 2.2 } else { 3.5 }).max(0.0025);
+        self.floor = if rms < self.floor { rms.max(0.00005) } else { (self.floor * 1.004).min(0.03) };
+        let speech = rms > (self.floor * if self.open { 2.2 } else { 3.5 }).max(0.0007);
         if speech { self.loud += 1; self.quiet = 0 } else { self.quiet += 1; if !self.open { self.loud = 0 } }
         if !self.open && self.loud >= 3 { self.open = true }
     }
@@ -71,13 +71,23 @@ fn work(audio: Receiver<Vec<f32>>, rate: i32, mut rec: Recogniser, quick: impl F
     let n = (rate as f32 * FRAME) as usize;
     let mut buf: Vec<f32> = vec![];
     let mut before: VecDeque<f32> = VecDeque::new();
+    // How loud this person comes through, so a quiet microphone can be turned up to what the model expects.
+    let mut voice = 0.0f32;
+    let trace = std::env::var_os("PRESTO_TRACE").is_some();
+    let mut heard = (0, 0f32, 1f32);
     let mut gate = Gate { floor: 0.01, loud: 0, quiet: 0, open: false };
     let (mut last, mut phrase, mut said) = (String::new(), Vec::<f32>::new(), None::<String>);
+    let mut fed = 0;
     while let Ok(chunk) = audio.recv() {
         buf.extend(chunk);
         while buf.len() >= n {
             let frame: Vec<f32> = buf.drain(..n).collect();
             let rms = (frame.iter().map(|x| x * x).sum::<f32>() / n as f32).sqrt();
+            if trace {
+                // Loudest and quietest moment in each half second, to tell a dead microphone from a quiet room.
+                heard = (heard.0 + 1, heard.1.max(rms), heard.2.min(rms));
+                if heard.0 == 25 { println!("mic: loudest {:.5} quietest {:.5} floor {:.5}", heard.1, heard.2, gate.floor); heard = (0, 0.0, 1.0) }
+            }
             let was = gate.open;
             gate.hear(rms);
             if !gate.open {
@@ -85,16 +95,23 @@ fn work(audio: Receiver<Vec<f32>>, rate: i32, mut rec: Recogniser, quick: impl F
                 while before.len() > rate as usize * 2 / 5 { before.pop_front(); }
                 continue;
             }
+            voice = (voice * 0.9995).max(rms);
+            let up = (0.15 / voice).clamp(1.0, 100.0);
             if !was {
                 out(Heard::Start);
                 phrase.extend(before.drain(..));
-                rec.feed(rate, &phrase);
             }
             phrase.extend(&frame);
             // They hadn't finished after all, so start again without the silence that was added.
-            if gate.quiet == 0 && said.take().is_some() { rec.reset(); rec.feed(rate, &phrase[..phrase.len() - n]); }
-            let text = if said.is_none() { rec.feed(rate, &frame) } else { String::new() };
-            if gate.quiet == 0 { out(Heard::Level((rms * 12.0).min(1.0))) }
+            if gate.quiet == 0 && said.take().is_some() { rec.reset(); fed = 0; }
+            // Hold the first moment back until it's clear how loud they are.
+            let mut text = String::new();
+            if said.is_none() && (phrase.len() > rate as usize * 7 / 10 || gate.quiet >= 10) {
+                let new: Vec<f32> = phrase[fed..].iter().map(|x| x * up).collect();
+                fed = phrase.len();
+                text = rec.feed(rate, &new);
+            }
+            if gate.quiet == 0 { out(Heard::Level((rms * up * 3.0).min(1.0))) }
             if text != last && !text.is_empty() { last = text.clone(); out(Heard::Partial(text)) }
             let ended = Instant::now() - Duration::from_secs_f32(gate.quiet as f32 * FRAME);
             let mut over = gate.quiet >= 35 || phrase.len() > rate as usize * 40;
@@ -109,6 +126,7 @@ fn work(audio: Receiver<Vec<f32>>, rate: i32, mut rec: Recogniser, quick: impl F
                 gate = Gate { floor: gate.floor, loud: 0, quiet: 0, open: false };
                 last.clear();
                 phrase.clear();
+                fed = 0;
                 rec.reset();
             }
         }

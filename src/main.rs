@@ -28,8 +28,15 @@ fn main() -> anyhow::Result<()> {
                 p.wait();
             })?;
         }
+        // Listens to the microphone for a few seconds and prints what it hears.
+        Some("hear") if a.len() == 1 => {
+            println!("{:?}", ears::microphones());
+            let _on = ears::listen(&app::model_dir(), "", |t| instant::parse(t).is_some(), |x| if let ears::Heard::Final(t, _) = x { println!("heard: {t}") }, |e| println!("{e}"))?;
+            println!("listening");
+            std::thread::sleep(std::time::Duration::from_secs(9));
+        }
         // Only prints what it hears, and does nothing about it.
-        Some("hear") => std::thread::scope(|s| for f in &a[1..] {
+        Some("hear") => std::thread::scope(|s| for (_, f) in a[1..].iter().enumerate().inspect(|x| if x.0 == 0 { os::load_apps() }) {
             s.spawn(move || {
                 let name = f.clone();
                 let r = ears::replay(f.as_ref(), &app::model_dir(), |t| instant::parse(t).is_some(), move |x| if let ears::Heard::Final(t, at) = x { println!("{:>4} ms  {}  {t}  (for us: {})", at.elapsed().as_millis(), name.rsplit(['/', '\\']).next().unwrap_or(""), instant::for_us(&t, false)) });

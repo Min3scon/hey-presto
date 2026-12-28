@@ -195,7 +195,7 @@ pub fn for_us(said: &str, recent: bool) -> bool {
 
 /// Does this carry on from what was just said? "...except the first one", "actually, make it blue".
 pub fn joins(said: &str) -> bool {
-    let s = clean(said).1;
+    let s = said.to_lowercase().replace([',', '.'], "");
     [" except ", " but ", " and ", " also ", " apart ", " not ", " without ", " only ", " just the ", " with ", " actually ", " no ", " wait ", " instead ", " then ", " or "].iter().any(|w| format!(" {s} ").starts_with(w))
 }
 
@@ -225,7 +225,7 @@ mod tests {
     fn knows_who_is_being_spoken_to() {
         for s in ["draw a house", "close every tab except the crazy uncle one", "can you make a shopping list", "hey presto what's the weather", "in paint draw a cat", "what's on my screen", "which tab is playing music"] { assert!(for_us(s, false), "{s}") }
         for s in ["yeah i think we should have pasta for dinner tonight", "what time are you back", "look i told you already", "go on then", "stop", "no not that one", "i'll open it later", "what are you doing", "in a minute", "did you see that video", "on your left"] { assert!(!for_us(s, false), "{s}") }
-        assert!(joins("Except the crazy uncle one.") && joins("actually make it blue") && !joins("open chrome"));
+        assert!(joins("Except the crazy uncle one.") && joins("actually, make it blue") && joins("and the music") && !joins("open chrome"));
         assert!(for_us("no make it red", true));
         assert!(!for_us("yeah i think we should have pasta", true));
     }
