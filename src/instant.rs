@@ -75,6 +75,14 @@ fn key(k: &str) -> Option<Vec<Action>> {
 /// Words that begin a new step after "and", or straight after a finished one.
 const START: &str = " open close go play put search google type press click scroll turn set pause mute unmute make draw write tell find look switch maximise maximize minimise minimize start launch show read send copy paste save select zoom skip refresh undo take create add load bring ask choose pick guess ";
 
+/// Are the next few words a whole command by themselves, with nothing left dangling after them?
+fn command(w: &[&str]) -> bool {
+    (2..=w.len().min(5)).any(|k| {
+        one(&w[..k].join(" ")).is_some_and(|a| a.iter().all(|a| matches!(a, Action::Key { .. } | Action::Volume { .. } | Action::Scroll { .. } | Action::Window { .. })))
+            && (w.get(k).is_none_or(|x| matches!(*x, "," | "and" | "then" | "after" | "oh") || START.contains(&format!(" {x} "))) || command(&w[k..]))
+    })
+}
+
 /// Cuts "open chrome and go to youtube then play something" into its steps.
 fn pieces(said: &str) -> Vec<String> {
     let text = said.to_lowercase().replace([',', ';', '!', '?'], " , ").replace(". ", " , ");
@@ -88,9 +96,12 @@ fn pieces(said: &str) -> Vec<String> {
             "and" if w.get(i + 1) == Some(&"then") => 2,
             "then" if !now.is_empty() => 1,
             "after" if w.get(i + 1) == Some(&"that") => 2,
-            "and" if starts(i + 1) => 1,
+            "and" if starts(i + 1) || command(&w[i + 1..]) => 1,
+            "oh" if w.get(i + 1) == Some(&"and") => 1,
             // "open chrome go to youtube": no joining word, but the first half is already complete.
             _ if starts(i) && now.len() > 1 && one(&now.join(" ")).is_some_and(|a| a.iter().all(|a| !free(a))) => 0,
+            // "search for mrbeast full screen turn it up", but not "search for how to zoom in".
+            _ if now.len() > 1 && !JOINED.contains(&format!(" {} ", now[now.len() - 1])) && command(&w[i..]) && one(&now.join(" ")).is_some() => 0,
             _ => { now.push(w[i]); i += 1; continue }
         };
         if !now.is_empty() { out.push(now.join(" ")); now.clear() }
@@ -102,6 +113,9 @@ fn pieces(said: &str) -> Vec<String> {
     out
 }
 
+/// After one of these, what follows is still part of the same words.
+const JOINED: &str = " to the a an of for how can you i and dont don't not never like on in my we should that will is it's let's press hit ";
+
 /// Ends in the user's own words, so more words could still belong to it.
 fn free(a: &Action) -> bool { matches!(a, Action::Type { .. } | Action::Play { .. }) || matches!(a, Action::Url { url } if url.contains("search")) }
 
@@ -111,12 +125,22 @@ pub fn steps(said: &str) -> (Vec<Action>, String) {
     if all.len() < 2 { return match one(said) { Some(a) => (a, String::new()), None => (vec![], said.into()) } }
     let mut done: Vec<Action> = vec![];
     let mut left = 0;
-    let mut tube = false;
+    // Where the last step went: "search for cats" means there.
+    let (mut tube, mut other) = (false, false);
     for p in &all {
-        // On YouTube, "search for cats" means there.
-        let there = clean(p).1.strip_prefix("search for ").filter(|q| tube && !q.contains(" on ")).map(|q| format!("search youtube for {q}"));
+        let c = clean(p).1;
+        let find = c.strip_prefix("search for ").filter(|q| !q.contains(" on "));
+        if find.is_some() && other { break } // using an app's own search needs the AI
+        let there = find.filter(|_| tube).map(|q| format!("search youtube for {q}"));
         let Some(a) = one(there.as_deref().unwrap_or(p)) else { break };
-        tube = a.iter().any(|a| matches!(a, Action::Url { url } if url.contains("youtube.com")) || matches!(a, Action::Open { app } if app.to_lowercase().contains("youtube")));
+        for a in &a {
+            match a {
+                Action::Open { app } => { tube = app.to_lowercase().contains("youtube"); other = !tube && !browser(app) }
+                Action::Url { url } => { tube = url.contains("youtube.com"); other = !tube && !url.starts_with("https://www.google.com") }
+                Action::Play { .. } => (tube, other) = (true, false),
+                _ => {}
+            }
+        }
         done.extend(a);
         left += 1
     }
@@ -127,13 +151,20 @@ pub fn steps(said: &str) -> (Vec<Action>, String) {
         let tube = matches!(&done[i + 1], Action::Play { .. }) || matches!(&done[i + 1], Action::Url { url } if url.contains("youtube.com/"));
         let extra = match &done[i] {
             Action::Open { app } if tube && app.to_lowercase().contains("youtube") => true,
-            Action::Open { app } => page && ["chrome", "edge", "firefox", "safari", "brave", "opera"].iter().any(|b| app.to_lowercase().contains(b)),
+            Action::Open { app } => page && browser(app),
             Action::Url { url } => tube && url.trim_end_matches('/') == "https://www.youtube.com",
             _ => false,
         };
         if extra { done.remove(i); } else { i += 1 }
     }
     (done, all[left..].join(", then "))
+}
+
+fn browser(app: &str) -> bool { ["chrome", "edge", "firefox", "safari", "brave", "opera"].iter().any(|b| app.to_lowercase().contains(b)) }
+
+/// Is this window somewhere with a search of its own?
+pub fn searches(window: &str) -> bool {
+    ["spotify", "amazon", "ebay", "reddit", "twitch", "netflix", "maps", "explorer", "finder", "steam", "discord", "github", "wikipedia", "tiktok", "instagram", "facebook", "gmail", "drive", "music", "store", "settings"].iter().any(|s| window.contains(s))
 }
 
 /// The actions for words that are complete, unmistakable commands. None means it needs thought.
@@ -238,6 +269,8 @@ fn one(said: &str) -> Option<Vec<Action>> {
         if let Some(q) = s.strip_prefix(p) {
             if let Some(q) = q.strip_suffix(" on youtube") { return url(format!("https://www.youtube.com/results?search_query={}", encode(q))) }
             let q = q.strip_suffix(" on google").unwrap_or(q);
+            // "Google is so annoying" isn't a search.
+            if p == "google " && q.split(' ').next().is_some_and(|w| " is was are has have had just does doesn't can can't will won't keeps says said maps docs drive chrome sheets thinks and or ".contains(&format!(" {w} "))) && !SITES.iter().any(|x| x.0 == s) { return None }
             // "Google it" means something they've just mentioned or can see.
             if matches!(q.split(' ').next(), Some("it" | "this" | "that" | "him" | "her" | "them" | "these" | "those" | "your")) { return None }
             if !SITES.iter().any(|x| x.0 == s) && !q.is_empty() { return url(format!("{base}{}", encode(q))) }
@@ -261,6 +294,8 @@ fn one(said: &str) -> Option<Vec<Action>> {
             if site.is_none() || names[i].to_lowercase() == x { return Some(vec![Action::Open { app: names[i].clone() }]) }
         }
         if let Some((_, u)) = site { return url(*u) }
+        // A name of more than three words is more likely to be several steps run together.
+        if x.split(" dot ").next().unwrap_or("").split(' ').count() > 3 { continue }
         let host = x.replace(" dot ", ".").replace(' ', "");
         if host.rsplit_once('.').is_some_and(|(a, b)| !a.is_empty() && matches!(b, "com" | "uk" | "org" | "net" | "tv" | "io" | "app" | "dev" | "ai" | "gov")) { return url(format!("https://{host}")) }
     }
@@ -452,6 +487,22 @@ mod tests {
         }
         for s in ["google it", "google him then", "search for your keys", "type of thing", "put the kettle on", "put your shoes on", "turn the oven down", "bring your coat up"] { assert!(one(s).is_none(), "{s}: {:?}", one(s)) }
         assert!(format!("{:?}", one("Type I'll be there at 5.")).contains("I'll be there at 5."));
+    }
+
+    #[test]
+    fn cuts_long_sentences_in_the_right_places() {
+        let all = |s: &str| { let (a, rest) = steps(s); (a.iter().map(|a| format!("{a:?}")).collect::<Vec<_>>().join(" | "), rest) };
+        let (a, rest) = all("go to youtube search for mrbeast full screen turn it up");
+        assert!(a.contains("search_query=mrbeast\"") && a.contains("by: 10") && a.matches(" | ").count() == 2 && rest.is_empty(), "{a} / {rest}");
+        let (a, rest) = all("open youtube and turn the volume down to twenty oh and search for lofi beats");
+        assert!(a.contains("search_query=lofi+beats") && a.contains("Some(20)") && rest.is_empty(), "{a} / {rest}");
+        let (a, rest) = all("go on twitch and search for xqc");
+        assert!(a.contains("twitch.tv") && rest == "search for xqc", "{a} / {rest}");
+        let (a, _) = all("new tab go to chess dot com");
+        assert!(a.contains("https://chess.com"), "{a}");
+        for s in ["search for how to zoom in", "search for turn down for what"] { let (a, rest) = all(s); assert!(!a.contains(" | ") && rest.is_empty(), "{s}: {a} / {rest}") }
+        for s in ["google is so annoying", "google maps is broken again"] { assert!(parse(s).is_none(), "{s}") }
+        assert!(searches("spotify.exe spotify premium") && !searches("chrome new tab - google chrome"));
     }
 
     #[test]

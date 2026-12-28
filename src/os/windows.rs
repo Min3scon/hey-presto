@@ -157,7 +157,11 @@ pub fn read_text(area: [i32; 4]) -> Vec<(String, [i32; 4])> {
 }
 
 /// After a click on the taskbar or the tray, keys would go there instead of to the app in front.
-fn ready() { if let Some(h) = front().filter(|h| unsafe { GetForegroundWindow() } != *h) { let _ = raise(h); } }
+fn ready() {
+    let mut c = [0u16; 64];
+    let n = unsafe { GetClassNameW(GetForegroundWindow(), &mut c) }.max(0) as usize;
+    if matches!(String::from_utf16_lossy(&c[..n]).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "NotifyIconOverflowWindow" | "TopLevelWindowForOverflowPopup") { if let Some(h) = front() { let _ = raise(h); } }
+}
 
 fn front() -> Option<HWND> {
     let h = unsafe { GetForegroundWindow() };

@@ -56,8 +56,11 @@ impl Gate {
         // Track the room's own noise: drop to it at once, creep up slowly.
         self.floor = if rms < self.floor { rms.max(0.00005) } else { (self.floor * 1.004).min(0.03) };
         // Once somebody is talking, anything far below their voice is a pause, even with a game or music playing.
-        let speech = rms > (self.floor * if self.open { 2.2 } else { 3.5 }).max(0.0007).max(if self.open { voice * 0.1 } else { 0.0 });
-        if speech { self.loud += 1; self.quiet = 0 } else { self.quiet += 1; if !self.open { self.loud = 0 } }
+        // The limit is for a bang, which is far louder than the talking after it.
+        let speech = rms > (self.floor * if self.open { 2.2 } else { 2.5 }).max(0.0007).max(if self.open { (voice * 0.1).min(0.008) } else { 0.0 });
+        if speech { self.loud += 1 } else { self.loud = 0 }
+        // After a real pause, a click or two isn't somebody carrying on.
+        if speech && (!self.open || self.loud >= 3 || self.quiet < THINK) { self.quiet = 0 } else { self.quiet += 1 }
         if !self.open && self.loud >= 3 { self.open = true }
     }
 }
@@ -67,7 +70,7 @@ const FRAME: f32 = 0.02;
 const READ: u32 = 4;
 const ACT: u32 = 7;
 const THINK: u32 = 10;
-const OVER: u32 = 35;
+const OVER: u32 = 40;
 
 /// Runs until the sender of audio goes away. `quick` says whether words so far are already a complete command.
 fn work(audio: Receiver<Vec<f32>>, rate: i32, rec: Recogniser, quick: impl Fn(&str) -> bool, mut out: impl FnMut(Heard)) {
@@ -123,7 +126,7 @@ fn work(audio: Receiver<Vec<f32>>, rate: i32, rec: Recogniser, quick: impl Fn(&s
             if (gate.quiet == 0 && due && !behind) || (!fresh && gate.quiet >= wait && (!behind || gate.quiet >= THINK)) || (over && !fresh) {
                 let begun = Instant::now();
                 let new = rec.words(rate, &phrase, up);
-                (read, cost, fresh) = (phrase.len(), begun.elapsed(), true);
+                (read, cost, fresh) = (phrase.len(), begun.elapsed(), gate.quiet > 0);
                 if trace { println!("read {:.1} s in {} ms: {new}", read as f32 / rate as f32, cost.as_millis()) }
                 if new != text { text = new; if !text.is_empty() { out(Heard::Partial(text.clone())) } }
             }
@@ -173,6 +176,24 @@ pub fn listen(model: &Path, mic: &str, quick: impl Fn(&str) -> bool + Send + 'st
     };
     stream.play()?;
     Ok(Listening { _stream: stream })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_click_or_a_bang_is_not_somebody_talking() {
+        let mut g = Gate { floor: 0.0005, loud: 0, quiet: 0, open: false };
+        for _ in 0..20 { g.hear(0.02, 0.02) }
+        assert!(g.open && g.quiet == 0);
+        for i in 0..40 { g.hear(if i > 0 && i % 12 == 0 { 0.05 } else { 0.0005 }, 0.02) }
+        assert_eq!(g.quiet, 40, "clicks after they finished don't start the wait again");
+        for _ in 0..3 { g.hear(0.02, 0.02) }
+        assert_eq!(g.quiet, 0, "carrying on does");
+        g.hear(0.02, 0.6);
+        assert_eq!(g.quiet, 0, "nor does a bang make ordinary talking count as silence");
+    }
 }
 
 /// Plays a recording through exactly the same path as the microphone, at real speed.

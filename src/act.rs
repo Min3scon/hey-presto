@@ -212,8 +212,14 @@ pub fn risky(name: &str) -> bool {
 /// A control that can do something that can't be undone. A link's name is often a title, so only a button's whole name counts.
 fn careful(e: &Element) -> bool {
     let n = e.name.to_lowercase();
+    risky(&n) || (!matches!(e.kind, "link" | "tab" | "item" | "edit" | "document") && grave(&n))
+}
+
+/// Any risky word in a name short enough to be a button's.
+pub fn grave(name: &str) -> bool {
+    let n = name.to_lowercase();
     let w: Vec<&str> = n.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    risky(&n) || (!matches!(e.kind, "link" | "tab" | "edit" | "document") && w.len() <= 8 && w.iter().any(|x| RISKY.contains(x)))
+    risky(&n) || (w.len() <= 8 && w.iter().any(|x| RISKY.contains(x)))
 }
 
 /// A name without the things that vary: case, curly quotes, menu dots and shortcut marks.
@@ -493,6 +499,7 @@ mod tests {
         for n in ["Blog post about trains and how they work in the snow", "Close", "Address and search bar", "Search"] { assert!(!risky(n), "{n}") }
         let e = |kind, name: &str| Element { id: String::new(), kind, name: name.into(), value: String::new(), selected: false, rect: [0; 4], handle: os::nothing() };
         for n in ["Confirm and pay £20", "Yes, delete it", "Send message"] { assert!(careful(&e("button", n)), "{n}") }
+        assert!(!careful(&e("item", "Train order form.pdf")) && careful(&e("item", "Delete")) && grave("Confirm and pay £20"));
         assert!(!careful(&e("link", "Why I had to delete my channel")) && !careful(&e("button", "Play video")));
         for k in ["enter", "ctrl+return", "Tab Enter", "numpadenter"] { assert!(enters(k), "{k}") }
         assert!(!enters("ctrl+s") && !enters("tab"));
