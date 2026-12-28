@@ -25,7 +25,8 @@ struct State {
     arrow: Retained<NSPanel>,
     hits: RefCell<Vec<([f32; 4], Hit)>>,
     at: Cell<[f64; 2]>,
-    dragging: Cell<bool>,
+    /// While the bar is dragged, where it is from the pointer.
+    held: Cell<Option<[f64; 2]>>,
     /// Counts the times the pointer moved, so only the last one hides it.
     moves: Cell<u64>,
 }
@@ -110,15 +111,15 @@ define_class!(
                 let (p, k) = (e.locationInWindow(), s.bar.backingScaleFactor());
                 let (x, y) = ((p.x * k) as f32, ((self.bounds().size.height - p.y) * k) as f32);
                 let hit = s.hits.borrow().iter().rev().find(|(r, _)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]).map(|h| h.1);
-                match hit { Some(h) => (s.hooks.click)(h), None => s.dragging.set(true) }
+                match hit { Some(h) => (s.hooks.click)(h), None => { let (at, c) = (s.at.get(), spot(e)); s.held.set(Some([at[0] - c.x, at[1] - c.y])) } }
             })
         }
 
         #[unsafe(method(mouseDragged:))]
         fn dragged(&self, e: &NSEvent) {
-            state(|s| if s.dragging.get() {
-                let [x, y] = s.at.get();
-                s.at.set([x + e.deltaX(), y + e.deltaY()]);
+            state(|s| if let Some(held) = s.held.get() {
+                let c = spot(e);
+                s.at.set([c.x + held[0], c.y + held[1]]);
                 let z = s.bar.frame().size;
                 s.bar.setFrameOrigin(frame(s.at.get()[0] - z.width / 2.0, s.at.get()[1], z.width, z.height).origin);
             })
@@ -126,7 +127,7 @@ define_class!(
 
         #[unsafe(method(mouseUp:))]
         fn up(&self, _: &NSEvent) {
-            state(|s| if s.dragging.take() { (s.hooks.place)(Some(s.at.get().map(|v| v.round() as i32))); })
+            state(|s| if s.held.take().is_some() { (s.hooks.place)(Some(s.at.get().map(|v| v.round() as i32))); })
         }
 
         /// Moved to a sharper or plainer screen.
@@ -134,6 +135,9 @@ define_class!(
         fn sharpness(&self) { repaint() }
     }
 );
+
+/// Where on the screens an event happened. The window it belongs to may have moved since.
+fn spot(e: &NSEvent) -> CGPoint { CGEvent::location(e.CGEvent().as_deref()) }
 
 fn home() -> [f64; 2] {
     let r = room([0; 4]);
@@ -184,7 +188,7 @@ pub fn run(hooks: Hooks) -> Result<()> {
     arrow.setIgnoresMouseEvents(true);
     show(&tip, &pointer(2.0));
     let at = (hooks.place)(None).map_or_else(home, |p| p.map(f64::from));
-    STATE.with(|s| { let _ = s.set(State { hooks, bar, face, arrow, hits: RefCell::default(), at: Cell::new(at), dragging: Cell::new(false), moves: Cell::new(0) }); });
+    STATE.with(|s| { let _ = s.set(State { hooks, bar, face, arrow, hits: RefCell::default(), at: Cell::new(at), held: Cell::new(None), moves: Cell::new(0) }); });
     UP.store(true, Relaxed);
     state(|s| { redraw(s); s.bar.orderFrontRegardless() });
     shortcut();
