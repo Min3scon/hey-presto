@@ -16,7 +16,6 @@ jobs:
       matrix:
         include:
           - { name: gemma4-e2b-q4, repo: unsloth/gemma-4-E2B-it-GGUF, file: gemma-4-E2B-it-Q4_0.gguf }
-          - { name: gemma4-e2b-small, repo: unsloth/gemma-4-E2B-it-qat-mobile-GGUF, file: gemma-4-E2B-it-qat-UD-Q2_K_XL.gguf }
     steps:
       - uses: actions/checkout@v4
       - name: Get llama.cpp and the model
@@ -29,11 +28,10 @@ jobs:
         run: |
           llama/llama-server -m model.gguf --device none -c 6144 -np 1 --jinja --reasoning-budget 0 --port 8080 > server.txt 2>&1 &
           for i in $(seq 90); do curl -sf localhost:8080/health > /dev/null && break; sleep 1; done
-          python3 bench.py ${{ matrix.name }} shots new || tail -40 server.txt
-          python3 bench.py ${{ matrix.name }} shots || tail -40 server.txt
-          footprint $(pgrep llama-server) | grep Footprint || true
-          python3 bench.py ${{ matrix.name }} plus new || tail -40 server.txt
-          python3 bench.py ${{ matrix.name }} plus || tail -40 server.txt
+          python3 bench.py ${{ matrix.name }} brief new || tail -40 server.txt
+          python3 bench.py ${{ matrix.name }} brief || tail -40 server.txt
+          python3 bench.py ${{ matrix.name }} both new || tail -40 server.txt
+          python3 bench.py ${{ matrix.name }} both || tail -40 server.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: "${{ matrix.name }}", path: results }
@@ -57,4 +55,4 @@ jobs:
         run: |
           llama/llama-server -m model.gguf -c 6144 -np 1 -t 4 --jinja --reasoning-budget 0 --port 8080 > server.txt 2>&1 &
           for i in $(seq 300); do curl -sf localhost:8080/health > /dev/null && break; sleep 1; done
-          python3 bench.py gemma4-26b plus ${{ matrix.part }} no-grammar || tail -40 server.txt
+          python3 bench.py gemma4-26b both ${{ matrix.part }} no-grammar || tail -40 server.txt

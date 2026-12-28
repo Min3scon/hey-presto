@@ -1,5 +1,5 @@
 """Puts the forty requests to a model on this computer and marks the first action.
-  bench.py NAME full|short|shots|plus [part/parts] [no-grammar] [new]     needs llama-server on port 8080. Adds to results/NAME.jsonl"""
+  bench.py NAME full|short|shots|plus|both|brief [part/parts] [no-grammar] [new]     needs llama-server on port 8080. Adds to results/NAME.jsonl"""
 import json, os, statistics as st, sys, time, urllib.request
 import cases, shots
 
@@ -13,9 +13,10 @@ num ::= [0-9]{1,4}
 str ::= "\"" ([^"\\\x00-\x1F] | "\\" ["\\/nt]){1,240} "\""
 '''
 
+EARLIER = []
 def ask(system, text, grammar):
     body = {"model": "m", "stream": True, "temperature": 0, "max_tokens": 160, "cache_prompt": True, "timings_per_token": True, "chat_template_kwargs": {"enable_thinking": False},
-            "messages": [{"role": "system", "content": system}] + [m for u, a in (shots.SHOTS if system == shots.SYSTEM else []) for m in ({"role": "user", "content": u}, {"role": "assistant", "content": a})] + [{"role": "user", "content": text}]}
+            "messages": [{"role": "system", "content": system}] + [m for u, a in EARLIER for m in ({"role": "user", "content": u}, {"role": "assistant", "content": a})] + [{"role": "user", "content": text}]}
     if grammar: body["grammar"] = GRAMMAR
     t, said, act, tm, raw = time.time(), "", None, {}, []
     with urllib.request.urlopen(urllib.request.Request(URL, json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=900) as r:
@@ -34,7 +35,8 @@ def main():
     name, which = sys.argv[1:3]; rest = sys.argv[3:]
     part, parts = map(int, next((r for r in rest if "/" in r), "1/1").split("/")); grammar = "no-grammar" not in rest
     read = lambda n: open(os.path.join(HERE, n + ".txt"), encoding="utf-8").read()
-    system = shots.SYSTEM if which == "shots" else read("full") + "\n" + read("extra") if which == "plus" else read(which)
+    global EARLIER; EARLIER = {"shots": shots.SHOTS, "both": shots.TURNS, "brief": shots.TURNS}.get(which, [])
+    system = shots.SYSTEM if which in ("shots", "brief") else read("full") if which == "both" else read("full") + "\n" + read("extra") if which == "plus" else read(which)
     todo = cases.NEW if "new" in rest else cases.CASES
     os.makedirs(os.path.join(HERE, "results"), exist_ok=True); out = open(os.path.join(HERE, "results", f"{name}-{which}{'-new' if 'new' in rest else ''}-{part}.jsonl"), "w", encoding="utf-8")
     t = time.time(); *_, w = ask(system, "Warm-up. Nothing on screen.\n\nUSER SAID: hello", grammar); print(f"{name} {which}: reading the instructions the first time took {time.time() - t:.1f} s, {w.get('prompt_n')} tokens", flush=True)

@@ -53,3 +53,5 @@ SHOTS = [
     (A + "how many grams in an ounce", '{"do":"done","say":"About 28 grams."}'),
     (A + "go to the cake recipe I had open", '{"do":"click","id":"e7"}'),
 ]
+# The same, with each screen shown only the first time.
+TURNS = [(u if i == 0 else "USER SAID: " + u.split("USER SAID: ")[1], a) for scr in (A, B) for i, (u, a) in enumerate([x for x in SHOTS if x[0].startswith(scr)])]

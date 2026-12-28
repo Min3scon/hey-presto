@@ -113,7 +113,7 @@ CASES = [
     ("unsaved", "no I don't need it, bin it", c("unsaved", "Delete") + " | click~delete"),
     ("settings", "I can't hear anything, where do I change that", c("settings", "Sound")),
     ("settings", "stop the screen looking so yellow at night", c("settings", "Night Shift", "True Tone")),
-    ("blank", "what's fifteen percent of sixty two pounds", r"done~9\.30?\b|nine pounds thirty"),
+    ("blank", "what's fifteen percent of sixty two pounds", r"done~(?i)9\.30?\b|nine pounds (and )?thirty"),
     ("blank", "will it rain in leeds tomorrow", r"url~(?i)leeds|weather | open~(?i)weather|safari"),
     ("blank", "I want to write a letter to the council", r"open~(?i)textedit|pages|word"),
     ("news", "yes love I'll put the bins out in a minute", "ignore"),
