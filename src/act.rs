@@ -59,12 +59,20 @@ fn jpeg(area: [i32; 4], long: i32) -> Option<Vec<u8>> {
 fn middle(r: [i32; 4]) -> Pt { [(r[0] + r[2]) / 2, (r[1] + r[3]) / 2] }
 fn holds(r: [i32; 4], p: Pt) -> bool { r[0] <= p[0] && p[0] < r[2] && r[1] <= p[1] && p[1] < r[3] }
 
+fn number(all: &mut [Element]) {
+    for (i, e) in all.iter_mut().enumerate() {
+        e.id = format!("e{}", i + 1);
+        // Chrome adds "Memory usage - 108 MB" to its tabs' names.
+        if e.kind == "tab" && let Some(n) = [" - Memory usage - ", " - High memory usage - "].iter().find_map(|m| e.name.find(m)) { e.name.truncate(n) }
+    }
+}
+
 impl View {
     /// Every monitor.
     pub fn now() -> Self {
         let mut v = Self::front();
         v.screen.elements.extend(os::beside(v.screen.area));
-        for (i, e) in v.screen.elements.iter_mut().enumerate() { e.id = format!("e{}", i + 1) }
+        number(&mut v.screen.elements);
         v
     }
 
@@ -72,7 +80,7 @@ impl View {
     pub fn front() -> Self {
         let mut screen = os::look();
         let scale = (screen.area[2] - screen.area[0]) as f64 / wide(screen.area, LONG) as f64;
-        for (i, e) in screen.elements.iter_mut().enumerate() { e.id = format!("e{}", i + 1) }
+        number(&mut screen.elements);
         // A monitor showing only the desktop has nothing to say, and every picture slows the AI down.
         let others = os::screens().into_iter().filter(|s| *s != screen.area && screen.windows.iter().any(|w| holds(*s, middle(w.rect)))).collect();
         Self { main: screen.elements.len(), screen, scale, others }
