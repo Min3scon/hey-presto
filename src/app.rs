@@ -589,9 +589,9 @@ impl App {
     }
 
     pub fn off(self: &Arc<Self>) {
+        *self.mic.lock().unwrap() = None; // the listening thread ends when this goes, so nothing new can begin after the stop
         self.stop();
         crate::marks::clear();
-        *self.mic.lock().unwrap() = None; // the listening thread ends when this goes
         let me = self.clone();
         thread::spawn(move || { let b = me.brain.lock().unwrap(); b.wait_until_warm(); if me.mic.lock().unwrap().is_none() { b.cool_down() } });
         self.show(|u| { u.on = false; u.loading = false; u.mode = Mode::Idle });
@@ -876,7 +876,7 @@ impl App {
                         last = label(&a, name.as_deref(), true);
                     }
                     d.allowed = yes && name.as_deref().is_none_or(|n| agreed(&j.text, n)) || match name.as_deref() { Some(n) => asked_for(&own, n), None => matches!(a, Action::Type { .. } | Action::Key { .. }) && said_send(&own) };
-                    let enter = matches!(a, Action::Type { enter: true, .. }) || matches!(&a, Action::Key { keys } if enters(keys));
+                    let enter = matches!(&a, Action::Type { enter, text, .. } if *enter || text.contains('\n')) || matches!(&a, Action::Key { keys } if enters(keys));
                     match if self.dry && !matches!(a, Action::Done { .. } | Action::Ask { .. } | Action::Ignore | Action::Look) { Ok(Next::Go) } else { d.run(&a) } {
                         Ok(Next::Go) => {}
                         // Say it's finished now; the AI's own sign-off can take another second.
@@ -947,9 +947,8 @@ impl App {
                     picture = false;
                     ask = format!("{}{}USER SAID: {wish}", so_far(&log), choose(&l));
                 }
-                Some(Next::Ask(q)) if yes && its && !crate::act::serious(&q) => {
+                Some(Next::Ask(q)) if yes && its && again < 3 && !crate::act::serious(&q) => {
                     again += 1;
-                    if again > 3 { return self.say(Mode::Problem, "It kept asking the same thing, so I stopped", "") }
                     picture = false;
                     ask = format!("They've already said yes, and that covers this too. Carry on without asking.\n{}USER SAID: {wish}", so_far(&log));
                 }

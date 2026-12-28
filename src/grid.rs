@@ -220,7 +220,8 @@ impl Board {
 
     fn replies(&mut self, then: &BTreeMap<String, String>, stop: &dyn Fn() -> bool, tell: &dyn Fn(&str)) -> Result<End> {
         tell("Waiting for their move");
-        let Some(c) = self.answer(stop, 30)? else { return Ok(End::Lost) };
+        // shortcut: an answer that came while our own tap was still settling is missed, so a tapping game soon has another look. Remember the board from before the tap if that proves slow.
+        let Some(c) = self.answer(stop, if self.theirs { 30 } else { 4 })? else { return Ok(End::Lost) };
         // Anything could be on screen by now, so nothing prepared may be pressed.
         if c.len() > MOST { return Ok(End::Lost) }
         let Some((k, v)) = then.iter().find(|(k, _)| self.pair(k.trim_matches(['(', ')'])).is_ok_and(|p| p.iter().all(|i| c.contains(i)))) else { return Ok(self.other(&c)) };

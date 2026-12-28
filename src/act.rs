@@ -273,7 +273,7 @@ pub struct Doer<'a> {
     pub playing: String,
 }
 
-const RISKY: &[&str] = &["send", "post", "pay", "buy", "purchase", "order", "delete", "publish", "transfer", "checkout", "submit", "unsubscribe", "remove", "empty", "tweet", "book", "donate", "erase", "format"];
+const RISKY: &[&str] = &["send", "post", "pay", "buy", "purchase", "order", "delete", "publish", "transfer", "checkout", "submit", "unsubscribe", "remove", "empty", "tweet", "book", "donate", "erase", "format", "payment", "wipe"];
 
 /// Buttons whose names start or end with one of these words can't be undone.
 pub fn risky(name: &str) -> bool {
@@ -285,7 +285,8 @@ pub fn risky(name: &str) -> bool {
 /// A control that can do something that can't be undone. A link's name is often a title, so only a button's whole name counts.
 fn careful(e: &Element) -> bool {
     let n = e.name.to_lowercase();
-    risky(&n) || (!matches!(e.kind, "link" | "tab" | "item" | "edit" | "document") && (grave(&n) || admits(&n)))
+    // A page isn't a button, whatever its title ends in.
+    e.kind != "document" && (risky(&n) || (!matches!(e.kind, "link" | "tab" | "item" | "edit") && (grave(&n) || admits(&n))))
 }
 
 /// Each one makes the AI a little slower.
@@ -353,7 +354,10 @@ pub fn serious(text: &str) -> bool {
 fn admits(name: &str) -> bool { let n = name.to_lowercase(); n.split_whitespace().count() <= 12 && serious(&n) && n.split(|c: char| !c.is_alphanumeric()).any(|x| ACCESS.contains(&x)) }
 
 /// Does a yes to this question cover pressing this? One yes is enough for the whole job, except for something serious that wasn't in the question.
-pub fn agreed(question: &str, name: &str) -> bool { !serious(name) || plain(question).contains(&plain(name)) }
+pub fn agreed(question: &str, name: &str) -> bool { !serious(name) || names(question, name) }
+
+/// Is this button named in the question? Only as whole words, or "Facebook" would name "Book".
+fn names(question: &str, name: &str) -> bool { let n = plain(name); !n.is_empty() && format!(" {} ", plain(question)).contains(&format!(" {n} ")) }
 
 /// Did the user's own words ask for this kind of step?
 pub fn asked_for(said: &str, name: &str) -> bool {
@@ -520,6 +524,8 @@ impl Doer<'_> {
             if let Action::Type { text, id, .. } = a && !text.contains('\n') { self.act(&Action::Type { text: text.clone(), id: id.clone(), enter: false })?; }
             return Ok(Next::Ask("Run that command?".into()));
         }
+        // Enter presses whatever button is selected.
+        if enter && matches!(a, Action::Key { .. }) && let f = os::focused_name() && serious(&f) && !names(self.asked, &f) && self.view.screen.elements.iter().any(|e| e.kind != "edit" && e.name == f && careful(e)) { return Ok(Next::Ask(format!("Press \"{f}\"?"))) }
         // Comments and posts go out with Enter on other sites too, so there it depends on the box.
         let posts = || match a { Action::Type { id: Some(i), .. } => self.view.find(i).is_ok_and(|e| sends(&e.name)), _ => sends(&os::focused_name()) };
         if enter && !self.allowed && (chat || posts()) {
@@ -662,8 +668,8 @@ impl Doer<'_> {
                 }
                 let b = kept.as_mut().ok_or_else(|| anyhow!("Say where the grid is, with \"at\" and \"size\""))?;
                 // Moves aren't button presses, so a yes to something else never covers a button under one. The ones waiting in "then" count too.
-                for p in b.points(&then.values().fold(go.clone(), |all, v| all + " " + v))? {
-                    if let Some(e) = self.view.screen.elements.iter().find(|e| careful(e) && holds(e.rect, p) && !plain(self.asked).contains(&plain(&e.name))) { return Ok(Next::Ask(format!("Press \"{}\"?", e.name))) }
+                for p in b.points(go)?.into_iter().chain(then.values().filter_map(|v| b.points(v).ok()).flatten()) {
+                    if let Some(e) = self.view.screen.elements.iter().find(|e| careful(e) && holds(e.rect, p) && !names(self.asked, &e.name)) { return Ok(Next::Ask(format!("Press \"{}\"?", e.name))) }
                 }
                 return b.play(go, then, &|| self.stopped(), self.tell).map(news)
             }
@@ -711,6 +717,8 @@ mod tests {
         // Unless that was the question.
         assert!(agreed("Yes to \"Press \"Allow\"?\". Carry on.", "Allow") && agreed("Yes to \"Delete the old photos?\". Carry on.", "Delete"));
         for q in ["Shall I pay the £240 invoice to Acme with the Visa card that's saved on this computer now?", "Send £50 to Sam?", "Send money to Sam?", "Empty the Recycle Bin?", "Order the cookies from Tesco?", "Run that command?"] { assert!(serious(q), "{q}") }
+        for (q, b) in [("Post it on Facebook?", "Book"), ("Send Sam your PayPal address?", "Pay"), ("Send it to Sam?", "Pay now")] { assert!(!agreed(q, b), "{q} {b}") }
+        assert!(agreed("Press \"Pay now\"?", "Pay now") && risky("Confirm payment") && risky("Wipe device"));
         assert!(serious("Give Zoom permission to use the camera?") && !serious("Send it to Sam?") && !serious("Allow all cookies"));
         assert!(admits("Allow") && !admits("Buy") && asked_for("click allow", "Allow") && !asked_for("open the camera page", "Allow"));
     }

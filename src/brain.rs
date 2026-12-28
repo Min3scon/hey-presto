@@ -425,7 +425,7 @@ fn fetch(a: &Account, mut body: Value, line: impl Fn(String) -> bool) -> Result<
         let mut r = send(&body).or_else(|e| if closed(&e) { send(&body) } else { Err(e) })?;
         let code = r.status().as_u16();
         if code < 400 {
-            for l in BufReader::new(r.body_mut().as_reader()).lines() { if !line(l?) { break } }
+            for l in BufReader::new(r.body_mut().as_reader()).lines() { let l = l?; if !line(if key.is_empty() { l } else { l.replace(&key, "(the key)") }) { break } }
             return Ok(());
         }
         let back = if code == 429 { back_in(|h| r.headers().get(h)?.to_str().ok()) } else { None };
