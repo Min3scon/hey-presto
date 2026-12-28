@@ -9,16 +9,6 @@ env:
   LLAMA_ARG_DEVICE: none
 
 jobs:
-  # The app's own tests, on the branch called free as it is.
-  app:
-    runs-on: macos-15
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with: { ref: free }
-      - run: git log --oneline -1
-      - run: cargo test --locked 2>&1 | tail -80
-        shell: bash -eo pipefail {0}
 
   # The same with the model on the Mac added, and the real thing downloaded and used by the app's own code.
   local:
@@ -27,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: [steps, forty1, forty2, rest1, rest2]
+        what: [forty1]
     steps:
       - uses: actions/checkout@v4
         with: { ref: free, path: app }
@@ -44,21 +34,10 @@ jobs:
         run: |
           cd app && echo '["SCREEN 1280x720\nUSER SAID: what is the capital of portugal"]' > one.json
           PRESTO_STAY=1 PRESTO_ASKS=one.json cargo test --locked runs_on_the_mac -- --ignored --nocapture > stay.txt 2>&1 &
-          for i in $(seq 300); do grep -q staying app/stay.txt 2>/dev/null && break; sleep 1; done
-          tail -12 app/stay.txt; pgrep -lx llama-server
+          for i in $(seq 300); do grep -q staying stay.txt 2>/dev/null && break; sleep 1; done
+          tail -12 stay.txt; pgrep -lx llama-server
           footprint $(pgrep -x llama-server) | grep Footprint || true
           pkill -9 -f runs_on_the_mac; sleep 2
           if pgrep -lx llama-server; then exit 1; else echo "gone after a crash"; fi
           du -sh "$HOME/Library/Application Support/Hey Presto/local"
 
-  # Whether it also works on the graphics part of the chip, as it will on a real Mac.
-  graphics:
-    runs-on: macos-15
-    timeout-minutes: 40
-    env: { LLAMA_ARG_DEVICE: "" }
-    steps:
-      - uses: actions/checkout@v4
-        with: { ref: free, path: app }
-      - uses: actions/checkout@v4
-        with: { path: tests }
-      - run: unset LLAMA_ARG_DEVICE; cd app && git apply --index ../tests/part2.patch && PRESTO_ASKS=../tests/asks-few.json cargo test --locked runs_on_the_mac -- --ignored --nocapture

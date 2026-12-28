@@ -97,7 +97,7 @@ index cf71f67..a7ba25e 100644
          assert_eq!(names[..3], ["OpenRouter", "Claude", "ChatGPT"]);
          assert_eq!(names[names.len() - 4..], ["Cloudflare", "Groq", "DeepSeek", "Mine"]);
 diff --git a/src/brain.rs b/src/brain.rs
-index f2e167e..1e7e859 100644
+index 3afb3b7..65fbc44 100644
 --- a/src/brain.rs
 +++ b/src/brain.rs
 @@ -1,5 +1,5 @@
