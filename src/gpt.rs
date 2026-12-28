@@ -189,7 +189,7 @@ pub fn sign_in(tell: &dyn Fn(&str)) -> Result<String> {
         os::open_url(v["authUrl"].as_str().filter(|u| ours(u)).ok_or_else(|| anyhow!("ChatGPT gave no sign-in page"))?)?;
         tell("Sign in to ChatGPT in your browser. A free account is fine");
         let begun = Instant::now();
-        while begun.elapsed() < Duration::from_secs(600) {
+        while begun.elapsed() < Duration::from_secs(300) {
             let Some(v) = g.next(Duration::from_millis(200))? else { continue };
             if v["method"] != "account/login/completed" { continue }
             if v["params"]["success"] != true { bail!("ChatGPT didn't sign in: {}", v["params"]["error"].as_str().unwrap_or("no reason given")) }
@@ -239,6 +239,17 @@ mod tests {
     fn it_only_opens_openais_own_sign_in_page() {
         assert!(ours("https://auth.openai.com/oauth/authorize?x=1"));
         for u in ["http://auth.openai.com/", "https://auth.openai.com.evil.test/", "file:///c:/x", "https://evil.test/?https://chatgpt.com/"] { assert!(!ours(u), "{u}") }
+    }
+
+    /// Downloads 100 MB. Set LOCALAPPDATA (or HOME on a Mac) to an empty folder first, so it isn't put with the real one.
+    #[test]
+    #[ignore]
+    fn its_program_is_fetched_and_starts() {
+        let last = std::cell::RefCell::new(String::new());
+        get(&|s| *last.borrow_mut() = s.into()).unwrap();
+        assert!(last.borrow().contains("100%"), "{}", last.borrow());
+        assert!(there() && fs::read_dir(home()).unwrap().count() == 1);
+        assert_eq!(check().unwrap_err().to_string(), SIGN_IN);
     }
 
     /// Needs OpenAI's program, and PRESTO_CODEX set to where it is. A stand-in on this computer plays the part of the AI.
