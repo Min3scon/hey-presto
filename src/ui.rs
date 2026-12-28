@@ -277,6 +277,21 @@ mod tests {
             rows: vec![row("Claude", "Ready", true, true, ""), row("ChatGPT", "Needs signing in", true, true, "Sign in"), row("Grok", "Not installed", true, false, "Get it"), row("Groq", "No key yet", true, false, "Paste key")] }
     }
 
+    /// Draws the app's icon from the same shapes as the bar. Run with PRESTO_ICON set to a folder to save it.
+    #[test]
+    fn icon() {
+        for n in [16, 24, 32, 48, 64, 128, 256, 1024] {
+            let mut p = Pen::new(n as f32, n as f32, 1.0);
+            let (m, w) = (n as f32 / 2.0, n as f32);
+            // Too small for the dark tile to be anything but a smudge.
+            let disc = if n > 48 { p.round(0.0, 0.0, w, w, w * 0.23, INK, 1.0); w * 0.34 } else { w * 0.5 };
+            p.round(m - disc, m - disc, disc * 2.0, disc * 2.0, disc, FLAME, 1.0);
+            power(&mut p, m, m + disc * 0.06, disc * 0.44, INK);
+            assert!(p.pix.pixel(n / 2, n / 8 + n / 4).is_some());
+            if let Some(d) = std::env::var_os("PRESTO_ICON") { p.pix.save_png(std::path::Path::new(&d).join(format!("icon{n}.png"))).unwrap() }
+        }
+    }
+
     #[test]
     fn every_state_draws_and_its_buttons_are_inside() {
         for (m, t) in [(Mode::Idle, ""), (Mode::Hearing, "close every tab except the crazy uncle one and the other one that has the really long name about trains in it please"), (Mode::Working, "Drawing"), (Mode::Done, "Opened Google Chrome"), (Mode::Ask, "Send it to Sam?"), (Mode::Problem, "Calculator isn't installed on this PC")] {
