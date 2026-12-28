@@ -21,13 +21,12 @@ pub fn model(from: &Path, to: &Path) -> Result<()> {
 /// Opening a part as the simplest kind of model makes exactly one session, which saves it.
 pub fn part(from: &Path, to: &Path, part: &str) -> Result<()> {
     let (file, cfg) = (format!("{part}.int8.onnx"), to.join("pack.cfg"));
-    fs::write(&cfg, [
-        ("optimized_model_filepath", to.join(&file).to_string_lossy().as_ref()),
-        ("graph_optimization_level", "enable_extended"),
-        ("optimized_model_external_initializers_file_name", &format!("weights-{part}.bin")),
-        ("optimized_model_external_initializers_min_size_in_bytes", "1024"),
-        ("save_external_prepacked_constant_initializers", "1"),
-    ].map(|(k, v)| format!("SessionConfig.session.{k}={v}\n")).concat())?;
+    fs::write(&cfg, format!("SessionConfig.session.optimized_model_filepath={}
+SessionConfig.session.graph_optimization_level=enable_extended
+SessionConfig.session.optimized_model_external_initializers_file_name=weights-{part}.bin
+SessionConfig.session.optimized_model_external_initializers_min_size_in_bytes=1024
+SessionConfig.session.save_external_prepacked_constant_initializers=1
+", to.join(&file).display()))?;
     let mut c = OfflineRecognizerConfig::default();
     c.model_config.nemo_ctc.model = Some(from.join(file).to_string_lossy().into_owned());
     c.model_config.tokens = Some(from.join("tokens.txt").to_string_lossy().into_owned());

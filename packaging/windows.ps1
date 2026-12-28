@@ -15,7 +15,9 @@ if (Test-Path "$root\dist") { Remove-Item "$root\dist" -Recurse -Force }
 New-Item -ItemType Directory "$out\speech" | Out-Null
 Copy-Item "$Target\release\hey-presto.exe" "$out\Hey Presto.exe"
 Copy-Item "$Target\release\sherpa-onnx-c-api.dll", "$Target\release\onnxruntime.dll" $out
-Copy-Item "$Model\encoder.int8.onnx", "$Model\decoder.int8.onnx", "$Model\joiner.int8.onnx", "$Model\tokens.txt" "$out\speech"
+# The model again with its weights in files of their own, so Windows reads them as needed and the app stays small in memory.
+& "$out\Hey Presto.exe" pack $Model "$out\speech" | Out-Host # without the pipe it wouldn't wait
+if ($LASTEXITCODE) { throw "Packing the speech model failed" }
 Copy-Item "$root\LICENSE", "$root\CREDITS.md" $out
 Compress-Archive $out "$root\dist\Hey-Presto-Windows.zip"
 Get-ChildItem $out -Recurse -File | Measure-Object Length -Sum | ForEach-Object { "app {0:N0} MB" -f ($_.Sum / 1MB) }

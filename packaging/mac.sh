@@ -31,7 +31,8 @@ install_name_tool -add_rpath @loader_path "$in/Frameworks/$engine"
 
 model=sherpa-onnx-nemo-parakeet_tdt_transducer_110m-en-36000-int8
 [ -d "target/$model" ] || curl -fsSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$model.tar.bz2" | tar xj -C target
-cp "target/$model"/{encoder.int8.onnx,decoder.int8.onnx,joiner.int8.onnx,tokens.txt} "$in/Resources/speech/"
+# The model again with its weights in files of their own, so macOS reads them as needed and the app stays small in memory.
+"target/$(uname -m | sed s/arm64/aarch64/)-apple-darwin/release/hey-presto" pack "target/$model" "$in/Resources/speech"
 cp LICENSE CREDITS.md "$in/Resources/"
 
 mkdir -p target/icon.iconset
