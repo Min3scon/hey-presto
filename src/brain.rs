@@ -1,5 +1,5 @@
 //! Talks to whichever AI account is working, and moves to the next one when a limit is reached.
-use crate::{instant, local, marks, os};
+use crate::{gpt::{self, Gpt}, instant, local, marks, os};
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -38,13 +38,14 @@ impl Account {
     }
     /// The official app that has to be installed for this account, if it uses one.
     fn program(&self) -> Option<&'static str> {
-        Some(match self.kind.as_str() { "claude" => "claude", "chatgpt" => "codex", "grok" => "grok", "qwen" => "qwen", "kimi" => "kimi", _ => return None })
+        Some(match self.kind.as_str() { "claude" => "claude", "grok" => "grok", "qwen" => "qwen", "kimi" => "kimi", _ => return None })
     }
     pub fn sign_in(&self) -> Option<&'static str> {
-        Some(match self.kind.as_str() { "claude" => "claude auth login", "chatgpt" => "codex login", "grok" => "grok login", "qwen" => "qwen auth", "kimi" => "kimi login", _ => return None })
+        Some(match self.kind.as_str() { "claude" => "claude auth login", "grok" => "grok login", "qwen" => "qwen auth", "kimi" => "kimi login", _ => return None })
     }
     pub fn ready(&self) -> bool {
         if self.kind == "here" { return local::ready() }
+        if self.kind == "chatgpt" { return gpt::there() }
         match self.program() { Some(p) => find(p).is_some(), None => self.wants().is_none() }
     }
     /// The account ID and key somebody pasted. Only Cloudflare needs the ID, and the two are kept together as "ID key".
@@ -125,19 +126,14 @@ pub fn find(name: &str) -> Option<PathBuf> {
     if cfg!(windows) {
         let npm = home.join("AppData/Roaming/npm/node_modules");
         if name == "claude" { v.push(npm.join("@anthropic-ai/claude-code/bin/claude.exe")) }
-        if name == "codex" {
-            // The ChatGPT app keeps its own copy in a folder named after the version.
-            if let Ok(d) = std::fs::read_dir(home.join("AppData/Local/OpenAI/Codex/bin")) { v.extend(d.flatten().map(|f| f.path().join("codex.exe"))) }
-        }
         if name == "qwen" { v.push(home.join("AppData/Local/qwen-code/bin/qwen.cmd")); v.push(home.join("AppData/Roaming/npm/qwen.cmd")) }
     } else {
         for d in ["/opt/homebrew/bin", "/usr/local/bin"] { v.push(Path::new(d).join(&file)) }
-        if name == "codex" { v.push("/Applications/ChatGPT.app/Contents/Resources/codex".into()); v.push("/Applications/Codex.app/Contents/Resources/codex".into()) }
     }
     v.into_iter().find(|p| p.is_file())
 }
 
-fn command(p: &Path, dir: &Path) -> Command {
+pub fn command(p: &Path, dir: &Path) -> Command {
     let mut c = Command::new(p);
     c.current_dir(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     os::quiet(&mut c);
@@ -151,13 +147,13 @@ struct Warm { child: Child, input: Sender<String>, lines: Receiver<String>, turn
 impl Drop for Warm { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); } }
 
 /// Writing to a program that has stopped reading waits for ever, so it happens on a thread of its own.
-fn writer(mut w: impl Write + Send + 'static) -> Sender<String> {
+pub fn writer(mut w: impl Write + Send + 'static) -> Sender<String> {
     let (tx, rx) = channel::<String>();
     std::thread::spawn(move || for l in rx { if writeln!(w, "{l}").and_then(|_| w.flush()).is_err() { break } });
     tx
 }
 
-fn reader(r: impl Read + Send + 'static) -> Receiver<String> {
+pub fn reader(r: impl Read + Send + 'static) -> Receiver<String> {
     let (tx, rx) = channel();
     std::thread::spawn(move || for l in BufReader::new(r).lines() { let Ok(l) = l else { break }; if tx.send(l).is_err() { break } });
     rx
@@ -260,7 +256,7 @@ impl Warm {
     }
 }
 
-fn system() -> String {
+pub fn system() -> String {
     let mac = "\nThis is a Mac. Shortcuts use cmd, not ctrl. There is no Paint: to draw, open https://jspaint.app first, then draw. Drawings there are black outlines only, so leave out \"color\" and \"fill\" and never promise colours. When an Apple app such as TextEdit or Pages asks about a file that was never saved, its \"Don't Save\" button is called \"Delete\".";
     format!("{PROMPT}{}\nThe user's region is {}, so use that country's sites.", if cfg!(target_os = "macos") { mac } else { "\nThis is a Windows PC. To draw, open Paint first." }, os::region())
 }
@@ -301,11 +297,6 @@ fn once(a: &Account, dir: &Path, ask: &str, pictures: &[Vec<u8>], stop: &AtomicB
     let full = format!("{}\n\n{ask}", system());
     let mut stdin = Some(full.clone());
     match a.kind.as_str() {
-        "chatgpt" => {
-            c.args(["exec", "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "-s", "read-only", "-c", "model_reasoning_effort=\"low\""]);
-            if !pictures.is_empty() { c.arg("-i").arg(&shot); }
-            c.arg("-");
-        }
         "grok" => { c.args(["-p", &full, "--output-format", "streaming-json", "--effort", "low", "--disable-web-search"]); stdin = None }
         "kimi" => { c.args(["-p", &full, "--output-format", "stream-json"]); stdin = None }
         "qwen" => { c.args(["--output-format", "stream-json", "--include-partial-messages", "--approval-mode", "plan"]); }
@@ -456,6 +447,7 @@ const SLOW: &str = "not answering";
 
 /// Finds out whether an account really works, by asking it something tiny. Gives its state in a word or two.
 pub fn check(a: &Account, dir: &Path) -> Result<String> {
+    if a.kind == "chatgpt" { return gpt::check() }
     if a.kind == "claude" {
         // Claude can say which plan it's on without being asked anything.
         let p = find("claude").ok_or_else(|| anyhow!("not installed"))?;
@@ -477,6 +469,7 @@ pub struct Brain {
     pub dir: PathBuf,
     accounts: Vec<Account>,
     warm: Arc<Mutex<Option<Warm>>>,
+    gpt: Arc<Mutex<Option<Gpt>>>,
     /// Accounts to leave alone until a time, after a limit or a failure.
     resting: Vec<(String, SystemTime, String)>,
     past: Vec<(String, String)>,
@@ -492,11 +485,11 @@ impl Brain {
         std::fs::create_dir_all(dir.join(".claude"))?;
         // Coding plugins the user may have would slow Claude down and change how it answers here.
         std::fs::write(dir.join(".claude/settings.json"), json!({"enabledPlugins": plugins().into_iter().filter(|p| !p.starts_with("project-boundary")).map(|p| (p, false)).collect::<std::collections::BTreeMap<_, _>>()}).to_string())?;
-        Ok(Self { dir, accounts, warm: Arc::default(), resting: vec![], past: vec![], renewing: Arc::default(), reached: Mutex::default(), used: String::new() })
+        Ok(Self { dir, accounts, warm: Arc::default(), gpt: Arc::default(), resting: vec![], past: vec![], renewing: Arc::default(), reached: Mutex::default(), used: String::new() })
     }
 
     pub fn set(&mut self, a: Vec<Account>) {
-        if self.accounts != a { self.accounts = a; self.resting.clear(); *self.warm.lock().unwrap() = None }
+        if self.accounts != a { self.accounts = a; self.resting.clear(); *self.warm.lock().unwrap() = None; *self.gpt.lock().unwrap() = None }
     }
 
     /// Whether an account is ready takes a look at the disk, so it's only asked of as many as are needed.
@@ -524,6 +517,11 @@ impl Brain {
     pub fn warm_up(&self) {
         let Some(a) = self.usable().next().cloned() else { return };
         if a.kind == "key" { return self.reach(&a) }
+        if a.kind == "chatgpt" {
+            let g = self.gpt.clone();
+            std::thread::spawn(move || { let mut g = g.lock().unwrap(); if g.as_mut().is_none_or(Gpt::gone) { *g = None; *g = Gpt::ready(&a).ok() } });
+            return
+        }
         if a.kind != "claude" { return }
         let (w, dir) = (self.warm.clone(), self.dir.clone());
         std::thread::spawn(move || {
@@ -542,7 +540,7 @@ impl Brain {
         std::thread::spawn(move || { let _ = client().head(at).config().timeout_global(Some(Duration::from_secs(5))).build().call(); });
     }
 
-    pub fn wait_until_warm(&self) { drop(self.warm.lock()) }
+    pub fn wait_until_warm(&self) { drop((self.warm.lock(), self.gpt.lock())) }
 
     /// Lets the model on the Mac read the screen before it's asked, if it's the one that will be.
     pub fn early(&self, screen: impl FnOnce() -> String) { if self.usable().next().is_some_and(|a| a.kind == "here") { local::early(screen()) } }
@@ -550,11 +548,12 @@ impl Brain {
     pub fn cool_down(&self) {
         if local::offered() { local::stop() }
         if let Ok(mut w) = self.warm.try_lock() { *w = None }
+        if let Ok(mut g) = self.gpt.try_lock() { *g = None }
     }
 
     /// Sends one request and passes back the reply as it arrives. Tries each account in turn.
     /// Whether the AI that's next in line can see pictures.
-    pub fn sees(&self) -> bool { self.usable().next().is_some_and(|a| a.kind == "claude") }
+    pub fn sees(&self) -> bool { self.usable().next().is_some_and(|a| matches!(a.kind.as_str(), "claude" | "chatgpt")) }
 
     /// `plain` is for a question that has nothing to do with the screen.
     pub fn ask(&mut self, text: &str, pictures: &[Vec<u8>], plain: bool, stop: &AtomicBool, say: &mut dyn FnMut(&str)) -> Result<()> {
@@ -588,6 +587,17 @@ impl Brain {
                             busy.store(false, Ordering::Relaxed);
                         });
                     }
+                    r
+                }
+                "chatgpt" => {
+                    let mut g = self.gpt.lock().unwrap();
+                    let r = (|| {
+                        if g.as_mut().is_none_or(Gpt::gone) { *g = None; *g = Some(Gpt::ready(&a)?) }
+                        let c = g.as_mut().unwrap();
+                        let before = if std::mem::replace(&mut c.told, true) { String::new() } else { earlier(&self.past) };
+                        c.ask(&format!("{before}{text}"), pictures, plain, stop, &mut tell)
+                    })();
+                    if r.is_err() || g.as_mut().is_some_and(|c| c.long() && c.fresh().is_err()) { *g = None }
                     r
                 }
                 "key" | "here" => web(&a, &self.past[self.past.len().saturating_sub(6)..], text, pictures, stop, &mut tell),

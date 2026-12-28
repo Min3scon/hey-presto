@@ -20,7 +20,7 @@ use std::{
 
 pub const NAME: &str = "On this Mac";
 
-struct File { name: &'static str, url: &'static str, size: u64, sha: &'static str }
+pub struct File { pub name: &'static str, pub url: &'static str, pub size: u64, pub sha: &'static str }
 
 /// Each is one fixed version, checked against its SHA-256 before it's used.
 const ENGINE: File = File {
@@ -103,12 +103,15 @@ fn room(dir: &Path) -> Result<u64> {
 }
 
 fn sha(p: &Path) -> Result<String> {
-    let o = Command::new("/usr/bin/shasum").args(["-a", "256"]).arg(p).output()?;
-    Ok(String::from_utf8_lossy(&o.stdout).split_whitespace().next().unwrap_or_default().into())
+    let mut c = if cfg!(windows) { let mut c = Command::new(Path::new(&std::env::var_os("SystemRoot").unwrap_or_default()).join("System32/certutil.exe")); c.arg("-hashfile").arg(p).arg("SHA256"); c }
+        else { let mut c = Command::new("/usr/bin/shasum"); c.args(["-a", "256"]).arg(p); c };
+    os::quiet(&mut c);
+    // Windows puts a sentence on the lines around it, in the user's language.
+    Ok(String::from_utf8_lossy(&c.output()?.stdout).split_whitespace().find(|w| w.len() == 64 && w.bytes().all(|b| b.is_ascii_hexdigit())).unwrap_or_default().to_lowercase())
 }
 
 /// Fetches one file, and only keeps it if it's exactly the one expected.
-fn fetch(dir: &Path, f: &File, tell: &dyn Fn(u64)) -> Result<PathBuf> {
+pub fn fetch(dir: &Path, f: &File, tell: &dyn Fn(u64)) -> Result<PathBuf> {
     let at = part(dir, f);
     let mut to = fs::OpenOptions::new().create(true).write(true).truncate(false).open(&at)?;
     let mut have = to.seek(SeekFrom::End(0))?;

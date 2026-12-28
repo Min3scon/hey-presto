@@ -3,6 +3,7 @@ mod act;
 mod app;
 mod brain;
 mod ears;
+mod gpt;
 mod instant;
 mod local;
 mod marks;

@@ -3,7 +3,7 @@ use crate::{tube::{self, Channel},
     act::{Action, Doer, Next, Page, View, agreed, asked_for, enters, grave, read, said_run, said_send},
     brain::{self, Account, Brain, everyone},
     ears::{self, Heard},
-    instant, local, names, os,
+    gpt, instant, local, names, os,
     ui::{Hit, Mode, Painted, Row, Ui, paint_all},
 };
 use anyhow::Result;
@@ -189,8 +189,10 @@ impl App {
                 let known = me.known.lock().unwrap().iter().find(|k| k.0 == a.label()).map(|k| k.1.clone());
                 let state = match rest.or(known) { Some(r) => sentence(&r), None if ready && !a.on => "Off".into(), None if ready => "Checking".into(), None if key => sentence(a.wants().unwrap_or("no key yet")), None => "Not installed".into() };
                 let here = a.kind == "here";
+                let gpt = a.kind == "chatgpt";
+                let state = if gpt && state == "Not installed" { "Not signed in".into() } else { state };
                 let state = if here && state == "Not installed" { "By Alibaba, packed by Unsloth".into() } else { state };
-                let button = if here { if ready { "Remove" } else { "Get 2.6 GB" } } else if key { "Paste key" } else if !ready { "Get it" } else if state == "Needs signing in" { "Sign in" } else { "" };
+                let button = if here { if ready { "Remove" } else { "Get 2.6 GB" } } else if key { "Paste key" } else if gpt && !ready || state == "Needs signing in" { "Sign in" } else if !ready { "Get it" } else { "" };
                 Row { name: a.label().into(), state, on: a.on, ready, button }
             }).collect();
             me.show(|u| u.rows = rows);
@@ -259,6 +261,14 @@ impl App {
         match r { Ok(()) => { self.forget_rest(); self.say(Mode::Done, "The AI on this Mac is ready", "") } Err(e) => self.say(Mode::Problem, &e.to_string(), "") }
     }
 
+    /// Signs in to ChatGPT on OpenAI's own page, and gets the program for it first if it's missing.
+    fn chatgpt(self: &Arc<Self>) {
+        match gpt::sign_in(&|t| self.say(Mode::Working, t, "")) {
+            Ok(plan) => { self.forget_rest(); self.say(Mode::Done, &format!("ChatGPT is ready: {plan}"), ""); self.check_accounts(false) }
+            Err(e) => { self.rows(); self.say(Mode::Problem, &e.to_string(), "") }
+        }
+    }
+
     pub fn click(self: &Arc<Self>, h: Hit) {
         match h {
             Hit::Power => if self.ui.lock().unwrap().on { self.off() } else { self.on() },
@@ -284,6 +294,7 @@ impl App {
             Hit::Connect(i) => {
                 let Some(a) = self.cfg.lock().unwrap().accounts.get(i).cloned() else { return };
                 if a.kind == "here" { let me = self.clone(); thread::spawn(move || me.model()); return }
+                if a.kind == "chatgpt" { let me = self.clone(); thread::spawn(move || me.chatgpt()); return }
                 if a.kind == "key" {
                     match os::clipboard().map(|k| k.trim().to_string()).filter(|k| a.fits(k)) {
                         // Trying it goes over the web, so not on the drawing thread.
@@ -972,7 +983,7 @@ fn key_page(name: &str) -> &'static str {
 }
 
 fn get_page(kind: &str) -> &'static str {
-    match kind { "claude" => "https://code.claude.com/docs/en/setup", "chatgpt" => "https://developers.openai.com/codex/cli", "grok" => "https://x.ai/cli", "kimi" => "https://www.kimi.com/code", _ => "https://qwen.ai/qwencode" }
+    match kind { "claude" => "https://code.claude.com/docs/en/setup", "grok" => "https://x.ai/cli", "kimi" => "https://www.kimi.com/code", _ => "https://qwen.ai/qwencode" }
 }
 
 #[cfg(test)]
