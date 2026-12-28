@@ -1,0 +1,59 @@
+# Only for trying the packed speech model on branch `small`. Not meant to stay.
+name: Small
+on:
+  push:
+    branches: [small]
+permissions:
+  contents: read
+env:
+  MODEL: sherpa-onnx-nemo-parakeet_tdt_transducer_110m-en-36000-int8
+
+jobs:
+  apple:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: small-${{ hashFiles('Cargo.lock') }}
+      - run: packaging/mac.sh
+      - run: bash .github/workflows/small.sh "target/$MODEL"
+      - uses: actions/upload-artifact@v4
+        with: { name: Hey-Presto-Mac, path: dist/Hey-Presto-Mac.zip, retention-days: 1 }
+
+  intel:
+    needs: apple
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: Hey-Presto-Mac, path: dist }
+      - run: |
+          ditto -x -k dist/Hey-Presto-Mac.zip dist
+          curl -fsSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$MODEL.tar.bz2" | tar xj
+          bash .github/workflows/small.sh "$MODEL"
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: small-win-${{ hashFiles('Cargo.lock') }}
+      - run: cargo build --profile quick --locked
+      - shell: pwsh
+        run: |
+          (Get-CimInstance Win32_Processor).Name
+          curl.exe -fsSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$env:MODEL.tar.bz2" -o m.tar.bz2; tar.exe -xjf m.tar.bz2
+          target\quick\hey-presto.exe pack $env:MODEL packed | Out-Host
+          "ended with $LASTEXITCODE"
+          Get-ChildItem packed | ForEach-Object { "{0} {1} {2}" -f (Get-FileHash $_.FullName).Hash.Substring(0, 16), $_.Length, $_.Name }
