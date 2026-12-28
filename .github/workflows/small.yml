@@ -54,6 +54,7 @@ jobs:
         run: |
           (Get-CimInstance Win32_Processor).Name
           curl.exe -fsSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$env:MODEL.tar.bz2" -o m.tar.bz2; tar.exe -xjf m.tar.bz2
+          Get-ChildItem target -Recurse -Include sherpa-onnx-c-api.dll, onnxruntime.dll | Copy-Item -Destination target\quick -ErrorAction SilentlyContinue
           target\quick\hey-presto.exe pack $env:MODEL packed | Out-Host
           "ended with $LASTEXITCODE"
           Get-ChildItem packed | ForEach-Object { "{0} {1} {2}" -f (Get-FileHash $_.FullName).Hash.Substring(0, 16), $_.Length, $_.Name }
