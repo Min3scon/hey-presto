@@ -9,4 +9,6 @@ Hey Presto's own code is under the MIT licence. The downloads also contain work 
 | [ONNX Runtime](https://github.com/microsoft/onnxruntime) | Microsoft | [MIT](https://github.com/microsoft/onnxruntime/blob/main/LICENSE) |
 | Instrument Sans | The Instrument Sans Project Authors | [SIL Open Font Licence 1.1](assets/OFL.txt) |
 
+`bpe.vocab` in `speech` is the speech model's own list of word pieces (`tokens.txt`) in the form the speech engine needs for names. It's under the model's licence.
+
 The Rust packages it's built from are listed in `Cargo.lock`, each under its own open licence.

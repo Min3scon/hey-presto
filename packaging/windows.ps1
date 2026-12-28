@@ -17,6 +17,7 @@ Copy-Item "$Target\release\hey-presto.exe" "$out\Hey Presto.exe"
 Copy-Item "$Target\release\sherpa-onnx-c-api.dll", "$Target\release\onnxruntime.dll" $out
 Copy-Item "$Model\encoder.int8.onnx", "$Model\decoder.int8.onnx", "$Model\joiner.int8.onnx", "$Model\tokens.txt" "$out\speech"
 Copy-Item "$root\LICENSE", "$root\CREDITS.md" $out
+Copy-Item "$root\assets\bpe.vocab" "$out\speech"
 Compress-Archive $out "$root\dist\Hey-Presto-Windows.zip"
 Get-ChildItem $out -Recurse -File | Measure-Object Length -Sum | ForEach-Object { "app {0:N0} MB" -f ($_.Sum / 1MB) }
 "zip {0:N0} MB" -f ((Get-Item "$root\dist\Hey-Presto-Windows.zip").Length / 1MB)
