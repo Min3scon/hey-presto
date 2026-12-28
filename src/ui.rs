@@ -27,7 +27,7 @@ pub struct Ui {
     pub mic: String,
 }
 
-pub struct Painted { pub pix: Pixmap, pub hits: Vec<([f32; 4], Hit)> }
+pub struct Painted { pub pix: Pixmap, pub hits: Vec<([f32; 4], Hit)>, pub on: bool }
 
 const INK: [u8; 3] = [0x17, 0x15, 0x12];
 const LIFT: [u8; 3] = [0x2B, 0x28, 0x23];
@@ -256,7 +256,18 @@ pub fn paint_all(u: &Ui, k: f32, room: f32) -> Painted {
         p.button("Quit Hey Presto", r, y + 36.0, 17.0, false, Hit::Quit);
         p.text("Say \"stop\" or press Esc to stop a job", l, y + 36.0, 16.0, false, DIM);
     }
-    Painted { pix: p.pix, hits: p.hits }
+    Painted { pix: p.pix, hits: p.hits, on: u.on }
+}
+
+/// The app's icon, from the same shapes as the bar. Grey when it isn't listening.
+pub fn icon(n: u32, on: bool) -> Pixmap {
+    let mut p = Pen::new(n as f32, n as f32, 1.0);
+    let (m, w) = (n as f32 / 2.0, n as f32);
+    // Too small for the dark tile to be anything but a smudge.
+    let disc = if n > 48 { p.round(0.0, 0.0, w, w, w * 0.23, INK, 1.0); w * 0.34 } else { w * 0.5 };
+    p.round(m - disc, m - disc, disc * 2.0, disc * 2.0, disc, if on { FLAME } else { DIM }, 1.0);
+    power(&mut p, m, m + disc * 0.06, disc * 0.44, INK);
+    p.pix
 }
 
 /// The pointer shown where Presto is working, so your own mouse stays yours.
@@ -281,18 +292,13 @@ mod tests {
             rows: vec![row("Claude", "Ready", true, true, ""), row("ChatGPT", "Needs signing in", true, true, "Sign in"), row("Grok", "Not installed", true, false, "Get it"), row("Groq", "No key yet", true, false, "Paste key")] }
     }
 
-    /// Draws the app's icon from the same shapes as the bar. Run with PRESTO_ICON set to a folder to save it.
+    /// Run with PRESTO_ICON set to a folder to save the app's icon.
     #[test]
-    fn icon() {
+    fn icons() {
         for n in [16, 24, 32, 48, 64, 128, 256, 1024] {
-            let mut p = Pen::new(n as f32, n as f32, 1.0);
-            let (m, w) = (n as f32 / 2.0, n as f32);
-            // Too small for the dark tile to be anything but a smudge.
-            let disc = if n > 48 { p.round(0.0, 0.0, w, w, w * 0.23, INK, 1.0); w * 0.34 } else { w * 0.5 };
-            p.round(m - disc, m - disc, disc * 2.0, disc * 2.0, disc, FLAME, 1.0);
-            power(&mut p, m, m + disc * 0.06, disc * 0.44, INK);
-            assert!(p.pix.pixel(n / 2, n / 8 + n / 4).is_some());
-            if let Some(d) = std::env::var_os("PRESTO_ICON") { p.pix.save_png(std::path::Path::new(&d).join(format!("icon{n}.png"))).unwrap() }
+            let pix = icon(n, true);
+            assert!(pix.data() != icon(n, false).data());
+            if let Some(d) = std::env::var_os("PRESTO_ICON") { pix.save_png(std::path::Path::new(&d).join(format!("icon{n}.png"))).unwrap() }
         }
     }
 

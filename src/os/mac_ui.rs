@@ -1,13 +1,13 @@
 //! The two see-through windows on a Mac: the bar, and the pointer that shows where Presto is working.
 use super::{Pt, mac::{ask_permission, data_dir, room}};
-use crate::ui::{Hit, Painted, pointer};
+use crate::ui::{Hit, Painted, icon, pointer};
 use anyhow::{Result, anyhow};
 use dispatch2::{DispatchQueue, DispatchTime};
-use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained};
+use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, runtime::AnyObject, sel};
 use objc2_app_kit::*;
 use objc2_core_foundation::{CFData, CFRetained, CGPoint};
 use objc2_core_graphics::*;
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_foundation::{NSData, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::{CALayer, CATransaction};
 use std::{cell::{Cell, OnceCell, RefCell}, ffi::c_void, ptr::null_mut, sync::atomic::{AtomicBool, Ordering::Relaxed}, time::Duration};
 
@@ -28,6 +28,9 @@ struct State {
     at: Cell<[f64; 2]>,
     /// While the bar is dragged, where it is from the pointer.
     held: Cell<Option<[f64; 2]>>,
+    /// The icon in the menu bar, and whether it's showing on or off.
+    item: Retained<NSStatusItem>,
+    lit: Cell<Option<bool>>,
     /// Counts the times the pointer moved, so only the last one hides it.
     moves: Cell<u64>,
 }
@@ -92,6 +95,11 @@ fn redraw(s: &State) {
     show(&s.face, &p.pix);
     CATransaction::commit();
     s.hits.replace(p.hits);
+    if s.lit.replace(Some(p.on)) != Some(p.on) {
+        let img = icon(36, p.on).encode_png().ok().and_then(|d| NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&d)));
+        if let (Some(i), Some(b)) = (img, s.item.button(s.bar.mtm())) { i.setSize(NSSize::new(18.0, 18.0)); b.setImage(Some(&i)) }
+        if let Some(m) = s.item.menu(s.bar.mtm()).and_then(|m| m.itemAtIndex(0)) { m.setTitle(&NSString::from_str(if p.on { "Turn Off" } else { "Turn On" })) }
+    }
 }
 
 define_class!(
@@ -134,6 +142,15 @@ define_class!(
         fn up(&self, _: &NSEvent) {
             state(|s| if s.held.take().is_some() { (s.hooks.place)(Some(s.at.get().map(|v| v.round() as i32))); })
         }
+
+        #[unsafe(method(power:))]
+        fn power(&self, _: Option<&AnyObject>) { state(|s| (s.hooks.click)(Hit::Power)) }
+
+        #[unsafe(method(settings:))]
+        fn settings(&self, _: Option<&AnyObject>) { state(|s| (s.hooks.click)(Hit::Settings)) }
+
+        #[unsafe(method(leave:))]
+        fn leave(&self, _: Option<&AnyObject>) { state(|s| (s.hooks.click)(Hit::Quit)) }
 
         /// Moved to a sharper or plainer screen.
         #[unsafe(method(viewDidChangeBackingProperties))]
@@ -192,8 +209,16 @@ pub fn run(hooks: Hooks) -> Result<()> {
     let (arrow, tip) = panel(mtm, &NSView::new(mtm));
     arrow.setIgnoresMouseEvents(true);
     show(&tip, &pointer(2.0));
+    let (item, menu) = (NSStatusBar::systemStatusBar().statusItemWithLength(NSSquareStatusItemLength), NSMenu::new(mtm));
+    for (name, what) in [("Turn Off", sel!(power:)), ("Settings", sel!(settings:)), ("Quit Hey Presto", sel!(leave:))] {
+        let i = NSMenuItem::new(mtm);
+        i.setTitle(&NSString::from_str(name));
+        unsafe { i.setTarget(Some(&view)); i.setAction(Some(what)) }
+        menu.addItem(&i);
+    }
+    item.setMenu(Some(&menu));
     let at = (hooks.place)(None).map_or_else(home, |p| p.map(f64::from));
-    STATE.with(|s| { let _ = s.set(State { hooks, bar, face, arrow, hits: RefCell::default(), at: Cell::new(at), held: Cell::new(None), moves: Cell::new(0) }); });
+    STATE.with(|s| { let _ = s.set(State { hooks, bar, face, arrow, hits: RefCell::default(), at: Cell::new(at), held: Cell::new(None), item, lit: Cell::new(None), moves: Cell::new(0) }); });
     UP.store(true, Relaxed);
     state(|s| { redraw(s); s.bar.orderFrontRegardless() });
     shortcut();

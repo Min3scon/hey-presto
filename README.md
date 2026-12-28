@@ -2,7 +2,7 @@
 
 Talk to your computer. It does it.
 
-Say "open Chrome", "put on the newest video from MKBHD", "close every tab except this one" or "draw me a house". Hey Presto listens, works out what you mean, and uses your apps to get it done. It runs on the AI account you already have.
+Say "open Chrome", "put on the newest video from MKBHD", "close every tab except this one" or "draw me a house". Hey Presto listens, works out what you mean, and uses your apps to get it done. You can ask for any number of things in one sentence. It runs on the AI account you already have.
 
 ![The Hey Presto bar](assets/bar.png)
 
@@ -24,9 +24,10 @@ Opening apps and websites, playing YouTube videos, volume, scrolling and tabs al
 
 | AI | How | Good to know |
 |---|---|---|
-| Groq | Free account, then paste a key | The free model can't see pictures, so it relies on the names of buttons |
-| Gemini | Free Google account, then paste a key | Can see pictures |
-| OpenRouter | Free account, then paste a key | About 50 requests a day |
+| Groq | Free account, then paste a key | Can see pictures. About 40 to 100 requests a day. Groq says it doesn't train on what you send |
+| Gemini | Free Google account, then paste a key | Can see pictures. Outside the UK and Europe, Google may use what free users send, including pictures of your screen, and people may read it |
+| OpenRouter | Free account, then paste a key | Can see pictures. About 50 requests a day. The company running the model may keep what you send |
+| ChatGPT | The ChatGPT desktop app or [Codex](https://developers.openai.com/codex/cli), signed in | [OpenAI says](https://help.openai.com/en/articles/11369540) Codex is included across ChatGPT plans, including Free and Go, so a free account may work. We haven't tested a free account |
 
 Press **Paste key** and Hey Presto opens the right page. Copy your key there, then press it again.
 
@@ -35,7 +36,7 @@ Press **Paste key** and Hey Presto opens the right page. Copy your key there, th
 | AI | How |
 |---|---|
 | Claude | [Claude Code](https://code.claude.com/docs/en/setup), signed in. Pro or Max |
-| ChatGPT | [Codex](https://developers.openai.com/codex/cli), signed in. OpenAI lists the version this uses from Plus up |
+| ChatGPT | [Codex](https://developers.openai.com/codex/cli), signed in |
 | Grok | [Grok Build](https://x.ai/cli), signed in. SuperGrok or X Premium+ |
 | Kimi, Qwen | Their own command-line apps, signed in |
 | DeepSeek | A key with credit on it |
@@ -47,17 +48,25 @@ Claude is the one it's built around and tested with. It stays ready in the backg
 ## Use it
 
 - **Just talk.** It listens while the bar says "Listening", and ignores conversation that isn't meant for it. If it gets that wrong, turn on **Only answer to "Presto"** in settings.
+- **Every screen.** It understands what is on every monitor. On Windows, "play the video that says X in the thumbnail" clicks words inside pictures without any AI.
 - **Change your mind.** "Actually, make it blue" or "except the first one" adds to what it's doing.
 - **Stop it.** Say "stop" or press Esc.
 - **Turn it off.** Press the orange button, or Ctrl+Alt+Space (Ctrl+Option+Space on a Mac).
+- **The icon.** It sits by the clock on Windows, or in the menu bar on a Mac. On Windows, click it to turn listening on or off, and right-click it for settings and quit. It may be hidden behind the **^** arrow: drag it out to keep it in view. On a Mac, click it for a menu with the same choices.
 
-It asks before it sends, posts, pays, buys or deletes, and it won't type into password boxes. It finds those buttons by name, so it can miss one. Keep an eye on it with anything that matters.
+It asks before it sends, posts, pays, buys or deletes, and it never types passwords. It finds those buttons by name, so it can miss one. Keep an eye on it with anything that matters.
 
 ## What leaves your computer
 
-Speech is turned into words on your computer. No sound is ever sent anywhere. Words that don't seem meant for it are dropped and never shown.
+Speech is turned into words on your computer. No sound is ever sent anywhere.
 
-When you ask for something that needs an AI, that company gets your words, the names of your open windows and, when it matters, the buttons and text in the front window or a picture of the screen.
+While it's listening, it keeps a list of what's on your screen ready, on your computer only. It reads the screen again only after you've used the mouse or keyboard or changed window, and pauses while a full-screen game or film is running.
+
+Talk that is plainly people chatting is dropped, and instant commands don't need an AI. **Anything else goes to the AI account you use, together with a picture of your screens**, even if you weren't talking to Hey Presto. The AI ignores it if it wasn't meant for Presto, but it has still been sent, and it uses your AI allowance.
+
+To stop this, turn on **Only answer to "Presto"** in settings. Then only sentences starting with "Presto" are used.
+
+Along with your words, the company gets the names of your open windows and, when it matters, the buttons and text in the front window. An AI that can't see pictures doesn't get the picture.
 
 ## Speed
 
@@ -65,17 +74,17 @@ Measured on a Windows 10 desktop, from the moment you stop talking:
 
 | You say | Time |
 |---|---|
-| "Open Chrome", "scroll down", volume | 0.3 s |
-| "Put on the newest video from MKBHD" | 1.4 s |
-| "Draw a house with a red roof and a yellow sun" (Claude) | first line after 1.4 s, finished in 5 s |
-| "How many people live in Japan?" (Claude) | 1.5 s |
-| "Close every tab except this one" (Claude) | 2 to 3.5 s |
+| "Open Chrome", "scroll down", volume | 0.3 s TODO-MEASURE |
+| "Put on the newest video from MKBHD" | 1.4 s TODO-MEASURE |
+| "Draw a house with a red roof and a yellow sun" (Claude) | first line after 1.4 s TODO-MEASURE, finished in 5 s TODO-MEASURE |
+| "How many people live in Japan?" (Claude) | 1.5 s TODO-MEASURE |
+| "Close every tab except this one" (Claude) | 2 to 3.5 s TODO-MEASURE |
 
 ![The house it drew](assets/house.png)
 
 Claude's times depend on your connection and how busy it is.
 
-While it waits it uses no measurable processor time and about 135 MB of memory, nearly all of it the speech model. Claude's own helper takes about 400 MB more, and closes after ten minutes without use.
+While it waits it uses no measurable processor time TODO-MEASURE and about 135 MB TODO-MEASURE of memory, nearly all of it the speech model. Claude's own helper takes about 400 MB TODO-MEASURE more, and closes after ten minutes without use.
 
 ## Build it
 

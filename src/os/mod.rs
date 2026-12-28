@@ -15,7 +15,7 @@ pub use self::{mac::*, mac_ui::{Hooks, only_one, point, quit, repaint, run}};
 pub type Pt = [i32; 2];
 
 #[derive(Clone)]
-pub struct Win { pub title: String, pub app: String, pub front: bool }
+pub struct Win { pub title: String, pub app: String, pub front: bool, pub rect: [i32; 4] }
 
 #[derive(Clone)]
 pub struct Element {

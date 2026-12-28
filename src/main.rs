@@ -43,10 +43,22 @@ fn main() -> anyhow::Result<()> {
                 if let Err(e) = r { println!("{e}") }
             });
         }),
+        // Shows what each line of a file would be taken for, without doing any of it.
+        Some("sort") => {
+            os::load_apps();
+            for l in std::fs::read_to_string(&a[1])?.lines() {
+                let (now, rest) = instant::steps(l);
+                println!("{l}\n    at once: {now:?}\n    AI: {}", if rest.is_empty() || !instant::maybe(l, false) { "-" } else { &rest });
+            }
+        }
         Some("see") => {
             let v = act::View::now();
             print!("{}", v.describe(true));
-            if let (Some(f), Some(p)) = (a.get(1), v.picture()) { std::fs::write(f, p)? }
+            if let Some(f) = a.get(1) { for (i, p) in v.pictures().iter().enumerate() { std::fs::write(format!("{f}{i}.jpg"), p)? } }
+            let t = std::time::Instant::now();
+            let r: Vec<_> = v.areas().into_iter().flat_map(os::read_text).collect();
+            println!("words in pictures, {} ms: {}", t.elapsed().as_millis(), r.iter().map(|x| x.0.as_str()).collect::<Vec<_>>().join(" "));
+            for _ in 0..3 { let t = std::time::Instant::now(); let n = act::View::front().screen.elements.len(); let f = t.elapsed().as_millis(); let all = act::View::now().screen.elements.len(); println!("looked at {n} controls in {f} ms, {all} on all screens in {} ms", t.elapsed().as_millis() - f) }
         }
         _ => {
             if !os::only_one() { return Ok(()) }

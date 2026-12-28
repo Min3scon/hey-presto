@@ -1,10 +1,10 @@
 //! The two see-through windows on Windows: the bar, and the pointer that shows where Presto is working.
 use super::Pt;
-use crate::ui::{Hit, Painted, pointer};
+use crate::ui::{Hit, Painted, icon, pointer};
 use anyhow::Result;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use windows::{
-    Win32::{Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW, UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*}},
+    Win32::{Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW, UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*}},
     core::*,
 };
 
@@ -14,6 +14,9 @@ static SHEET: AtomicIsize = AtomicIsize::new(0);
 const REDRAW: u32 = WM_APP + 1;
 const POINT: u32 = WM_APP + 2;
 const SHIELD: u32 = WM_APP + 3;
+const TRAY: u32 = WM_APP + 4;
+/// What Windows sends when the taskbar has restarted and forgotten its icons.
+static TASKBAR: AtomicU32 = AtomicU32::new(0);
 
 pub struct Hooks {
     /// Given the scale and the height of the screen.
@@ -22,13 +25,25 @@ pub struct Hooks {
     /// Middle and top of the bar, kept between runs.
     pub place: Box<dyn Fn(Option<Pt>) -> Option<Pt>>,
 }
-struct State { hooks: Hooks, hits: Vec<([f32; 4], Hit)>, at: Pt, scale: f32 }
+struct State {
+    hooks: Hooks,
+    hits: Vec<([f32; 4], Hit)>,
+    at: Pt,
+    scale: f32,
+    /// Whether the tray icon is showing on or off.
+    tray: Option<bool>,
+}
 
 fn hwnd(a: &AtomicIsize) -> Option<HWND> {
     let v = a.load(Ordering::Relaxed);
     (v != 0).then_some(HWND(v as _))
 }
 
+pub fn bar_rect() -> [i32; 4] {
+    let mut r = RECT::default();
+    if let Some(h) = hwnd(&BAR) { unsafe { let _ = GetWindowRect(h, &mut r); } }
+    [r.left, r.top, r.right, r.bottom]
+}
 pub fn repaint() { if let Some(h) = hwnd(&BAR) { unsafe { let _ = PostMessageW(Some(h), REDRAW, WPARAM(0), LPARAM(0)); } } }
 pub fn point(p: Pt) { if let Some(h) = hwnd(&BAR) { unsafe { let _ = PostMessageW(Some(h), POINT, WPARAM(p[0] as usize), LPARAM(p[1] as isize)); } } }
 pub fn quit() { if let Some(h) = hwnd(&BAR) { unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); } } }
@@ -66,12 +81,40 @@ fn show(h: HWND, pix: &tiny_skia::Pixmap, x: i32, y: i32) {
 }
 use windows::Win32::Foundation::POINT as POINT_;
 
+/// Puts the icon by the clock, or changes it to match.
+fn tray(h: HWND, on: bool) {
+    unsafe {
+        let size = GetSystemMetrics(SM_CXSMICON).max(16);
+        let png = icon(size as u32, on).encode_png().unwrap_or_default();
+        let Ok(i) = CreateIconFromResourceEx(&png, true, 0x30000, size, size, LR_DEFAULTCOLOR) else { return };
+        let mut d = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: h, uID: 1, uFlags: NIF_ICON | NIF_TIP | NIF_MESSAGE, uCallbackMessage: TRAY, hIcon: i, ..Default::default() };
+        for (a, b) in d.szTip.iter_mut().zip(if on { "Hey Presto is listening. Click to turn off" } else { "Hey Presto is off. Click to turn on" }.encode_utf16()) { *a = b }
+        if !Shell_NotifyIconW(NIM_MODIFY, &d).as_bool() { let _ = Shell_NotifyIconW(NIM_ADD, &d); }
+        let _ = DestroyIcon(i);
+    }
+}
+
+/// The menu for a right click on the tray icon.
+fn menu(h: HWND, on: bool) -> Option<Hit> {
+    unsafe {
+        let m = CreatePopupMenu().ok()?;
+        for (i, t) in [(1, if on { w!("Turn off") } else { w!("Turn on") }), (2, w!("Settings")), (3, w!("Quit Hey Presto"))] { let _ = AppendMenuW(m, MF_STRING, i, t); }
+        let mut p = POINT_::default();
+        let _ = GetCursorPos(&mut p);
+        let _ = SetForegroundWindow(h); // or the menu stays open when you click elsewhere
+        let n = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN, p.x, p.y, None, h, None);
+        let _ = DestroyMenu(m);
+        [Hit::Power, Hit::Settings, Hit::Quit].get((n.0 as usize).checked_sub(1)?).copied()
+    }
+}
+
 fn redraw(h: HWND, s: &mut State) {
     let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     unsafe { let _ = GetMonitorInfoW(MonitorFromPoint(POINT_ { x: s.at[0], y: s.at[1] + 10 }, MONITOR_DEFAULTTONEAREST), &mut m); }
     let r = m.rcWork;
     let p = (s.hooks.paint)(s.scale, (r.bottom - r.top) as f32);
     s.hits = p.hits;
+    if s.tray != Some(p.on) { s.tray = Some(p.on); tray(h, p.on) }
     let (w, ht) = (p.pix.width() as i32, p.pix.height() as i32);
     show(h, &p.pix, (s.at[0] - w / 2).min(r.right - w).max(r.left), s.at[1].min(r.bottom - ht).max(r.top));
 }
@@ -103,6 +146,12 @@ unsafe extern "system" fn bar(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
             },
             WM_TIMER => { let _ = KillTimer(Some(h), w.0); if let Some(a) = hwnd(if w.0 == 1 { &ARROW } else { &SHEET }) { let _ = ShowWindow(a, SW_HIDE); } }
             WM_HOTKEY => (s.hooks.click)(Hit::Power),
+            TRAY => match l.0 as u32 {
+                WM_LBUTTONUP => (s.hooks.click)(Hit::Power),
+                WM_RBUTTONUP => if let Some(hit) = menu(h, s.tray == Some(true)) { (s.hooks.click)(hit) },
+                _ => {}
+            },
+            _ if m == TASKBAR.load(Ordering::Relaxed) => { s.tray = None; redraw(h, s) }
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_LBUTTONDOWN => {
                 let (x, y) = ((l.0 & 0xffff) as i16 as f32, (l.0 >> 16 & 0xffff) as i16 as f32);
@@ -122,7 +171,10 @@ unsafe extern "system" fn bar(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
             WM_SETCURSOR => { let _ = SetCursor(LoadCursorW(None, IDC_ARROW).ok()); return LRESULT(1) }
             WM_DPICHANGED => { s.scale = (w.0 & 0xffff) as f32 / 96.0; redraw(h, s) }
             WM_DISPLAYCHANGE => { s.at = home(s.scale); redraw(h, s) }
-            WM_CLOSE => { let _ = DestroyWindow(h); }
+            WM_CLOSE => {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: h, uID: 1, ..Default::default() });
+                let _ = DestroyWindow(h);
+            }
             WM_DESTROY => PostQuitMessage(0),
             _ => return DefWindowProcW(h, m, w, l),
         }
@@ -149,7 +201,8 @@ pub fn run(hooks: Hooks) -> Result<()> {
         SHEET.store(sheet.0 as isize, Ordering::Relaxed);
         let scale = GetDpiForWindow(h) as f32 / 96.0;
         let saved = (hooks.place)(None).filter(|p| !MonitorFromPoint(POINT_ { x: p[0], y: p[1] + 10 }, MONITOR_DEFAULTTONULL).is_invalid());
-        let mut s = Box::new(State { hooks, hits: vec![], at: saved.unwrap_or(home(scale)), scale });
+        let mut s = Box::new(State { hooks, hits: vec![], at: saved.unwrap_or(home(scale)), scale, tray: None });
+        TASKBAR.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
         SetWindowLongPtrW(h, GWLP_USERDATA, &mut *s as *mut _ as isize);
         redraw(h, &mut s);
         show(a, &pointer(scale), -200, -200);

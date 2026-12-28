@@ -49,9 +49,9 @@ impl Account {
 pub fn everyone() -> Vec<Account> {
     vec![
         Account::cli("claude"), Account::cli("chatgpt"), Account::cli("grok"), Account::cli("kimi"), Account::cli("qwen"),
-        Account::key("Groq", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b"),
-        Account::key("Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-flash-latest"),
-        Account::key("OpenRouter", "https://openrouter.ai/api/v1", "z-ai/glm-5.3:free"),
+        Account::key("Groq", "https://api.groq.com/openai/v1", "qwen/qwen3.8-27b"),
+        Account::key("Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.5-flash-lite"),
+        Account::key("OpenRouter", "https://openrouter.ai/api/v1", "google/gemma-4-26b-a4b-it:free"),
         Account::key("DeepSeek", "https://api.deepseek.com/v1", "deepseek-flash"),
     ]
 }
@@ -85,7 +85,8 @@ fn command(p: &Path, dir: &Path) -> Command {
 }
 
 /// Claude Code, started once and kept ready so each request skips the start-up wait.
-struct Warm { child: Child, input: ChildStdin, lines: Receiver<String>, turns: u32 }
+/// `owed` means the last answer was complete but its closing line is still to come.
+struct Warm { child: Child, input: ChildStdin, lines: Receiver<String>, turns: u32, owed: bool }
 
 impl Drop for Warm { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); } }
 
@@ -107,7 +108,7 @@ impl Warm {
         os::tie(&child);
         let input = child.stdin.take().unwrap();
         let lines = reader(child.stdout.take().unwrap());
-        Ok(Self { child, input, lines, turns: 0 })
+        Ok(Self { child, input, lines, turns: 0, owed: false })
     }
 
     fn send(&mut self, v: Value) -> Result<()> {
@@ -115,14 +116,16 @@ impl Warm {
         Ok(self.input.flush()?)
     }
 
-    fn ask(&mut self, text: &str, picture: Option<&[u8]>, stop: &AtomicBool, say: &mut dyn FnMut(&str)) -> Result<()> {
+    fn ask(&mut self, text: &str, pictures: &[Vec<u8>], stop: &AtomicBool, say: &mut dyn FnMut(&str)) -> Result<()> {
         self.turns += 1;
         let mut content = vec![];
-        if let Some(p) = picture { content.push(json!({"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":base64(p)}})) }
+        for p in pictures { content.push(json!({"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":base64(p)}})) }
         content.push(json!({"type":"text","text":text}));
         self.send(json!({"type":"user","message":{"role":"user","content":content}}))?;
         let (mut stopped, begun) = (None::<Instant>, Instant::now());
         let mut spoke = false;
+        // Claude Code takes most of a second to close each answer, and there's no need to wait for that.
+        let mut owed = std::mem::take(&mut self.owed);
         loop {
             if stop.load(Ordering::Relaxed) && stopped.is_none() {
                 stopped = Some(Instant::now());
@@ -137,6 +140,9 @@ impl Warm {
             };
             let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
             match v["type"].as_str() {
+                Some("result") if owed => owed = false,
+                _ if owed => {}
+                Some("stream_event") if spoke && stopped.is_none() && v["event"]["type"] == "message_stop" => { self.owed = true; return Ok(()) }
                 Some("stream_event") => if let Some(t) = v["event"]["delta"]["text"].as_str() { spoke = true; if stopped.is_none() { say(t) } },
                 Some("result") => {
                     if stopped.is_some() { return Ok(()) }
@@ -171,18 +177,18 @@ fn grok_lapsed() -> bool {
 }
 
 /// The other companies' apps answer one request per start.
-fn once(a: &Account, dir: &Path, ask: &str, picture: Option<&[u8]>, stop: &AtomicBool, say: &mut dyn FnMut(&str)) -> Result<()> {
+fn once(a: &Account, dir: &Path, ask: &str, pictures: &[Vec<u8>], stop: &AtomicBool, say: &mut dyn FnMut(&str)) -> Result<()> {
     let p = find(a.program().unwrap_or("")).ok_or_else(|| anyhow!("{} isn't installed", a.label()))?;
     let mut c = command(&p, dir);
     if a.kind == "grok" && grok_lapsed() { bail!("Grok needs login") }
     let shot = dir.join("screen.jpg");
-    if let Some(p) = picture { std::fs::write(&shot, p)? }
+    if let Some(p) = pictures.first() { std::fs::write(&shot, p)? }
     let full = format!("{}\n\n{ask}", system());
     let mut stdin = Some(full.clone());
     match a.kind.as_str() {
         "chatgpt" => {
             c.args(["exec", "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "-s", "read-only", "-c", "model_reasoning_effort=\"low\""]);
-            if picture.is_some() { c.arg("-i").arg(&shot); }
+            if !pictures.is_empty() { c.arg("-i").arg(&shot); }
             c.arg("-");
         }
         "grok" => { c.args(["-p", &full, "--output-format", "streaming-json", "--effort", "low", "--disable-web-search"]); stdin = None }
@@ -236,18 +242,23 @@ pub fn web_client(secs: u64) -> ureq::Agent {
 }
 
 /// Any service that speaks the common chat format: Groq, Gemini, OpenRouter, DeepSeek, or a model on this computer.
-fn web(a: &Account, past: &[(String, String)], ask: &str, picture: Option<&[u8]>, stop: &AtomicBool, say: &mut dyn FnMut(&str)) -> Result<()> {
+fn web(a: &Account, past: &[(String, String)], ask: &str, pictures: &[Vec<u8>], stop: &AtomicBool, say: &mut dyn FnMut(&str)) -> Result<()> {
     let mut messages = vec![json!({"role":"system","content":system()})];
     for (u, r) in past { messages.push(json!({"role":"user","content":u})); messages.push(json!({"role":"assistant","content":r})) }
-    messages.push(match picture {
-        Some(p) => json!({"role":"user","content":[{"type":"text","text":ask},{"type":"image_url","image_url":{"url":format!("data:image/jpeg;base64,{}", base64(p))}}]}),
-        None => json!({"role":"user","content":ask}),
+    messages.push(if pictures.is_empty() { json!({"role":"user","content":ask}) } else {
+        let mut c = vec![json!({"type":"text","text":ask})];
+        // Free allowances are small, so they only get the screen in use.
+        c.extend(pictures.iter().take(1).map(|p| json!({"type":"image_url","image_url":{"url":format!("data:image/jpeg;base64,{}", base64(p))}})));
+        json!({"role":"user","content":c})
     });
-    let mut r = web_client(40).post(format!("{}/chat/completions", a.url.trim_end_matches('/'))).header("Authorization", format!("Bearer {}", os::secret(&a.name).unwrap_or_default())).send_json(json!({"model":a.model,"messages":messages,"stream":true}))?;
+    let mut body = json!({"model":a.model,"messages":messages,"stream":true});
+    // Thinking first would make every step slower.
+    match a.name.as_str() { "Groq" => body["reasoning_effort"] = json!("none"), "OpenRouter" => body["reasoning"] = json!({"effort":"none"}), _ => {} }
+    let mut r = web_client(40).post(format!("{}/chat/completions", a.url.trim_end_matches('/'))).header("Authorization", format!("Bearer {}", os::secret(&a.name).unwrap_or_default())).send_json(body)?;
     if r.status().as_u16() >= 400 {
         let code = r.status().as_u16();
         // Many free models can only read. The list of controls is usually enough for them.
-        if picture.is_some() && matches!(code, 400 | 404 | 413 | 415 | 422) { return web(a, past, ask, None, stop, say) }
+        if !pictures.is_empty() && matches!(code, 400 | 404 | 413 | 415 | 422) { return web(a, past, ask, &[], stop, say) }
         let v: Value = r.body_mut().read_json().unwrap_or_default();
         let why = v["error"]["message"].as_str().or(v[0]["error"]["message"].as_str()).unwrap_or("no reason given");
         bail!("{} said no ({code}{}): {why}", a.label(), if code == 429 { ", limit reached" } else { "" })
@@ -282,7 +293,7 @@ pub fn check(a: &Account, dir: &Path) -> Result<String> {
         return Ok(if plan.is_empty() { "Ready".into() } else { format!("{}{} plan", plan[..1].to_uppercase(), &plan[1..]) });
     }
     let (ask, go) = ("Test. Reply only {\"do\":\"ignore\"}", AtomicBool::new(false));
-    if a.kind == "key" { web(a, &[], ask, None, &go, &mut |_| {})? } else { once(a, dir, ask, None, &go, &mut |_| {})? }
+    if a.kind == "key" { web(a, &[], ask, &[], &go, &mut |_| {})? } else { once(a, dir, ask, &[], &go, &mut |_| {})? }
     Ok("Ready".into())
 }
 
@@ -335,7 +346,7 @@ impl Brain {
             if w.as_mut().is_some_and(|w| w.child.try_wait().ok().flatten().is_none()) { return }
             *w = Warm::start(&dir, &a).ok().and_then(|mut w| {
                 // The first request on a fresh start is the slow one, so spend it now.
-                w.ask("Warm-up. Reply only {\"do\":\"ignore\"}", None, &AtomicBool::new(false), &mut |_| {}).ok()?;
+                w.ask("Warm-up. Reply only {\"do\":\"ignore\"}", &[], &AtomicBool::new(false), &mut |_| {}).ok()?;
                 Some(w)
             });
         });
@@ -346,7 +357,7 @@ impl Brain {
     pub fn cool_down(&self) { if let Ok(mut w) = self.warm.try_lock() { *w = None } }
 
     /// Sends one request and passes back the reply as it arrives. Tries each account in turn.
-    pub fn ask(&mut self, text: &str, picture: Option<&[u8]>, stop: &AtomicBool, say: &mut dyn FnMut(&str)) -> Result<()> {
+    pub fn ask(&mut self, text: &str, pictures: &[Vec<u8>], stop: &AtomicBool, say: &mut dyn FnMut(&str)) -> Result<()> {
         let mut why = String::new();
         for a in self.order() {
             let mut got = String::new();
@@ -356,14 +367,14 @@ impl Brain {
                     let mut w = self.warm.lock().unwrap();
                     // A very long conversation gets slower, so begin again now and then.
                     if w.as_mut().is_none_or(|w| w.turns > 40 || w.child.try_wait().ok().flatten().is_some()) { *w = Warm::start(&self.dir, &a).ok() }
-                    let r = match w.as_mut() { Some(w) => w.ask(text, picture, stop, &mut tell), None => Err(anyhow!("Claude Code didn't start")) };
+                    let r = match w.as_mut() { Some(w) => w.ask(text, pictures, stop, &mut tell), None => Err(anyhow!("Claude Code didn't start")) };
                     if r.is_err() { *w = None }
                     r
                 }
-                "key" => web(&a, &self.past, text, picture, stop, &mut tell),
+                "key" => web(&a, &self.past, text, pictures, stop, &mut tell),
                 _ => {
                     let before = self.past.last().map(|p| format!("(Last request: {} You did: {})\n", said(&p.0), p.1.replace('\n', " "))).unwrap_or_default();
-                    once(&a, &self.dir, &format!("{before}{text}"), picture, stop, &mut tell)
+                    once(&a, &self.dir, &format!("{before}{text}"), pictures, stop, &mut tell)
                 }
             };
             match r {
@@ -438,7 +449,7 @@ mod tests {
         ]);
         let mut got = String::new();
         let t = Instant::now();
-        b.ask("USER SAID: hi", None, &AtomicBool::new(false), &mut |s| got += s).unwrap();
+        b.ask("USER SAID: hi", &[], &AtomicBool::new(false), &mut |s| got += s).unwrap();
         assert_eq!((got.as_str(), b.used.as_str()), (r#"{"do":"ignore"}"#, "Fresh"));
         assert!(t.elapsed() < Duration::from_secs(1), "switching took {:?}", t.elapsed());
         assert_eq!(b.resting(), vec![("Full".to_string(), "limit reached".to_string())]);
@@ -448,9 +459,9 @@ mod tests {
     #[test]
     fn says_so_when_every_account_is_used_up() {
         let mut b = brain(vec![Account::key("Full", &fake("429 Too Many Requests", "{}"), "m")]);
-        let e = b.ask("USER SAID: hi", None, &AtomicBool::new(false), &mut |_| {}).unwrap_err().to_string();
+        let e = b.ask("USER SAID: hi", &[], &AtomicBool::new(false), &mut |_| {}).unwrap_err().to_string();
         assert!(e.contains("limit"), "{e}");
-        let e = b.ask("USER SAID: hi", None, &AtomicBool::new(false), &mut |_| {}).unwrap_err().to_string();
+        let e = b.ask("USER SAID: hi", &[], &AtomicBool::new(false), &mut |_| {}).unwrap_err().to_string();
         assert!(e.contains("Full: limit reached"), "{e}");
     }
 
@@ -475,7 +486,7 @@ mod tests {
             write!(s, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         });
         let mut got = String::new();
-        web(&Account::key("Reader", &at, "m"), &[], "hi", Some(&[1, 2, 3]), &AtomicBool::new(false), &mut |t| got.push_str(t)).unwrap();
+        web(&Account::key("Reader", &at, "m"), &[], "hi", &[vec![1, 2, 3]], &AtomicBool::new(false), &mut |t| got.push_str(t)).unwrap();
         assert_eq!(got, "{\"do\":\"ignore\"}");
     }
 

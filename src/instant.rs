@@ -5,7 +5,7 @@ use crate::os;
 /// Lower case, no punctuation, no "please". Says whether the user called Presto by name.
 pub fn clean(said: &str) -> (bool, String) {
     let mut s: String = said.to_lowercase().chars().map(|c| if c.is_alphanumeric() || "'.%".contains(c) { c } else { ' ' }).collect();
-    s = s.split_whitespace().map(|w| w.trim_matches('.')).filter(|w| !matches!(*w, "" | "um" | "uh" | "er" | "erm")).collect::<Vec<_>>().join(" ");
+    s = spelled(&s.split_whitespace().map(|w| w.trim_matches('.')).filter(|w| !matches!(*w, "" | "um" | "uh" | "er" | "erm")).collect::<Vec<_>>());
     let mut named = false;
     // Speech recognition hears "Presto" in a few ways.
     for n in ["hey presto", "hay presto", "hey pressed oh", "hey press to", "hey pressto", "a presto", "okay presto", "ok presto", "presto", "pressed oh"] {
@@ -13,7 +13,7 @@ pub fn clean(said: &str) -> (bool, String) {
     }
     loop {
         let before = s.len();
-        for p in ["please ", "can you ", "could you ", "would you ", "will you ", "okay ", "ok ", "right ", "so ", "now ", "then ", "just ", "and ", "i want you to ", "i need you to ", "i'd like you to ", "let's ", "go ahead and "] {
+        for p in ["please ", "can you ", "could you ", "would you ", "will you ", "okay ", "ok ", "right ", "so ", "now ", "then ", "just ", "and ", "i want you to ", "i need you to ", "i'd like you to ", "i want to ", "i'd like to ", "let's ", "go ahead and "] {
             if let Some(r) = s.strip_prefix(p) { s = r.into() }
         }
         for p in [" please", " for me", " now", " thanks", " thank you"] {
@@ -21,6 +21,19 @@ pub fn clean(said: &str) -> (bool, String) {
         }
         if s.len() == before { return (named, s) }
     }
+}
+
+/// Joins spelled-out names back together: "m k b h d" is mkbhd.
+fn spelled(w: &[&str]) -> String {
+    let mut out = String::new();
+    for (i, x) in w.iter().enumerate() {
+        let one = |j: usize| w.get(j).is_some_and(|x| x.len() == 1);
+        // Three in a row, so "play a b side" and "i a" are left alone.
+        let run = one(i) && i > 0 && one(i - 1) && (one(i + 1) || (i > 1 && one(i - 2)));
+        if i > 0 && !run { out.push(' ') }
+        out += x;
+    }
+    out
 }
 
 const SITES: &[(&str, &str)] = &[
@@ -59,9 +72,121 @@ fn key(k: &str) -> Option<Vec<Action>> {
     Some(vec![Action::Key { keys: k.replace("ctrl", os::MOD) }])
 }
 
-/// The actions for words that are a complete, unmistakable command. None means it needs thought.
+/// Words that begin a new step after "and", or straight after a finished one.
+const START: &str = " open close go play put search google type press click scroll turn set pause mute unmute make draw write tell find look switch maximise maximize minimise minimize start launch show read send copy paste save select zoom skip refresh undo take create add load bring ask choose pick guess ";
+
+/// Cuts "open chrome and go to youtube then play something" into its steps.
+fn pieces(said: &str) -> Vec<String> {
+    let text = said.to_lowercase().replace([',', ';', '!', '?'], " , ").replace(". ", " , ");
+    let w: Vec<&str> = text.split_whitespace().collect();
+    let (mut out, mut now) = (vec![], Vec::<&str>::new());
+    let mut i = 0;
+    while i < w.len() {
+        let starts = |j: usize| w.get(j).is_some_and(|x| START.contains(&format!(" {x} ")));
+        let gap = match w[i] {
+            "," => 1,
+            "and" if w.get(i + 1) == Some(&"then") => 2,
+            "then" if !now.is_empty() => 1,
+            "after" if w.get(i + 1) == Some(&"that") => 2,
+            "and" if starts(i + 1) => 1,
+            // "open chrome go to youtube": no joining word, but the first half is already complete.
+            _ if starts(i) && now.len() > 1 && one(&now.join(" ")).is_some_and(|a| a.iter().all(|a| !free(a))) => 0,
+            _ => { now.push(w[i]); i += 1; continue }
+        };
+        if !now.is_empty() { out.push(now.join(" ")); now.clear() }
+        if gap == 0 { now.push(w[i]) }
+        i += gap.max(1);
+    }
+    if !now.is_empty() { out.push(now.join(" ")) }
+    out.retain(|p| !clean(p).1.is_empty()); // "Hey Presto," and "please" aren't steps
+    out
+}
+
+/// Ends in the user's own words, so more words could still belong to it.
+fn free(a: &Action) -> bool { matches!(a, Action::Type { .. } | Action::Play { .. }) || matches!(a, Action::Url { url } if url.contains("search")) }
+
+/// The steps that can be done straight away, in order, and the words left over for the AI.
+pub fn steps(said: &str) -> (Vec<Action>, String) {
+    let all = pieces(said);
+    if all.len() < 2 { return match one(said) { Some(a) => (a, String::new()), None => (vec![], said.into()) } }
+    let mut done: Vec<Action> = vec![];
+    let mut left = 0;
+    let mut tube = false;
+    for p in &all {
+        // On YouTube, "search for cats" means there.
+        let there = clean(p).1.strip_prefix("search for ").filter(|q| tube && !q.contains(" on ")).map(|q| format!("search youtube for {q}"));
+        let Some(a) = one(there.as_deref().unwrap_or(p)) else { break };
+        tube = a.iter().any(|a| matches!(a, Action::Url { url } if url.contains("youtube.com")) || matches!(a, Action::Open { app } if app.to_lowercase().contains("youtube")));
+        done.extend(a);
+        left += 1
+    }
+    // Going to a page opens the browser anyway, and playing a video opens YouTube.
+    let mut i = 0;
+    while i + 1 < done.len() {
+        let page = matches!(done[i + 1], Action::Url { .. } | Action::Play { .. });
+        let tube = matches!(&done[i + 1], Action::Play { .. }) || matches!(&done[i + 1], Action::Url { url } if url.contains("youtube.com/"));
+        let extra = match &done[i] {
+            Action::Open { app } if tube && app.to_lowercase().contains("youtube") => true,
+            Action::Open { app } => page && ["chrome", "edge", "firefox", "safari", "brave", "opera"].iter().any(|b| app.to_lowercase().contains(b)),
+            Action::Url { url } => tube && url.trim_end_matches('/') == "https://www.youtube.com",
+            _ => false,
+        };
+        if extra { done.remove(i); } else { i += 1 }
+    }
+    (done, all[left..].join(", then "))
+}
+
+/// The actions for words that are complete, unmistakable commands. None means it needs thought.
 pub fn parse(said: &str) -> Option<Vec<Action>> {
+    let (a, rest) = steps(said);
+    (rest.is_empty() && !a.is_empty()).then_some(a)
+}
+
+/// One step on its own.
+/// Everyday ways of saying things, turned into the one the rules below know.
+fn other_words(s: &str) -> String {
+    let s = [" a little bit more", " a little more", " a bit more", " a little bit", " a little", " some more", " more", " again"].iter().find_map(|e| s.strip_suffix(e).map(|x| if e.contains("bit") || e.contains("little") { format!("{x} a bit") } else { x.into() })).unwrap_or(s.to_string());
+    let s = s.as_str();
+    let is = |list: &[&str]| list.contains(&s);
+    if is(&["scroll", "go down", "keep going down", "scroll down further", "keep going", "scroll further down"]) { return "scroll down".into() }
+    if is(&["scroll a bit", "go down a bit"]) { return "scroll down a bit".into() }
+    if is(&["go up"]) { return "scroll up".into() }
+    if is(&["go up a bit"]) { return "scroll up a bit".into() }
+    if is(&["close that tab", "shut this tab", "shut that tab", "shut the tab", "get rid of this tab", "get rid of that tab"]) { return "close tab".into() }
+    if is(&["open another tab", "open a tab", "another tab"]) { return "new tab".into() }
+    if is(&["go back a page", "go back one", "go back one page", "go to the last page", "previous page"]) { return "go back".into() }
+    if is(&["pause that", "pause this", "pause youtube", "pause spotify", "unpause it", "unpause that", "carry on playing", "pause the song", "pause the film"]) { return "pause".into() }
+    if is(&["play the next song", "next video", "play the next video", "next one", "skip this one", "skip this video", "skip the song", "skip to the next song", "skip to the next video"]) { return "next track".into() }
+    if is(&["mute that", "mute this", "mute the video", "mute youtube", "unmute that", "unmute the video"]) { return "mute".into() }
+    if is(&["take a screen shot", "screen shot", "screenshot that", "screenshot this", "take a screenshot of this"]) { return "screenshot".into() }
+    if is(&["exit full screen", "make the video full screen", "make this full screen", "come out of full screen", "full screen this"]) { return "full screen".into() }
+    if is(&["maximise the window", "maximize the window", "maximise this window"]) { return "maximise".into() }
+    if is(&["minimise the window", "minimize the window", "minimise that"]) { return "minimise".into() }
+    if is(&["zoom in a bit"]) { return "zoom in".into() }
+    if is(&["zoom out a bit"]) { return "zoom out".into() }
+    if is(&["save the document", "save the file", "save my work"]) { return "save".into() }
+    // "Turn the music down", "make it a bit louder"
+    let w: Vec<&str> = s.split(' ').filter(|w| !matches!(*w, "a" | "bit" | "the" | "it" | "that" | "this" | "volume" | "sound" | "music" | "video")).collect();
+    if s.contains(' ') { match w[..] { ["turn", "up"] | ["make", "louder"] | ["up"] if s != "go up" => return "volume up".into(), ["turn", "down"] | ["make", "quieter"] => return "volume down".into(), _ => {} } }
+    // "Put YouTube on" is opening it, if that's what it is.
+    for (a, b) in [("put ", " on"), ("stick ", " on"), ("get ", " up"), ("bring ", " up"), ("get ", " open")] {
+        if let Some(x) = s.strip_prefix(a).and_then(|x| x.strip_suffix(b)).filter(|x| !x.is_empty() && known(x)) { return format!("open {x}") }
+    }
+    if let Some(q) = s.strip_prefix("search ").and_then(|q| q.strip_suffix(" on youtube")) { return format!("search youtube for {}", q.strip_prefix("for ").unwrap_or(q)) }
+    for (a, b) in [("microsoft word", "word"), ("microsoft excel", "excel"), ("microsoft edge", "edge"), ("u tube", "youtube"), ("you chube", "youtube"), ("you tube", "youtube"), ("geo guesser", "geoguessr"), ("geo guessr", "geoguessr"), ("geoguesser", "geoguessr"), ("my emails", "gmail"), ("my email", "gmail")] {
+        if let Some(x) = s.strip_suffix(a).filter(|x| x.ends_with(' ')) { return format!("{x}{b}") }
+    }
+    s.into()
+}
+
+/// An app that's installed, or a site it knows.
+fn known(x: &str) -> bool {
+    SITES.iter().any(|y| y.0.replace(' ', "") == x.replace(' ', "")) || { let n = os::app_names(); os::best_match(x, &n.iter().map(String::as_str).collect::<Vec<_>>()).is_some() }
+}
+
+fn one(said: &str) -> Option<Vec<Action>> {
     let (_, s) = clean(said);
+    let s = other_words(&s);
     let s = s.as_str();
     let mac = cfg!(target_os = "macos");
     match s {
@@ -108,19 +233,25 @@ pub fn parse(said: &str) -> Option<Vec<Action>> {
     for p in ["set the volume to ", "set volume to ", "volume to ", "volume ", "turn the volume down to ", "turn the volume up to ", "turn the volume to ", "turn it down to ", "turn it up to "] {
         if let Some(n) = s.strip_prefix(p).and_then(number) { return Some(vec![Action::Volume { to: Some(n), by: 0 }]) }
     }
-    if s.contains(" and then ") || s.contains(" then ") { return None }
     // Searches
     for (p, base) in [("search youtube for ", "https://www.youtube.com/results?search_query="), ("youtube search ", "https://www.youtube.com/results?search_query="), ("search google for ", "https://www.google.com/search?q="), ("google ", "https://www.google.com/search?q="), ("search the web for ", "https://www.google.com/search?q="), ("search for ", "https://www.google.com/search?q=")] {
         if let Some(q) = s.strip_prefix(p) {
             if let Some(q) = q.strip_suffix(" on youtube") { return url(format!("https://www.youtube.com/results?search_query={}", encode(q))) }
             let q = q.strip_suffix(" on google").unwrap_or(q);
+            // "Google it" means something they've just mentioned or can see.
+            if matches!(q.split(' ').next(), Some("it" | "this" | "that" | "him" | "her" | "them" | "these" | "those" | "your")) { return None }
             if !SITES.iter().any(|x| x.0 == s) && !q.is_empty() { return url(format!("{base}{}", encode(q))) }
         }
     }
     if let Some(a) = video(s) { return Some(vec![a]) }
-    if let Some(t) = s.strip_prefix("type ").filter(|t| !t.is_empty()) { return Some(vec![Action::Type { text: t.into(), enter: false, id: None }]) }
+    if let Some(t) = s.strip_prefix("type ").filter(|t| !t.is_empty() && !t.starts_with("of ")) {
+        // As it was said, with its capitals and full stops.
+        let own = said.to_lowercase().find("type ").and_then(|i| said.get(i + 5..)).map(|x| x.trim()).filter(|x| clean(x).1 == clean(t).1);
+        let t = own.unwrap_or(t);
+        return Some(vec![Action::Type { text: t.into(), enter: false, id: None }])
+    }
     // Apps and sites
-    for p in ["open up ", "open ", "launch ", "start ", "load up ", "load ", "switch to ", "go to ", "go on ", "bring up ", "pull up ", "show me "] {
+    for p in ["open up ", "open ", "launch ", "start ", "load up ", "load ", "switch to ", "go to ", "go on to ", "go onto ", "go on ", "head to ", "take me to ", "bring up ", "pull up ", "show me "] {
         let Some(x) = s.strip_prefix(p) else { continue };
         let x = x.strip_prefix("the ").or_else(|| x.strip_prefix("my ")).or_else(|| x.strip_prefix("up ")).unwrap_or(x);
         let x = x.strip_suffix(" app").or_else(|| x.strip_suffix(" website")).unwrap_or(x);
@@ -142,17 +273,19 @@ pub fn parse(said: &str) -> Option<Vec<Action>> {
 
 /// "put on the newest video from X", "play X's latest video", "play X on youtube"
 fn video(s: &str) -> Option<Action> {
-    let s = ["put on ", "play ", "watch ", "show me ", "open ", "put "].iter().find_map(|p| s.strip_prefix(p))?;
-    let s = s.strip_suffix(" on").unwrap_or(s);
-    if let Some(q) = s.strip_suffix(" on youtube").filter(|q| !q.contains("video")) { return Some(Action::Play { channel: None, search: Some(q.into()) }) }
-    let s = s.strip_suffix(" on youtube").unwrap_or(s).strip_prefix("the ").unwrap_or(s);
     const NEW: [&str; 5] = ["newest", "latest", "most recent", "last", "new"];
+    let s = ["put on ", "play ", "watch ", "show me ", "open ", "put "].iter().find_map(|p| s.strip_prefix(p))?;
+    // "The latest X reaction" is a kind of video, not a channel called that, so it needs the AI.
+    if s.split(' ').any(|w| " reaction reactions reacting reacts review reviews gameplay stream podcast episode trailer song short shorts tutorial vlog interview highlights where with about when ".contains(&format!(" {w} "))) && NEW.iter().any(|n| s.contains(n)) { return None }
+    let s = s.strip_suffix(" on").unwrap_or(s);
+    if let Some(q) = s.strip_suffix(" on youtube").filter(|q| !q.contains("video")) { return Some(Action::Play { channel: None, about: None, search: Some(q.into()) }) }
+    let s = s.strip_suffix(" on youtube").unwrap_or(s).strip_prefix("the ").unwrap_or(s);
     for n in NEW {
-        for by in ["from", "by"] { for v in ["video", "youtube video", "upload"] { if let Some(c) = s.strip_prefix(&format!("{n} {v} {by} ")) { return Some(Action::Play { channel: Some(c.into()), search: None }) } } }
+        for by in ["from", "by"] { for v in ["video", "youtube video", "upload"] { if let Some(c) = s.strip_prefix(&format!("{n} {v} {by} ")) { return Some(Action::Play { channel: Some(c.into()), about: None, search: None }) } } }
         for v in ["video", "youtube video", "upload"] {
-            if let Some(c) = s.strip_suffix(&format!(" {n} {v}")) { return Some(Action::Play { channel: Some(c.strip_suffix("'s").unwrap_or(c).into()), search: None }) }
+            if let Some(c) = s.strip_suffix(&format!(" {n} {v}")) { return Some(Action::Play { channel: Some(c.strip_suffix("'s").unwrap_or(c).into()), about: None, search: None }) }
         }
-        if let Some(c) = s.strip_prefix(&format!("{n} ")).and_then(|c| c.strip_suffix(" video")) { return Some(Action::Play { channel: Some(c.into()), search: None }) }
+        if let Some(c) = s.strip_prefix(&format!("{n} ")).and_then(|c| c.strip_suffix(" video")) { return Some(Action::Play { channel: Some(c.into()), about: None, search: None }) }
     }
     None
 }
@@ -177,7 +310,80 @@ const THINGS: &str = " screen tab tabs window windows app apps browser page webs
 /// How people start when they're talking to each other or about something, rather than asking for it.
 const TALK: &str = " i i'm i've i'd i'll we we're we've we'll you you're you've you'll he he's she she's they they're it it's that that's this these those my our your his her their the a an some yeah yes yep yup nah no nope oh ah hmm well maybe because but and did didn't do don't does doesn't have has had was were wasn't there there's if honestly actually mate dad mum bro dude guys sorry thanks to of at not every most so ";
 
-/// Is this meant for the computer? Decided here, so other talk never leaves it.
+/// What the user is pointing at by name: "the video that says priceless", "subscriptions".
+pub struct Target {
+    pub words: Vec<String>,
+    /// They said it's something on screen, so one word is enough to go on.
+    pub sure: bool,
+    /// To watch, so a channel with that name isn't what they want.
+    pub watch: bool,
+}
+
+/// None if the words don't name something, or name it in a way that needs eyes or thought: "the red one", "the second one".
+pub fn target(said: &str) -> Option<Target> {
+    const POINT: [&str; 9] = ["click on ", "click ", "press ", "tap on ", "tap ", "select ", "hit ", "choose ", "pick "];
+    const ALSO: [&str; 15] = ["go back to ", "go to ", "go on to ", "go onto ", "go on ", "switch to ", "open up ", "open ", "play ", "put on ", "watch ", "show me ", "take me to ", "bring up ", "view "];
+    const FILLER: &str = " the my a an that's which says saying said called named titled labelled with in on it's thumbnail thumbnails picture title written video videos one button link tab page option menu icon channel section writing text word words about ";
+    const THINGS: &str = " thumbnail video button link tab option icon channel says called titled one ";
+    const EYES: &str = " first second third fourth fifth sixth last next previous other another left right top bottom middle centre center under underneath above below beside near nearest corner side he she him her his they them this that these those it here there red blue green yellow orange pink purple black white grey gray brown big small biggest smallest man woman guy girl boy person face not except all every each some any and or but if when what who where how why newest latest oldest ";
+    let (_, s) = clean(said);
+    let point = POINT.iter().find_map(|p| s.strip_prefix(p));
+    let rest = point.or_else(|| ALSO.iter().find_map(|p| s.strip_prefix(p)))?;
+    let has = |list: &str, w: &str| list.contains(&format!(" {w} "));
+    let watch = ["play ", "watch ", "put on "].iter().any(|p| s.starts_with(p));
+    // Words read out from the screen count exactly as they are, so "was it worth it" isn't pointing at an "it".
+    const READ: [&str; 11] = [" with the text ", " with the words ", " with the word ", " with the title ", " that says ", " which says ", " saying ", " says ", " called ", " titled ", " named "];
+    const WHERE: [&str; 9] = [" in the thumbnail", " on the thumbnail", " in the title", " in the picture", " in its thumbnail", " written on it", " on it", " in it", " on screen"];
+    let end = WHERE.iter().find_map(|w| rest.strip_suffix(w));
+    let body = end.unwrap_or(rest);
+    if let Some(x) = READ.iter().find_map(|m| body.split_once(m)).or_else(|| body.split_once(" with ").filter(|_| end.is_some())).map(|x| x.1) {
+        let words: Vec<String> = x.split_whitespace().map(|w| w.trim_end_matches("'s").to_string()).collect();
+        return (!words.is_empty() && words.len() <= 9).then_some(Target { words, sure: true, watch });
+    }
+    let all: Vec<&str> = rest.split_whitespace().collect();
+    if all.iter().any(|w| has(EYES, w)) { return None }
+    let words: Vec<String> = all.iter().filter(|w| !has(FILLER, w)).map(|w| w.trim_end_matches("'s").to_string()).collect();
+    if words.is_empty() || words.len() > 9 { return None }
+    Some(Target { sure: point.is_some() || all.iter().any(|w| has(THINGS, w)), watch, words })
+}
+
+/// Near enough the same word, allowing for "video" and "videos", "ten" and "10", and a slip in hearing a long one.
+pub fn same(a: &str, b: &str) -> bool {
+    if a == b { return true }
+    let n = |s: &str| number(s).filter(|_| !matches!(s, "half" | "full" | "max"));
+    if let (Some(x), Some(y)) = (n(a), n(b)) { return x == y }
+    let (s, l) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if s.len() >= 4 && l.starts_with(s) && l.len() - s.len() <= 3 { return true }
+    s.len() >= 6 && l.len() - s.len() <= 1 && slips(s, l) <= 1
+}
+
+/// How many letters would have to change to make one word into the other.
+fn slips(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut last = row[0];
+        row[0] = i + 1;
+        for j in 0..b.len() { let up = row[j + 1]; row[j + 1] = (last + (x != b[j]) as usize).min(up + 1).min(row[j] + 1); last = up }
+    }
+    row[b.len()]
+}
+
+/// "Click settings" means the one on screen, even if there's an app with that name.
+pub fn points(said: &str) -> bool { let s = clean(said).1; ["click ", "press ", "tap ", "select ", "hit ", "choose "].iter().any(|p| s.starts_with(p)) }
+
+/// Could this be for Presto? The AI makes the real decision, from the words and the screen.
+/// Only talk that is plainly between people stops here, so it never leaves the computer.
+pub fn maybe(said: &str, recent: bool) -> bool {
+    let (named, s) = clean(said);
+    let mut words = s.split(' ').filter(|w| !w.is_empty());
+    let Some(first) = words.next() else { return false };
+    if named || recent { return true }
+    let has = |list: &str| s.split(' ').any(|w| list.contains(&format!(" {} ", w.trim_end_matches("'s"))));
+    said.split_whitespace().count() > 1 && (!TALK.contains(&format!(" {first} ")) || has(VERBS) || has(THINGS) || has(" this that here these those it game map move level round answer guess loud quiet dark bright big small tiny slow stuck wrong broken "))
+}
+
+/// Plainly meant for the computer, so work on it can start before the user has quite finished.
 /// `recent` is true for a few seconds after Presto last did something.
 pub fn for_us(said: &str, recent: bool) -> bool {
     let (named, s) = clean(said);
@@ -199,8 +405,8 @@ pub fn for_us(said: &str, recent: bool) -> bool {
 
 /// Could this be about something already on screen? If not, the AI needn't be told what's there.
 pub fn refers(said: &str) -> bool {
-    const SELF: &str = " open draw make write create start put play what how who when where why tell find look search show note remind turn set email message ";
-    const THERE: &str = " this that these those it its here there them they click press tap select tick choose pick page tab tabs button link menu scroll box field form reply screen window windows first second third last next previous top bottom left right close shut switch highlighted selected current another rest everything all every same again more less bigger smaller undo delete remove picture image video paste copy rename save fill sign log ";
+    const SELF: &str = " open draw make write create start put play search note remind turn set email message ";
+    const THERE: &str = " this that these those it its here there them they click press tap select tick choose pick page tab tabs button link menu scroll box field form reply screen window windows first second third last next previous top bottom left right close shut switch highlighted selected current another rest everything all every same again more less bigger smaller undo delete remove picture image paste copy rename save fill sign log one ones who whose where which guy man woman person girl boy thumbnail ";
     let s = clean(said).1.replace(['.', '\''], " ");
     let mut words = s.split_whitespace();
     let first = words.next().unwrap_or("");
@@ -232,13 +438,79 @@ mod tests {
         assert!(parse("draw a house").is_none());
         assert!(parse("open").is_none());
         assert!(parse("open the door").is_none());
+        assert!(one("play the latest m k b h d video").contains("Some(\"mkbhd\")"));
         assert!(stop("Stop!") && !stop("stop the music from playing"));
     }
 
     #[test]
+    fn knows_the_same_thing_in_other_words() {
+        for (a, b) in [("turn the music down a bit", "volume down"), ("make it louder", "volume up"), ("scroll down a bit more", "scroll down a bit"), ("skip this one", "next track"), ("close that tab", "close tab"), ("pause that", "pause"), ("take a screen shot", "screenshot"), ("search xqc on youtube", "search youtube for xqc"), ("open u tube", "open youtube"), ("put youtube on", "open youtube")] {
+            assert_eq!(format!("{:?}", one(a)), format!("{:?}", one(b)), "{a}");
+            assert!(one(a).is_some(), "{a}");
+        }
+        for s in ["google it", "google him then", "search for your keys", "type of thing", "put the kettle on", "put your shoes on", "turn the oven down", "bring your coat up"] { assert!(one(s).is_none(), "{s}: {:?}", one(s)) }
+        assert!(format!("{:?}", one("Type I'll be there at 5.")).contains("I'll be there at 5."));
+    }
+
+    #[test]
+    fn leaves_a_kind_of_video_to_the_ai() {
+        let (a, rest) = steps("go onto youtube and look for the latest joe bartolozzi reaction");
+        assert!(a.len() == 1 && rest == "look for the latest joe bartolozzi reaction", "{a:?} {rest}");
+        for s in ["play the latest joe bartolozzi reaction", "play the latest joe bartolozzi reaction video", "play the latest joe bartolozzi reaction on youtube"] { assert!(parse(s).is_none(), "{s}") }
+        for s in ["don't click on it", "don't play the video that says stabbed", "wait don't open chrome"] { assert!(parse(s).is_none() && target(s).is_none(), "{s}") }
+    }
+
+    #[test]
+    fn knows_what_is_being_pointed_at() {
+        let w = |s: &str| target(s).map(|t| t.words.join(" "));
+        assert_eq!(w("click on the video with the text stabbed in the thumbnail").as_deref(), Some("stabbed"));
+        assert_eq!(w("play the video that says priceless").as_deref(), Some("priceless"));
+        assert_eq!(w("click on subscriptions").as_deref(), Some("subscriptions"));
+        assert_eq!(w("Can you play the video with ten minute pasta recipe in the thumbnail?").as_deref(), Some("ten minute pasta recipe"));
+        assert_eq!(w("click on the video with was it worth it in the thumbnail").as_deref(), Some("was it worth it"));
+        assert_eq!(w("click the video called why i'm finally getting rid of my cybertruck").as_deref(), Some("why i'm finally getting rid of my cybertruck"));
+        for s in ["play the one with the guy holding the globe", "open the one he's in"] { assert!(refers(s), "{s}") }
+        for s in ["play the one with the red car", "click the second one", "play this", "open the one under it", "what's on my screen", "play the one where he's holding spaghetti"] { assert!(w(s).is_none(), "{s}") }
+        assert!(same("ten", "10") && same("subscription", "subscriptions") && same("priceless", "pricless") && !same("history", "home") && !same("car", "cat"));
+    }
+
+    #[test]
+    fn does_any_number_of_steps() {
+        let go = |s: &str| { let (a, rest) = steps(s); (a.iter().map(|a| format!("{a:?}")).collect::<Vec<_>>(), rest) };
+        let (a, rest) = go("open youtube and scroll down and turn it up then pause the video and go back");
+        assert!(a.len() == 5 && rest.is_empty(), "{a:?} {rest}");
+        // Twenty is as good as two.
+        let many = ["scroll down"; 20].join(" and ");
+        assert_eq!(go(&many).0.len(), 20);
+        assert_eq!(go("Hey Presto, open youtube and scroll down please").0.len(), 2);
+        assert!(go("don't open youtube").0.is_empty());
+        // Only one page is opened, not three.
+        let (a, rest) = go("open youtube and play the latest mkbhd video");
+        assert!(a.len() == 1 && a[0].contains("Play") && rest.is_empty(), "{a:?} {rest}");
+        // Nobody says "and" every time.
+        assert_eq!(go("open youtube scroll down turn it up").0.len(), 3);
+        let (a, rest) = go("open youtube and search for running form drills");
+        assert!(a.len() == 1 && a[0].contains("youtube.com/results") && rest.is_empty(), "{a:?} {rest}");
+        // What can be done at once is, and the AI gets the rest.
+        let (a, rest) = go("open youtube and find me a video about trains and like it");
+        assert!(a.len() == 1 && rest == "find me a video about trains and like it", "{a:?} {rest}");
+        // Words that belong together stay together.
+        for s in ["search for rock and roll", "search youtube for cats and dogs", "search for how to open a tin"] { assert_eq!(go(s).0.len(), 1, "{s}") }
+        assert!(go("search for how to open a tin").0[0].contains("tin"));
+        assert!(go("make a list with eggs, milk and bread").0.is_empty());
+    }
+
+    #[test]
+    fn lets_the_ai_decide_about_nearly_everything() {
+        for s in ["where is this", "play this", "what's the best move here", "take the horse", "i think it's peru so click there", "guess for me", "who's winning", "it's too loud", "i can't read this", "that's wrong go back", "next round", "which one should i pick", "my turn is over now you go"] { assert!(maybe(s, false), "{s}") }
+        for s in ["yeah i think we should have pasta for dinner tonight", "yeah", "i was so tired yesterday", "hello"] { assert!(!maybe(s, false), "{s}") }
+        assert!(maybe("blue", true));
+    }
+
+    #[test]
     fn knows_when_the_screen_matters() {
-        for s in ["draw a house", "Can you make a shopping list in Notepad with eggs, milk and bread?", "hey presto how many people live in japan", "write a short note about my run"] { assert!(!refers(s), "{s}") }
-        for s in ["close every tab except the first one", "what's on my screen", "click sign in", "write a reply to this", "put it in the box", "blue"] { assert!(refers(s), "{s}") }
+        for s in ["draw a house", "Can you make a shopping list in Notepad with eggs, milk and bread?", "write a short note about my run"] { assert!(!refers(s), "{s}") }
+        for s in ["where is this", "play this", "what's the best move", "who's winning", "close every tab except the first one", "what's on my screen", "click sign in", "write a reply to this", "put it in the box", "blue"] { assert!(refers(s), "{s}") }
     }
 
     #[test]

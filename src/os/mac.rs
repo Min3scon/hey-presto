@@ -6,7 +6,7 @@ use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSPasteboard, NSPasteboardTypeString, NSRunningApplication, NSScreen, NSWorkspace, NSWorkspaceOpenConfiguration};
 use objc2_application_services::{AXCopyMultipleAttributeOptions, AXError, AXIsProcessTrusted, AXIsProcessTrustedWithOptions, AXUIElement, AXValue, AXValueType, kAXTrustedCheckOptionPrompt};
 use objc2_core_audio::{AudioObjectGetPropertyData, AudioObjectPropertyAddress, AudioObjectSetPropertyData};
-use objc2_core_foundation::{CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize, ConcreteType};
+use objc2_core_foundation::{CFArray, CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize, ConcreteType};
 use objc2_core_graphics::*;
 use objc2_foundation::{MainThreadMarker, NSPoint, NSString, NSURL};
 use std::{collections::VecDeque, path::{Path, PathBuf}, ptr::{NonNull, null}, sync::{Mutex, atomic::{AtomicBool, Ordering::Relaxed}}, thread::sleep, time::{Duration, Instant}};
@@ -130,8 +130,70 @@ fn list() -> Vec<W> {
 
 fn front() -> Option<W> { list().into_iter().next() }
 
+/// Every monitor.
+pub fn screens() -> Vec<[i32; 4]> {
+    let (mut ids, mut n) = ([0; 16], 0);
+    unsafe { CGGetActiveDisplayList(16, ids.as_mut_ptr(), &mut n) };
+    ids[..n as usize].iter().map(|i| corners(CGDisplayBounds(*i))).collect()
+}
+
+/// How long since the mouse or keyboard was last used.
+pub fn idle() -> Duration {
+    Duration::from_secs_f64(CGEventSource::seconds_since_last_event_type(CGEventSourceStateID::CombinedSessionState, CGEventType(u32::MAX)).max(0.0))
+}
+
+/// The front window's title, and whether it fills the whole screen like a game or a film.
+pub fn in_front() -> (String, bool) {
+    front().map(|w| { let d = display(w.rect).1; (w.title, w.rect == d) }).unwrap_or_default()
+}
+
+/// Lets everything else on the computer go before this thread.
+pub fn give_way() {
+    unsafe extern "C" { fn pthread_set_qos_class_self_np(class: u32, priority: i32) -> i32; }
+    unsafe { pthread_set_qos_class_self_np(0x11, 0) }; // utility
+}
+
+/// The words anywhere on a screen, even inside pictures, and where they are. Uses the reader built into the Mac.
+pub fn read_text(area: [i32; 4]) -> Vec<(String, [i32; 4])> {
+    use objc2::AnyThread;
+    use objc2_foundation::{NSArray, NSDictionary, NSRange};
+    use objc2_vision::{VNImageRequestHandler, VNRecognizeTextRequest, VNRequest, VNRequestTextRecognitionLevel};
+    if empty(area) { return vec![] }
+    let go = || {
+        let (aw, ah) = (area[2] - area[0], area[3] - area[1]);
+        // Twice the points is every dot of a Retina screen, which small print needs.
+        let (w, h, px) = pixels(area, aw * 2)?;
+        let (w, h, aw, ah) = (w as usize, h as usize, aw as f64, ah as f64);
+        let (data, rgb) = (CGDataProvider::with_cf_data(Some(&CFData::from_bytes(&px))), CGColorSpace::new_device_rgb());
+        let img = unsafe { CGImage::new(w, h, 8, 32, w * 4, rgb.as_deref(), CGBitmapInfo(CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0), data.as_deref(), null(), false, CGColorRenderingIntent::RenderingIntentDefault) }?;
+        let ask = VNRecognizeTextRequest::new();
+        ask.setRecognitionLevel(VNRequestTextRecognitionLevel::Fast);
+        ask.setUsesLanguageCorrection(false);
+        // Left alone it skips anything under a 32nd of the picture's height, which is most of the words on a screen.
+        ask.setMinimumTextHeight(6.0 / ah as f32);
+        unsafe { VNImageRequestHandler::initWithCGImage_options(VNImageRequestHandler::alloc(), &img, &NSDictionary::new()) }.performRequests_error(&NSArray::<VNRequest>::from_slice(&[&ask])).ok()?;
+        let mut out = vec![];
+        for line in ask.results()? {
+            let Some(t) = line.topCandidates(1).firstObject() else { continue };
+            let mut at = 0;
+            for word in t.string().to_string().split(char::is_whitespace) {
+                let n = word.encode_utf16().count();
+                if n > 0 && let Ok(b) = unsafe { t.boundingBoxForRange_error(NSRange::new(at, n)) } {
+                    // In parts of the picture, measured up from the bottom.
+                    let b = unsafe { b.boundingBox() };
+                    let top = CGPoint::new(area[0] as f64 + b.origin.x * aw, area[1] as f64 + (1.0 - b.origin.y - b.size.height) * ah);
+                    out.push((word.to_string(), corners(CGRect::new(top, CGSize::new(b.size.width * aw, b.size.height * ah)))));
+                }
+                at += n + 1;
+            }
+        }
+        Some(out)
+    };
+    autoreleasepool(|_| go()).unwrap_or_default()
+}
+
 pub fn windows() -> Vec<Win> {
-    list().into_iter().enumerate().map(|(i, w)| Win { title: w.title, app: w.app, front: i == 0 }).collect()
+    list().into_iter().enumerate().map(|(i, w)| Win { title: w.title, app: w.app, front: i == 0, rect: w.rect }).collect()
 }
 
 /// The same window as Accessibility knows it.
@@ -377,6 +439,12 @@ pub fn look() -> Screen {
         if !elements.iter().any(|e| e.kind == "document") { sleep(Duration::from_millis(100)); elements = scan(w) }
     }
     Screen { area: display(f.map_or([0; 4], |w| w.rect)).1, windows: windows(), elements }
+}
+
+/// The controls in the top window on every other monitor.
+pub fn beside(area: [i32; 4]) -> Vec<Element> {
+    let all = list();
+    screens().into_iter().filter(|s| *s != area).filter_map(|s| all.iter().find(|w| display(w.rect).1 == s).map(scan)).flatten().collect()
 }
 
 /// The screen holding the front window, as BGRA pixels scaled to `w` wide.
@@ -722,6 +790,10 @@ mod tests {
         type_text("Héllo wörld, this is longer than one key press 🎉\nLine two");
         sleep(Duration::from_millis(400));
         assert_eq!(ax::<CFString>(&box_.handle.0, "AXValue").unwrap().to_string(), "Héllo wörld, this is longer than one key press 🎉\nLine two");
+        let t = Instant::now();
+        let words = read_text(look().area);
+        println!("reading took {:?}: {words:?}", t.elapsed());
+        assert!(words.iter().any(|(w, r)| w == "longer" && !empty(overlap(*r, box_.rect))), "couldn't read what was typed");
         keys("cmd+a").unwrap();
         keys("cmd+c").unwrap();
         sleep(Duration::from_millis(300));

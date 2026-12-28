@@ -2,7 +2,7 @@
 #![allow(deprecated)] // name() is the only name cpal gives that matches the ones already saved in settings
 use anyhow::{Result, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use sherpa_onnx::{OnlineRecognizer, OnlineRecognizerConfig, OnlineStream};
+use sherpa_onnx::{OfflineRecognizer, OfflineRecognizerConfig};
 use std::{collections::VecDeque, path::Path, sync::mpsc::{Receiver, channel}, time::{Duration, Instant}};
 
 pub enum Heard {
@@ -17,58 +17,60 @@ pub enum Heard {
     Final(String, Instant),
 }
 
-pub struct Recogniser { rec: OnlineRecognizer, stream: OnlineStream }
+pub struct Recogniser(OfflineRecognizer);
 
 impl Recogniser {
     pub fn new(dir: &Path) -> Result<Self> {
         let find = |part: &str| -> Option<String> {
-            let mut v: Vec<_> = std::fs::read_dir(dir).ok()?.flatten().map(|f| f.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(part))).collect();
-            v.sort_by_key(|p| !p.to_string_lossy().contains("int8"));
-            v.first().map(|p| p.to_string_lossy().into_owned())
+            std::fs::read_dir(dir).ok()?.flatten().map(|f| f.path()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(part))).map(|p| p.to_string_lossy().into_owned())
         };
-        let mut c = OnlineRecognizerConfig::default();
+        let mut c = OfflineRecognizerConfig::default();
         c.model_config.transducer.encoder = find("encoder");
         c.model_config.transducer.decoder = find("decoder");
         c.model_config.transducer.joiner = find("joiner");
         c.model_config.tokens = find("tokens");
-        c.model_config.num_threads = 1;
-        c.enable_endpoint = false;
+        c.model_config.model_type = Some("nemo_transducer".into());
+        c.model_config.num_threads = 2;
         c.decoding_method = Some("greedy_search".into());
-        let rec = OnlineRecognizer::create(&c).ok_or_else(|| anyhow!("The speech files in {} are missing or damaged", dir.display()))?;
-        let stream = rec.create_stream();
-        Ok(Self { rec, stream })
+        let r = Self(OfflineRecognizer::create(&c).ok_or_else(|| anyhow!("The speech files in {} are missing or damaged", dir.display()))?);
+        r.words(16000, &vec![0.0; 16000], 1.0); // the first go is the slow one, so spend it now
+        Ok(r)
     }
 
-    /// Words so far. The model works in blocks of about a second, so the newest words are still inside it.
-    fn feed(&self, rate: i32, s: &[f32]) -> String {
-        self.stream.accept_waveform(rate, s);
-        while self.rec.is_ready(&self.stream) { self.rec.decode(&self.stream) }
-        self.rec.get_result(&self.stream).map(|r| r.text.trim().to_lowercase()).unwrap_or_default()
+    /// The words in a phrase, made `up` times louder.
+    fn words(&self, rate: i32, phrase: &[f32], up: f32) -> String {
+        let mut s: Vec<f32> = phrase.iter().map(|x| (x * up).clamp(-1.0, 1.0)).collect();
+        s.resize(s.len() + rate as usize / 4, 0.0); // the last word is often lost without a little silence after it
+        let st = self.0.create_stream();
+        st.accept_waveform(rate, &s);
+        self.0.decode(&st);
+        st.get_result().map(|r| r.text.trim().to_lowercase()).unwrap_or_default()
     }
-
-    /// Every word so far. Silence pushes the last ones out: one second can fall short of filling a block, two never does.
-    fn finish(&self, rate: i32) -> String { self.feed(rate, &vec![0.0; rate as usize * 2]) }
-
-    fn reset(&mut self) { self.stream = self.rec.create_stream() }
 }
 
 /// Decides when somebody is talking, so the recogniser only runs then.
 struct Gate { floor: f32, loud: u32, quiet: u32, open: bool }
 
 impl Gate {
-    fn hear(&mut self, rms: f32) {
+    fn hear(&mut self, rms: f32, voice: f32) {
         // Track the room's own noise: drop to it at once, creep up slowly.
         self.floor = if rms < self.floor { rms.max(0.00005) } else { (self.floor * 1.004).min(0.03) };
-        let speech = rms > (self.floor * if self.open { 2.2 } else { 3.5 }).max(0.0007);
+        // Once somebody is talking, anything far below their voice is a pause, even with a game or music playing.
+        let speech = rms > (self.floor * if self.open { 2.2 } else { 3.5 }).max(0.0007).max(if self.open { voice * 0.1 } else { 0.0 });
         if speech { self.loud += 1; self.quiet = 0 } else { self.quiet += 1; if !self.open { self.loud = 0 } }
         if !self.open && self.loud >= 3 { self.open = true }
     }
 }
 
 const FRAME: f32 = 0.02;
+/// Silences, in frames: long enough to read the words, to act on a complete command, to start thinking, and to be sure they've finished.
+const READ: u32 = 4;
+const ACT: u32 = 7;
+const THINK: u32 = 10;
+const OVER: u32 = 35;
 
 /// Runs until the sender of audio goes away. `quick` says whether words so far are already a complete command.
-fn work(audio: Receiver<Vec<f32>>, rate: i32, mut rec: Recogniser, quick: impl Fn(&str) -> bool, mut out: impl FnMut(Heard)) {
+fn work(audio: Receiver<Vec<f32>>, rate: i32, rec: Recogniser, quick: impl Fn(&str) -> bool, mut out: impl FnMut(Heard)) {
     let n = (rate as f32 * FRAME) as usize;
     let mut buf: Vec<f32> = vec![];
     let mut before: VecDeque<f32> = VecDeque::new();
@@ -77,8 +79,9 @@ fn work(audio: Receiver<Vec<f32>>, rate: i32, mut rec: Recogniser, quick: impl F
     let trace = std::env::var_os("PRESTO_TRACE").is_some();
     let mut heard = (0, 0f32, 1f32);
     let mut gate = Gate { floor: 0.01, loud: 0, quiet: 0, open: false };
-    let (mut last, mut phrase, mut said) = (String::new(), Vec::<f32>::new(), None::<String>);
-    let mut fed = 0;
+    let (mut phrase, mut text) = (Vec::<f32>::new(), String::new());
+    // How much of the phrase the words cover, and how long working them out took.
+    let (mut read, mut cost) = (0, Duration::ZERO);
     while let Ok(chunk) = audio.recv() {
         buf.extend(chunk);
         while buf.len() >= n {
@@ -90,46 +93,41 @@ fn work(audio: Receiver<Vec<f32>>, rate: i32, mut rec: Recogniser, quick: impl F
                 if heard.0 == 25 { println!("mic: loudest {:.5} quietest {:.5} floor {:.5}", heard.1, heard.2, gate.floor); heard = (0, 0.0, 1.0) }
             }
             let was = gate.open;
-            gate.hear(rms);
+            gate.hear(rms, voice);
             if !gate.open {
                 before.extend(frame);
                 while before.len() > rate as usize * 2 / 5 { before.pop_front(); }
                 continue;
             }
-            voice = (voice * 0.9995).max(rms);
+            // Measured afresh for each phrase, so one loud bang doesn't leave the next few too quiet to make out.
+            voice = if was { (voice * 0.997).max(rms) } else { rms };
             let up = (0.15 / voice).clamp(1.0, 100.0);
             if !was {
                 out(Heard::Start);
                 phrase.extend(before.drain(..));
             }
             phrase.extend(&frame);
-            // They hadn't finished after all, so start again without the silence that was added.
-            if gate.quiet == 0 && said.take().is_some() { rec.reset(); fed = 0; }
-            // Hold the first moment back until it's clear how loud they are.
-            let mut text = String::new();
-            if said.is_none() && (phrase.len() > rate as usize * 7 / 10 || gate.quiet >= 10) {
-                let new: Vec<f32> = phrase[fed..].iter().map(|x| x * up).collect();
-                fed = phrase.len();
-                text = rec.feed(rate, &new);
-            }
             if gate.quiet == 0 { out(Heard::Level((rms * up * 3.0).min(1.0))) }
-            if text != last && !text.is_empty() { last = text.clone(); out(Heard::Partial(text)) }
-            let ended = Instant::now() - Duration::from_secs_f32(gate.quiet as f32 * FRAME);
-            let mut over = gate.quiet >= 35 || phrase.len() > rate as usize * 40;
-            if gate.quiet == 10 || (over && said.is_none()) {
-                let t = rec.finish(rate);
-                // A complete command needs no more waiting. Anything else gets time for a breath.
-                if quick(&t) { over = true } else if !over && !t.is_empty() { out(Heard::Pause(t.clone(), ended)) }
-                said = Some(t);
+            let long = phrase.len() / rate as usize;
+            // A phrase takes longer to read the longer it is, so a very long one is taken in parts, at a pause if there is one.
+            let over = gate.quiet >= OVER || (long > 15 && gate.quiet > READ) || long > 25;
+            // Show words while they talk, but never spend more than a fifth of the time on it, and read the whole phrase once they stop.
+            let due = Duration::from_secs_f32((phrase.len() - read) as f32 / rate as f32) > (cost * 5).max(Duration::from_millis(450));
+            if (gate.quiet == 0 && due && buf.len() < n * 5) || gate.quiet == READ || (over && gate.quiet < READ) {
+                let begun = Instant::now();
+                let new = rec.words(rate, &phrase, up);
+                (read, cost) = (phrase.len(), begun.elapsed());
+                if trace { println!("read {:.1} s in {} ms: {new}", read as f32 / rate as f32, cost.as_millis()) }
+                if new != text { text = new; if !text.is_empty() { out(Heard::Partial(text.clone())) } }
             }
-            if over {
-                out(Heard::Final(said.take().unwrap_or_default(), ended));
+            let ended = Instant::now() - Duration::from_secs_f32(gate.quiet as f32 * FRAME + buf.len() as f32 / rate as f32);
+            // A complete command needs no more waiting. Ask more than once, because the words on screen may still be being read. Anything else gets time for a breath.
+            if over || (gate.quiet >= ACT && gate.quiet % 3 == ACT % 3 && quick(&text)) {
+                out(Heard::Final(std::mem::take(&mut text), ended));
                 gate = Gate { floor: gate.floor, loud: 0, quiet: 0, open: false };
-                last.clear();
                 phrase.clear();
-                fed = 0;
-                rec.reset();
-            }
+                read = 0;
+            } else if gate.quiet == THINK && !text.is_empty() { out(Heard::Pause(text.clone(), ended)) }
         }
     }
 }

@@ -2,7 +2,7 @@
 param([string]$Target = "$PSScriptRoot\..\target", [string]$Model)
 $ErrorActionPreference = 'Stop'
 $root = Resolve-Path "$PSScriptRoot\.."
-$name = 'sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06'
+$name = 'sherpa-onnx-nemo-parakeet_tdt_transducer_110m-en-36000-int8'
 if (-not $Model) {
     $Model = "$Target\$name"
     if (-not (Test-Path $Model)) {
@@ -15,7 +15,7 @@ if (Test-Path "$root\dist") { Remove-Item "$root\dist" -Recurse -Force }
 New-Item -ItemType Directory "$out\speech" | Out-Null
 Copy-Item "$Target\release\hey-presto.exe" "$out\Hey Presto.exe"
 Copy-Item "$Target\release\sherpa-onnx-c-api.dll", "$Target\release\onnxruntime.dll" $out
-Copy-Item "$Model\encoder.onnx", "$Model\decoder.onnx", "$Model\joiner.onnx", "$Model\tokens.txt" "$out\speech"
+Copy-Item "$Model\encoder.int8.onnx", "$Model\decoder.int8.onnx", "$Model\joiner.int8.onnx", "$Model\tokens.txt" "$out\speech"
 Copy-Item "$root\LICENSE", "$root\CREDITS.md" $out
 Compress-Archive $out "$root\dist\Hey-Presto-Windows.zip"
 Get-ChildItem $out -Recurse -File | Measure-Object Length -Sum | ForEach-Object { "app {0:N0} MB" -f ($_.Sum / 1MB) }

@@ -29,9 +29,9 @@ done
 install_name_tool -add_rpath @executable_path/../Frameworks "$exe"
 install_name_tool -add_rpath @loader_path "$in/Frameworks/$engine"
 
-model=sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06
+model=sherpa-onnx-nemo-parakeet_tdt_transducer_110m-en-36000-int8
 [ -d "target/$model" ] || curl -fsSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$model.tar.bz2" | tar xj -C target
-cp "target/$model"/{encoder.onnx,decoder.onnx,joiner.onnx,tokens.txt} "$in/Resources/speech/"
+cp "target/$model"/{encoder.int8.onnx,decoder.int8.onnx,joiner.int8.onnx,tokens.txt} "$in/Resources/speech/"
 cp LICENSE CREDITS.md "$in/Resources/"
 
 mkdir -p target/icon.iconset

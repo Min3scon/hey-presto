@@ -12,7 +12,7 @@ pub enum Action {
     Open { app: String },
     Url { url: String },
     Focus { window: String },
-    Play { channel: Option<String>, search: Option<String> },
+    Play { channel: Option<String>, about: Option<String>, search: Option<String> },
     Click { id: Option<String>, name: Option<String>, x: Option<f64>, y: Option<f64>, #[serde(default = "one")] count: u8, #[serde(default)] right: bool },
     Type { text: String, #[serde(default)] enter: bool, id: Option<String> },
     Key { keys: String },
@@ -29,19 +29,107 @@ pub enum Action {
     Ignore,
 }
 
-/// What the AI is told about the screen. Its coordinates are pixels of a picture 1280 wide.
-pub struct View { pub screen: Screen, pub scale: f64 }
+/// What the AI is told about the screen. Its coordinates are pixels of a picture whose longer side is 1280.
+pub struct View {
+    pub screen: Screen,
+    pub scale: f64,
+    /// How many of the controls are in the front window. The rest are on other monitors.
+    main: usize,
+    others: Vec<[i32; 4]>,
+}
 
-pub const WIDE: i32 = 1280;
+const LONG: i32 = 1280;
+
+fn wide(a: [i32; 4], long: i32) -> i32 { let (w, h) = ((a[2] - a[0]).max(1), (a[3] - a[1]).max(1)); if w >= h { long } else { long * w / h } }
+
+fn jpeg(area: [i32; 4], long: i32) -> Option<Vec<u8>> {
+    let (w, h, px) = os::pixels(area, wide(area, long))?;
+    let rgb: Vec<u8> = px.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
+    let mut out = vec![];
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 70).encode(&rgb, w as u32, h as u32, image::ExtendedColorType::Rgb8).ok()?;
+    Some(out)
+}
+
+fn middle(r: [i32; 4]) -> Pt { [(r[0] + r[2]) / 2, (r[1] + r[3]) / 2] }
+fn holds(r: [i32; 4], p: Pt) -> bool { r[0] <= p[0] && p[0] < r[2] && r[1] <= p[1] && p[1] < r[3] }
 
 impl View {
+    /// Every monitor.
     pub fn now() -> Self {
+        let mut v = Self::front();
+        v.screen.elements.extend(os::beside(v.screen.area));
+        for (i, e) in v.screen.elements.iter_mut().enumerate() { e.id = format!("e{}", i + 1) }
+        v
+    }
+
+    /// Only the window in use, which is quicker.
+    pub fn front() -> Self {
         let mut screen = os::look();
-        let scale = (screen.area[2] - screen.area[0]) as f64 / WIDE as f64;
-        // The nearest things matter most; a long page would only slow the AI down.
-        screen.elements.truncate(160);
+        let scale = (screen.area[2] - screen.area[0]) as f64 / wide(screen.area, LONG) as f64;
         for (i, e) in screen.elements.iter_mut().enumerate() { e.id = format!("e{}", i + 1) }
-        Self { screen, scale }
+        // A monitor showing only the desktop has nothing to say, and every picture slows the AI down.
+        let others = os::screens().into_iter().filter(|s| *s != screen.area && screen.windows.iter().any(|w| holds(*s, middle(w.rect)))).collect();
+        Self { main: screen.elements.len(), screen, scale, others }
+    }
+
+    pub fn blank() -> Self { Self { screen: Screen { area: [0, 0, 1280, 720], windows: vec![], elements: vec![] }, scale: 1.0, main: 0, others: vec![] } }
+
+    /// Every monitor, the one in use first.
+    pub fn areas(&self) -> Vec<[i32; 4]> { std::iter::once(self.screen.area).chain(self.others.iter().copied()).collect() }
+
+    /// A real place on screen, as the AI's coordinates.
+    pub fn told(&self, p: Pt) -> [f64; 2] { [(p[0] - self.screen.area[0]) as f64 / self.scale, (p[1] - self.screen.area[1]) as f64 / self.scale] }
+
+    /// What the user named, unless clicking it might do something that can't be undone. Those go to the AI, which asks first.
+    fn named(said: &str) -> Option<crate::instant::Target> { crate::instant::target(said).filter(|t| !t.words.iter().any(|w| RISKY.contains(&w.as_str()))) }
+
+    /// The one control the user named, if there's no doubt which. Needs no AI, so it's instant.
+    pub fn pick(&self, said: &str) -> Option<&Element> {
+        let t = Self::named(said)?;
+        let (front, rest) = self.screen.elements.split_at(self.main.min(self.screen.elements.len()));
+        // The window in use comes first. Look further only if nothing there fits at all.
+        Self::pick_from(&t, front).or_else(|| Self::pick_from(&t, rest)).flatten()
+    }
+
+    /// None if nothing fits. Something that fits more than one thing gives `Some(None)`.
+    fn pick_from<'e>(t: &crate::instant::Target, from: &'e [Element]) -> Option<Option<&'e Element>> {
+        let all: Vec<&Element> = from.iter().filter(|e| matches!(e.kind, "link" | "button" | "tab" | "item" | "menu" | "checkbox" | "radio") && !risky(&e.name) && !crate::app::skips(e)).collect();
+        let words = |e: &Element| plain(&e.name).split(' ').map(str::to_string).collect::<Vec<_>>();
+        let hits: Vec<&Element> = all.into_iter().filter(|e| { let n = words(e); t.words.iter().all(|w| n.iter().any(|x| crate::instant::same(w, x))) }).collect();
+        if hits.is_empty() || (!t.sure && t.words.len() < 2 && !hits.iter().any(|e| words(e).len() == 1)) { return None }
+        let exact: Vec<&Element> = hits.iter().copied().filter(|e| words(e).len() == t.words.len()).collect();
+        // A video's title, picture and menu often share a name, and one is as good as another. Two different things aren't.
+        let one = |v: &[&'_ Element]| -> Option<usize> {
+            let first = v.iter().enumerate().max_by_key(|(_, e)| (e.rect[2] - e.rect[0]).max(0) as i64 * (e.rect[3] - e.rect[1]).max(0) as i64)?;
+            let n = plain(&first.1.name);
+            v.iter().all(|e| { let m = plain(&e.name); n.contains(&m) || m.contains(&n) || holds(first.1.rect, middle(e.rect)) }).then_some(first.0)
+        };
+        if !exact.is_empty() && !t.watch { return Some(if exact.len() == 1 { Some(exact[0]) } else { one(&exact).filter(|_| exact.iter().all(|e| (e.rect[1] - exact[0].rect[1]).abs() < 4 && (e.rect[0] - exact[0].rect[0]).abs() < 4)).map(|i| exact[i]) }) }
+        Some(if !t.sure && t.words.len() < 2 { None } else { one(&hits).map(|i| hits[i]) })
+    }
+
+    /// The same for words inside pictures: the middle of them, if they're together in exactly one place. One list of words for each monitor.
+    pub fn spot(&self, said: &str, text: &[Vec<(String, [i32; 4])>]) -> Option<Pt> {
+        let t = Self::named(said).filter(|t| t.sure || t.words.len() > 1)?;
+        text.iter().map(|x| self.places(&t, x)).find(|p| !p.is_empty()).filter(|p| p.len() == 1).map(|p| p[0])
+    }
+
+    fn places(&self, t: &crate::instant::Target, text: &[(String, [i32; 4])]) -> Vec<Pt> {
+        let near = (self.screen.area[2] - self.screen.area[0]) as f64 * 0.13;
+        let gap = |a: Pt, b: Pt| ((a[0] - b[0]) as f64).hypot((a[1] - b[1]) as f64);
+        let at = |w: &str| text.iter().filter(|x| crate::instant::same(w, &plain(&x.0))).map(|x| middle(x.1)).collect::<Vec<_>>();
+        let mut found: Vec<Pt> = vec![];
+        'next: for a in at(&t.words[0]) {
+            let (mut sum, mut n) = (a, 1);
+            for w in &t.words[1..] {
+                let Some(b) = at(w).into_iter().min_by(|x, y| gap(a, *x).total_cmp(&gap(a, *y))).filter(|b| gap(a, *b) < near) else { continue 'next };
+                sum = [sum[0] + b[0], sum[1] + b[1]];
+                n += 1;
+            }
+            let c = [sum[0] / n, sum[1] / n];
+            if !found.iter().any(|f| gap(*f, c) < near) { found.push(c) }
+        }
+        found
     }
 
     fn real(&self, x: f64, y: f64) -> Pt {
@@ -52,12 +140,18 @@ impl View {
     pub fn describe(&self, all: bool) -> String {
         let short = |s: &str, n: usize| s.replace(['\n', '\r', '"'], " ").chars().take(n).collect::<String>();
         let a = self.screen.area;
-        let mut t = format!("SCREEN {}x{}\nWINDOWS (* is in front):\n", WIDE, ((a[3] - a[1]) as f64 / self.scale) as i32);
-        for w in self.screen.windows.iter().take(14) { t += &format!("{}\"{}\" ({})\n", if w.front { "*" } else { "" }, short(&w.title, 90), w.app) }
+        let mut t = format!("SCREEN {}x{}\nWINDOWS (* is in front, then the most recently used first):\n", wide(a, LONG), ((a[3] - a[1]) as f64 / self.scale) as i32);
+        let on = |r: [i32; 4]| self.others.iter().position(|o| holds(*o, middle(r))).map(|i| format!(" on screen {}", i + 2)).unwrap_or_default();
+        for w in self.screen.windows.iter().take(14) { t += &format!("{}\"{}\" ({}){}\n", if w.front { "*" } else { "" }, short(&w.title, 90), w.app, on(w.rect)) }
+        let c = os::cursor();
+        let at = self.told(c);
+        t += &if holds(a, c) { format!("The user's mouse is at {:.0},{:.0}\n", at[0], at[1]) } else { format!("The user's mouse is{}\n", on([c[0], c[1], c[0], c[1]])) };
+        if all && !self.others.is_empty() { t += "The first picture is this screen. The smaller ones after it are screens 2 and up, in order.\n" }
         if !all { return t + "(Controls left out. Use \"look\" if you need them.)\n" }
         t += "CONTROLS in the front window:\n";
         let mut tab = [0; 4];
-        for e in &self.screen.elements {
+        // The nearest things matter most; a long page would only slow the AI down.
+        for e in self.screen.elements[..self.main].iter().take(160) {
             let r = e.rect;
             // A tab's own close and mute buttons say nothing the tab doesn't.
             if matches!(e.name.as_str(), "Minimise" | "Minimize" | "Restore" | "Maximise" | "Maximize") { continue }
@@ -69,19 +163,20 @@ impl View {
             if e.kind != "tab" { t += &format!(" @{},{}", c[0], c[1]) }
             t.push('\n');
         }
+        let rest = &self.screen.elements[self.main..];
+        if !rest.is_empty() { t += "CONTROLS on the other screens, by id only:\n" }
+        for e in rest.iter().filter(|e| matches!(e.kind, "link" | "button" | "tab" | "edit")).take(50) { t += &format!("{} {} \"{}\"\n", e.id, e.kind, short(&e.name, 70)) }
         t
     }
 
-    /// The screen as a JPEG, in the same pixels the AI is told about.
-    pub fn picture(&self) -> Option<Vec<u8>> {
-        let (w, h, px) = os::pixels(self.screen.area, WIDE)?;
-        let rgb: Vec<u8> = px.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
-        let mut out = vec![];
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 70).encode(&rgb, w as u32, h as u32, image::ExtendedColorType::Rgb8).ok()?;
-        Some(out)
+    /// This screen as a JPEG, in the same pixels the AI is told about, then a small one of each other screen.
+    pub fn pictures(&self) -> Vec<Vec<u8>> {
+        let mut v: Vec<_> = jpeg(self.screen.area, LONG).into_iter().collect();
+        if !v.is_empty() { v.extend(self.others.iter().filter_map(|a| jpeg(*a, LONG / 2))) }
+        v
     }
 
-    fn find(&self, id: &str) -> Result<&Element> {
+    pub fn find(&self, id: &str) -> Result<&Element> {
         self.screen.elements.iter().find(|e| e.id == id).ok_or_else(|| anyhow!("That control is no longer there"))
     }
 }
@@ -114,7 +209,7 @@ pub fn risky(name: &str) -> bool {
 }
 
 /// A name without the things that vary: case, curly quotes, menu dots and shortcut marks.
-fn plain(s: &str) -> String { s.to_lowercase().replace('’', "'").chars().filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '\'')).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ") }
+pub fn plain(s: &str) -> String { s.to_lowercase().replace('’', "'").chars().filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '\'')).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ") }
 
 /// How well a control's name fits the one asked for. Lower is better, and 0 is exact.
 fn fit(want: &str, name: &str) -> Option<usize> {
@@ -229,7 +324,7 @@ impl Doer<'_> {
                 if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains(char::is_whitespace) { bail!("That isn't a web address") }
                 os::open_url(url)?
             }
-            Action::Play { channel: Some(c), .. } => { let (u, title) = crate::tube::latest(c)?; os::open_url(&u)?; self.playing = title }
+            Action::Play { channel: Some(c), about, .. } => { let (u, title) = crate::tube::latest(c, about.as_deref().unwrap_or(""))?; os::open_url(&u)?; self.playing = title }
             Action::Play { search: Some(s), .. } => os::open_url(&crate::tube::top(s)?)?,
             Action::Play { .. } => bail!("The AI didn't say what to play"),
             Action::Focus { window } => { self.canvas = None; os::focus(window)? }
@@ -351,6 +446,24 @@ mod tests {
         assert!(matches!(read(r#"{"do":"look"}"#), Some(Action::Look)));
         assert!(matches!(read(r#"{"do":"draw","line":[[1,2],[3.5,4]]}"#), Some(Action::Draw { .. })));
         assert!(read("hint: it is already open").is_none() && read("} {").is_none() && read(r#"{"do":"format disk"}"#).is_none());
+    }
+
+    #[test]
+    fn finds_words_inside_pictures() {
+        let mut v = View::blank();
+        v.screen.area = [0, 0, 1920, 1080];
+        let w = |s: &str, x: i32, y: i32| (s.to_string(), [x, y, x + 60, y + 30]);
+        let text = [w("PRICELESS", 1600, 400), w("10", 1150, 420), w("MINUTE", 1150, 480), w("PASTA", 1160, 530), w("PASTA", 1150, 900), w("RECIPE", 1165, 560), w("GORDON", 1100, 290), w("GORDON", 1100, 690)];
+        let text = [vec![w("SUBSCRIBE", 300, 300)], text.to_vec()];
+        let p = v.spot("play the video that says priceless", &text).unwrap();
+        assert!((p[0] - 1630).abs() < 40 && (p[1] - 415).abs() < 40, "{p:?}");
+        let p = v.spot("click on the ten minute pasta recipe", &text).unwrap();
+        assert!((1100..1250).contains(&p[0]) && (400..600).contains(&p[1]), "{p:?}");
+        // Two places say it, so the AI has to choose.
+        assert_eq!(v.spot("play the video that says gordon", &text), None);
+        assert_eq!(v.spot("play the red one", &text), None);
+        // Nothing that can't be undone is clicked without the AI asking first.
+        assert_eq!(v.spot("click buy now", &[vec![w("Buy", 400, 400), w("now", 470, 400)]]), None);
     }
 
     #[test]

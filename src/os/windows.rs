@@ -100,6 +100,62 @@ fn list() -> Vec<HWND> {
     v
 }
 
+fn bounds(h: HWND) -> [i32; 4] {
+    let mut r = RECT::default();
+    unsafe { let _ = GetWindowRect(h, &mut r); }
+    [r.left, r.top, r.right, r.bottom]
+}
+
+/// Every monitor.
+pub fn screens() -> Vec<[i32; 4]> {
+    unsafe extern "system" fn each(_: HMONITOR, _: HDC, r: *mut RECT, out: LPARAM) -> BOOL {
+        unsafe { let r = *r; (*(out.0 as *mut Vec<[i32; 4]>)).push([r.left, r.top, r.right, r.bottom]) }
+        true.into()
+    }
+    let mut v = vec![];
+    unsafe { let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut v as *mut _ as isize)); }
+    v
+}
+
+/// How long since the mouse or keyboard was last used.
+pub fn idle() -> Duration {
+    let mut i = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    unsafe { let _ = GetLastInputInfo(&mut i); }
+    Duration::from_millis(unsafe { windows::Win32::System::SystemInformation::GetTickCount() }.wrapping_sub(i.dwTime) as u64)
+}
+
+/// The front window's title, and whether it fills the whole screen like a game or a film.
+pub fn in_front() -> (String, bool) {
+    front().map(|h| { let (m, b) = (monitor(Some(h)), bounds(h)); (title(h), b == [m.left, m.top, m.right, m.bottom]) }).unwrap_or_default()
+}
+
+/// Lets everything else on the computer go before this thread.
+pub fn give_way() { unsafe { let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST); } }
+
+/// The words anywhere on a screen, even inside pictures, and where they are. Uses the reader built into Windows.
+pub fn read_text(area: [i32; 4]) -> Vec<(String, [i32; 4])> {
+    use windows::{Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap}, Media::Ocr::OcrEngine, Storage::Streams::DataWriter};
+    com();
+    let go = || -> Result<Vec<(String, [i32; 4])>> {
+        let (w, h, px) = pixels(area, area[2] - area[0]).ok_or_else(|| anyhow!("no picture"))?;
+        let d = DataWriter::new()?;
+        d.WriteBytes(&px)?;
+        let b = SoftwareBitmap::CreateCopyFromBuffer(&d.DetachBuffer()?, BitmapPixelFormat::Bgra8, w, h)?;
+        let mut out = vec![];
+        for l in OcrEngine::TryCreateFromUserProfileLanguages()?.RecognizeAsync(&b)?.join()?.Lines()? {
+            for w in l.Words()? {
+                let r = w.BoundingRect()?;
+                let (x, y) = (area[0] + r.X as i32, area[1] + r.Y as i32);
+                out.push((w.Text()?.to_string(), [x, y, x + r.Width as i32, y + r.Height as i32]));
+            }
+        }
+        Ok(out)
+    };
+    // Presto's own bar shows what was just said, so its words would always match.
+    let bar = super::windows_ui::bar_rect();
+    go().unwrap_or_default().into_iter().filter(|(_, r)| !(r[0] < bar[2] && r[2] > bar[0] && r[1] < bar[3] && r[3] > bar[1])).collect()
+}
+
 fn front() -> Option<HWND> {
     let h = unsafe { GetForegroundWindow() };
     if real_window(h) { return Some(h) }
@@ -108,7 +164,7 @@ fn front() -> Option<HWND> {
 
 pub fn windows() -> Vec<Win> {
     let f = front();
-    list().into_iter().map(|h| Win { title: title(h), app: exe(h), front: Some(h) == f }).collect()
+    list().into_iter().map(|h| Win { title: title(h), app: exe(h), front: Some(h) == f, rect: bounds(h) }).collect()
 }
 
 fn raise(h: HWND) -> Result<()> {
@@ -339,6 +395,15 @@ pub fn look() -> Screen {
     let area = monitor(f);
     let elements = f.and_then(|h| elements(h, area).ok()).unwrap_or_default();
     Screen { area: [area.left, area.top, area.right, area.bottom], windows: windows(), elements }
+}
+
+/// The controls in the top window on every other monitor.
+pub fn beside(area: [i32; 4]) -> Vec<Element> {
+    let all: Vec<HWND> = list().into_iter().filter(|h| unsafe { !IsIconic(*h).as_bool() }).collect();
+    screens().into_iter().filter(|s| *s != area).filter_map(|s| {
+        let m = RECT { left: s[0], top: s[1], right: s[2], bottom: s[3] };
+        elements(*all.iter().find(|h| monitor(Some(**h)) == m)?, m).ok()
+    }).flatten().collect()
 }
 
 /// The screen holding the front window, as BGRA pixels scaled to `w` wide.

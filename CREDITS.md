@@ -4,7 +4,7 @@ Hey Presto's own code is under the MIT licence. The downloads also contain work 
 
 | What | By | Licence |
 |---|---|---|
-| Speech model, Kroko ASR English community model (the files in `speech`, unchanged) | [Banafo / Kroko](https://huggingface.co/Banafo/Kroko-ASR), converted by the sherpa-onnx project | [CC BY-SA](https://creativecommons.org/licenses/by-sa/4.0/) |
+| Speech model, parakeet-tdt_transducer 110m English (the files in `speech`) | [NVIDIA](https://huggingface.co/nvidia/parakeet-tdt_ctc-110m), converted to ONNX int8 by the sherpa-onnx project | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | Speech engine, [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) | k2-fsa | [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0) |
 | [ONNX Runtime](https://github.com/microsoft/onnxruntime) | Microsoft | [MIT](https://github.com/microsoft/onnxruntime/blob/main/LICENSE) |
 | Instrument Sans | The Instrument Sans Project Authors | [SIL Open Font Licence 1.1](assets/OFL.txt) |
