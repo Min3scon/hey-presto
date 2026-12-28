@@ -10,49 +10,24 @@ env:
 jobs:
   mac:
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: gemma4-e2b-q4, repo: unsloth/gemma-4-E2B-it-GGUF, file: gemma-4-E2B-it-Q4_0.gguf }
+        prompt: [short, brief]
     steps:
       - uses: actions/checkout@v4
       - name: Get llama.cpp and the model
         run: |
           mkdir -p llama && curl -sL "https://github.com/ggml-org/llama.cpp/releases/download/$BUILD/llama-$BUILD-bin-macos-arm64.tar.gz" | tar xz --strip-components 1 -C llama
-          curl -sL -o model.gguf "https://huggingface.co/${{ matrix.repo }}/resolve/main/${{ matrix.file }}"
-          ls -l model.gguf; du -sh llama; ls -lL llama/llama-server llama/*.dylib | awk '{s+=$5} END {print s/1e6, "MB of programs"}'
+          curl -sL -o model.gguf "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_0.gguf"
+          ls -l model.gguf
       - name: The requests
         # The virtual graphics here are slower than the processor, so they're left out.
         run: |
-          llama/llama-server -m model.gguf --device none -c 6144 -np 1 --jinja --reasoning-budget 0 --port 8080 > server.txt 2>&1 &
+          llama/llama-server -m model.gguf --device none -c 3072 -np 1 --cache-ram 0 --jinja --reasoning-budget 0 --port 8080 > server.txt 2>&1 &
           for i in $(seq 90); do curl -sf localhost:8080/health > /dev/null && break; sleep 1; done
-          python3 bench.py ${{ matrix.name }} brief new || tail -40 server.txt
-          python3 bench.py ${{ matrix.name }} brief || tail -40 server.txt
-          python3 bench.py ${{ matrix.name }} both new || tail -40 server.txt
-          python3 bench.py ${{ matrix.name }} both || tail -40 server.txt
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: { name: "${{ matrix.name }}", path: results }
-
-  # The open model that free online services run, squeezed onto a plain machine. Slow, so only its answers count, not its speed.
-  online:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        part: ["1/4", "2/4", "3/4", "4/4", "1/2 new", "2/2 new"]
-    steps:
-      - uses: actions/checkout@v4
-      - name: Get llama.cpp and the model
-        run: |
-          mkdir -p llama && curl -sL "https://github.com/ggml-org/llama.cpp/releases/download/$BUILD/llama-$BUILD-bin-ubuntu-arm64.tar.gz" | tar xz --strip-components 1 -C llama
-          curl -sL -o model.gguf "https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF/resolve/main/gemma-4-26B-A4B-it-UD-Q3_K_XL.gguf"
-          ls -l model.gguf
-      - name: Its share of the requests
-        run: |
-          llama/llama-server -m model.gguf -c 6144 -np 1 -t 4 --jinja --reasoning-budget 0 --port 8080 > server.txt 2>&1 &
-          for i in $(seq 300); do curl -sf localhost:8080/health > /dev/null && break; sleep 1; done
-          python3 bench.py gemma4-26b both ${{ matrix.part }} no-grammar || tail -40 server.txt
+          python3 bench.py qwen3.5-4b ${{ matrix.prompt }} new || tail -40 server.txt
+          footprint $(pgrep llama-server) | grep Footprint || true
+          python3 bench.py qwen3.5-4b ${{ matrix.prompt }} || tail -40 server.txt
+          footprint $(pgrep llama-server) | grep Footprint || true
