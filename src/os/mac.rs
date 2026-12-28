@@ -326,7 +326,7 @@ fn scan(w: &W) -> Vec<Element> {
         let mut name = [text(&v[2]), text(&v[3])].into_iter().find(|s| !s.trim().is_empty()).unwrap_or_default();
         let says = if name.is_empty() { &value } else { &name };
         // Rows and many links have no name of their own, only words inside them.
-        if let Some(o) = owner.and_then(|o| out.get_mut(o)).filter(|o| o.name.is_empty()) { o.name = says.trim().into() }
+        if let Some(o) = owner.and_then(|o| out.get_mut(o)).filter(|o| o.name.is_empty() && kind != "button") { o.name = says.trim().into() }
         if kind == "combo" { name = says.clone() }
         let named = !name.trim().is_empty();
         let mut mine = owner;
@@ -681,7 +681,10 @@ mod tests {
         init();
         load_apps();
         for b in ["Safari", "Google Chrome"] {
-            let go = |u: &str| assert!(std::process::Command::new("/usr/bin/open").args(["-a", b, u]).status().unwrap().success());
+            let go = |u: &str| if b == "Safari" { open_url(u).unwrap() } else {
+                // Straight from its program, because the runner's copy has never been opened by hand.
+                std::process::Command::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome").args(["--no-first-run", "--no-default-browser-check", u]).stderr(std::process::Stdio::null()).spawn().unwrap();
+            };
             go("https://en.wikipedia.org/wiki/Train");
             open_app(b).unwrap();
             until(20_000, || windows().iter().any(|w| w.front && w.title.contains("Train")));
@@ -689,6 +692,7 @@ mod tests {
             let t = Instant::now();
             let s = look();
             println!("\n{b}: look took {:?}, {} links", t.elapsed(), s.elements.iter().filter(|e| e.kind == "link").count());
+            tree(&control(&front().unwrap()).unwrap(), 0, &mut 0);
             for w in &s.windows { println!("  window {:?} of {}", w.title, w.app) }
             for e in s.elements.iter().take(60) { println!("  {} {:?} {:?} {} {:?}", e.kind, e.name, e.value, e.selected, e.rect) }
             go("https://jspaint.app");
@@ -700,5 +704,14 @@ mod tests {
             let _ = std::process::Command::new("/usr/sbin/screencapture").args(["-x", &format!("shots/{b}.png")]).status();
             assert!(ready, "{b}: nowhere to draw");
         }
+    }
+
+    fn tree(e: &Ax, deep: usize, n: &mut usize) {
+        *n += 1;
+        if deep > 22 || *n > 260 { return }
+        let s = |k| ax::<CFString>(e, k).map(|s| s.to_string().chars().take(40).collect::<String>()).unwrap_or_default();
+        let kids = list_of(e, "AXChildren");
+        println!("{}{} {} t{:?} d{:?} v{:?} {} kids", " ".repeat(deep), s("AXRole"), s("AXSubrole"), s("AXTitle"), s("AXDescription"), s("AXValue"), kids.len());
+        for k in kids.iter().take(12) { tree(k, deep + 1, n) }
     }
 }
