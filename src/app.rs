@@ -329,7 +329,7 @@ impl App {
 
     fn do_plan(self: &Arc<Self>, j: &Job) {
         let v = View { screen: os::Screen { area: [0, 0, 1280, 720], windows: vec![], elements: vec![] }, scale: 1.0 };
-        let mut d = Doer { view: &v, stop: &j.stop, point: &os::point, allowed: true, canvas: None, playing: String::new() };
+        let mut d = Doer { view: &v, stop: &j.stop, point: &os::point, allowed: true, canvas: None, pen: String::new(), tools: None, playing: String::new() };
         let mut end = String::new();
         for a in j.plan.as_ref().unwrap() {
             self.say(Mode::Working, &label(a, None, false), "");
@@ -348,7 +348,7 @@ impl App {
         let (mut problems, mut first, mut did, mut opened) = (0, None::<Duration>, 0, false);
         // Every drawing starts by opening Paint, so do that while the AI is still thinking.
         let words = instant::clean(&j.text).1;
-        if cfg!(windows) && !self.dry && ["draw ", "sketch "].iter().any(|w| words.starts_with(w)) && words.split(' ').count() < 9
+        if cfg!(windows) && !self.dry && ["draw ", "sketch "].iter().any(|w| words.starts_with(w)) && words.split(' ').count() < 16
             && !words.split(' ').any(|w| matches!(w, "it" | "that" | "this" | "next" | "above" | "below" | "beside" | "another" | "in" | "on" | "around" | "over" | "under")) {
             ask += "\n(A blank page in Paint is open, in front and ready. Start drawing.)";
             let (me, j) = (self.clone(), j.clone());
@@ -362,7 +362,7 @@ impl App {
             let (mut buf, mut end, mut failed) = (String::new(), None::<Next>, None::<String>);
             let r = {
                 let mut brain = self.brain.lock().unwrap();
-                let mut d = Doer { view: &view, stop: &j.stop, point: &os::point, allowed: j.yes, canvas: None, playing: String::new() };
+                let mut d = Doer { view: &view, stop: &j.stop, point: &os::point, allowed: j.yes, canvas: None, pen: String::new(), tools: None, playing: String::new() };
                 let mut line = |l: &str| {
                     if end.is_some() || failed.is_some() || j.stop.load(Relaxed) { return }
                     let Some(a) = read(l) else { return };

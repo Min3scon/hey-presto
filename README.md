@@ -65,9 +65,11 @@ Measured on a Windows 10 desktop, from the moment you stop talking:
 |---|---|
 | "Open Chrome", "scroll down", volume | 0.3 s |
 | "Put on the newest video from MKBHD" | 1.4 s |
-| "Draw a house" (Claude) | first line after 1.4 s, finished in about 4 s |
+| "Draw a house with a red roof and a yellow sun" (Claude) | first line after 1.4 s, finished in 5 s |
 | "How many people live in Japan?" (Claude) | 1.5 s |
 | "Close every tab except this one" (Claude) | 2 to 3.5 s |
+
+![The house it drew](assets/house.png)
 
 Claude's times depend on your connection and how busy it is.
 
