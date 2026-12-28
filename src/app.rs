@@ -3,7 +3,7 @@ use crate::{tube::{self, Channel},
     act::{Action, Doer, Next, Page, View, asked_for, enters, grave, said_send, read},
     brain::{self, Account, Brain, everyone},
     ears::{self, Heard},
-    instant, os,
+    instant, names, os,
     ui::{Hit, Mode, Painted, Row, Ui, paint_all},
 };
 use anyhow::Result;
@@ -78,6 +78,8 @@ pub struct App {
     view: Mutex<Option<(Instant, Arc<View>)>>,
     /// The words inside pictures on that screen, read only when somebody might be pointing at them.
     text: Mutex<Option<(Instant, Vec<Vec<(String, [i32; 4])>>)>>,
+    /// The names on that screen, for the ears to expect. Nothing else is ever locked while this is.
+    names: Mutex<Arc<Vec<String>>>,
     mic: Mutex<Option<Sender<()>>>,
     turn: AtomicU64,
     /// Counts the times it was switched on, so what an earlier time started knows to end.
@@ -115,10 +117,11 @@ impl App {
         let (tx, rx) = channel();
         let ui = Ui { on: false, loading: false, mode: Mode::Idle, text: String::new(), note: String::new(), level: 0.0, panel: false, rows: vec![], size: cfg.size, name_only: cfg.name_only, mic: cfg.mic.clone() };
         let long_ago = Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now);
-        let a = Arc::new(Self { cfg: Mutex::new(cfg), ui: Mutex::new(ui), brain: Mutex::new(brain), jobs: tx, now: Mutex::new(None), next: Mutex::default(), asking: Mutex::new(None), last: Mutex::new(long_ago), hold: Mutex::new(long_ago), known: Mutex::default(), view: Mutex::new(None), text: Mutex::new(None), mic: Mutex::new(None), turn: AtomicU64::new(0), ons: AtomicU64::new(0), looking: Mutex::new(()), went: Mutex::new(None), pages: Mutex::default(), channels: Mutex::default(), given: Mutex::default(), log: log_file(talk), ignored: AtomicBool::new(false), talk, dry: talk && std::env::var_os("PRESTO_DRY").is_some() });
+        let a = Arc::new(Self { cfg: Mutex::new(cfg), ui: Mutex::new(ui), brain: Mutex::new(brain), jobs: tx, now: Mutex::new(None), next: Mutex::default(), asking: Mutex::new(None), last: Mutex::new(long_ago), hold: Mutex::new(long_ago), known: Mutex::default(), view: Mutex::new(None), text: Mutex::new(None), names: Mutex::default(), mic: Mutex::new(None), turn: AtomicU64::new(0), ons: AtomicU64::new(0), looking: Mutex::new(()), went: Mutex::new(None), pages: Mutex::default(), channels: Mutex::default(), given: Mutex::default(), log: log_file(talk), ignored: AtomicBool::new(false), talk, dry: talk && std::env::var_os("PRESTO_DRY").is_some() });
         let b = a.clone();
         thread::Builder::new().name("hands".into()).spawn(move || b.work(rx))?;
-        thread::spawn(os::load_apps);
+        let c = a.clone();
+        thread::spawn(move || { os::load_apps(); c.learn() });
         Ok(a)
     }
 
@@ -266,8 +269,23 @@ impl App {
             if all.len() > 60 { all.pop_front(); }
         }
         *self.view.lock().unwrap() = Some((t, Arc::new(v)));
+        self.learn();
         t.elapsed()
     }
+
+    /// Works out which names to expect from the last look at the screen.
+    fn learn(&self) {
+        let v = self.view.lock().unwrap().clone();
+        let seen = v.iter().flat_map(|v| {
+            let s = &v.1.screen;
+            s.windows.iter().map(|w| w.title.as_str()).chain(s.elements.iter().filter(|e| matches!(e.kind, "link" | "tab" | "item" | "button")).map(|e| e.name.as_str()))
+        });
+        let new = Arc::new(names::collect(seen, &os::app_names()));
+        *self.names.lock().unwrap() = new;
+    }
+
+    /// The names to expect in what's said next.
+    pub fn expect(&self) -> Arc<Vec<String>> { self.names.lock().unwrap().clone() }
 
     /// What's on screen, unless it has probably changed since it was seen.
     fn seen(&self) -> Option<(Instant, Arc<View>)> {
@@ -435,8 +453,8 @@ impl App {
         thread::spawn(move || {
             if let Ok(b) = me.brain.try_lock() { b.warm_up() }
             let mic = me.cfg.lock().unwrap().mic.clone();
-            let (a, b, c) = (me.clone(), me.clone(), me.clone());
-            let r = ears::listen(&model_dir(), &mic, move |t| a.quick(t), move |h| b.heard(h), move |e| { c.off(); c.say(Mode::Problem, &format!("The microphone stopped: {e}"), "") });
+            let (a, b, c, d) = (me.clone(), me.clone(), me.clone(), me.clone());
+            let r = ears::listen(&model_dir(), &mic, move || d.expect(), move |t| a.quick(t), move |h| b.heard(h), move |e| { c.off(); c.say(Mode::Problem, &format!("The microphone stopped: {e}"), "") });
             match r {
                 Ok(_listening) => { me.show(|u| u.loading = false); me.watch(on);
                     let mut first = true;

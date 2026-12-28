@@ -5,6 +5,7 @@ mod brain;
 mod ears;
 mod instant;
 mod marks;
+mod names;
 mod os;
 mod tube;
 mod ui;
@@ -24,26 +25,28 @@ fn main() -> anyhow::Result<()> {
             p.warm();
             let wav = a[1].clone();
             show(&p, move |p| {
-                let (q, h) = (p.clone(), p.clone());
-                if let Err(e) = ears::replay(wav.as_ref(), &app::model_dir(), move |t| q.quick(t), move |x| h.heard(x)) { println!("{e}") }
+                let (n, q, h) = (p.clone(), p.clone(), p.clone());
+                if let Err(e) = ears::replay(wav.as_ref(), &app::model_dir(), move || n.expect(), move |t| q.quick(t), move |x| h.heard(x)) { println!("{e}") }
                 p.wait();
             })?;
         }
         // Listens to the microphone for a few seconds and prints what it hears.
         Some("hear") if a.len() == 1 => {
             println!("{:?}", ears::microphones());
-            let _on = ears::listen(&app::model_dir(), "", |t| instant::parse(t).is_some(), |x| if let ears::Heard::Final(t, _) = x { println!("heard: {t}") }, |e| println!("{e}"))?;
+            let names = names_for_test();
+            let _on = ears::listen(&app::model_dir(), "", move || names.clone(), |t| instant::parse(t).is_some(), |x| if let ears::Heard::Final(t, _) = x { println!("heard: {t}") }, |e| println!("{e}"))?;
             println!("listening");
             std::thread::sleep(std::time::Duration::from_secs(9));
         }
         // Only prints what it hears, and does nothing about it.
-        Some("hear") => std::thread::scope(|s| for (_, f) in a[1..].iter().enumerate().inspect(|x| if x.0 == 0 { os::load_apps() }) {
+        Some("hear") => { let names = names_for_test(); std::thread::scope(|s| for f in &a[1..] {
+            let names = names.clone();
             s.spawn(move || {
                 let name = f.clone();
-                let r = ears::replay(f.as_ref(), &app::model_dir(), |t| instant::parse(t).is_some(), move |x| if let ears::Heard::Final(t, at) = x { println!("{:>4} ms  {}  {t}  (for us: {})", at.elapsed().as_millis(), name.rsplit(['/', '\\']).next().unwrap_or(""), instant::for_us(&t, false)) });
+                let r = ears::replay(f.as_ref(), &app::model_dir(), move || names.clone(), |t| instant::parse(t).is_some(), move |x| if let ears::Heard::Final(t, at) = x { println!("{:>4} ms  {}  {t}  (for us: {})", at.elapsed().as_millis(), name.rsplit(['/', '\\']).next().unwrap_or(""), instant::for_us(&t, false)) });
                 if let Err(e) = r { println!("{e}") }
             });
-        }),
+        }) }
         // Shows what each line of a file would be taken for, without doing any of it.
         Some("sort") => {
             os::load_apps();
@@ -90,6 +93,13 @@ fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Stands in for the screen: the lines of the file PRESTO_NAMES points to, and the installed apps.
+fn names_for_test() -> std::sync::Arc<Vec<String>> {
+    os::load_apps();
+    let screen = std::env::var_os("PRESTO_NAMES").and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+    std::sync::Arc::new(names::collect(screen.lines(), &os::app_names()))
 }
 
 fn window(p: &std::sync::Arc<app::App>) -> anyhow::Result<()> {
