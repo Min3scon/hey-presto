@@ -1,6 +1,6 @@
 //! Joins it together: words come in, get sorted, and turn into actions.
 use crate::{tube::{self, Channel}, 
-    act::{Action, Doer, Next, Page, View, asked_for, enters, grave, said_send, read},
+    act::{Action, Doer, Next, Page, View, agreed, asked_for, enters, grave, read, said_run, said_send},
     brain::{self, Account, Brain, everyone},
     ears::{self, Heard},
     instant, os,
@@ -279,7 +279,15 @@ impl App {
         }
     }
 
-    fn forget_rest(&self) { if let Ok(mut b) = self.brain.try_lock() { let a = self.cfg.lock().unwrap().accounts.clone(); b.set(vec![]); b.set(a) } self.known.lock().unwrap().clear() }
+    /// Setting the accounts waits for Claude if it's just starting, so it isn't done on the bar's own thread.
+    fn forget_rest(self: &Arc<Self>) {
+        self.known.lock().unwrap().clear();
+        let me = self.clone();
+        thread::spawn(move || {
+            if let Ok(mut b) = me.brain.try_lock() { let a = me.cfg.lock().unwrap().accounts.clone(); b.set(vec![]); b.set(a) }
+            me.rows();
+        });
+    }
 
     fn change(self: &Arc<Self>, f: impl FnOnce(&mut Config)) {
         let c = { let mut c = self.cfg.lock().unwrap(); f(&mut c); c.save(); c.clone() };
@@ -642,7 +650,7 @@ impl App {
         if j.plan.is_empty() { return true }
         j.acted.store(true, Relaxed);
         let v = j.view.clone().unwrap_or_else(|| Arc::new(View::blank()));
-        let mut d = Doer { view: &v, stop: &j.stop, point: &os::point, allowed: true, canvas: None, pen: String::new(), tools: None, playing: String::new(), home: None, loading: false };
+        let mut d = Doer { view: &v, stop: &j.stop, point: &os::point, allowed: true, run: true, canvas: None, pen: String::new(), tools: None, playing: String::new(), home: None, loading: false };
         let mut end = String::new();
         let page = |a: &Action| matches!(a, Action::Url { .. } | Action::Play { .. });
         for (i, a) in j.plan.iter().enumerate() {
@@ -683,7 +691,8 @@ impl App {
         let mut ask = format!("{}\n{before}USER SAID: {wish}{already}", view.describe(picture, if sees { &wish } else { "" }));
         let sure = j.yes || !j.plan.is_empty() || instant::for_us(&j.text, false);
         // Only words plainly said to Presto can give permission for something that can't be undone.
-        let mut own = if sure { wish.clone() } else { String::new() };
+        // The words of a yes repeat the question, so they'd allow it again and again.
+        let mut own = if sure && !j.yes { wish.clone() } else { String::new() };
         // A yes is for the one step that was asked about.
         let mut yes = j.yes;
         let mut began = j.ended;
@@ -714,7 +723,7 @@ impl App {
             let (mut buf, mut end, mut failed) = (String::new(), None::<Next>, None::<String>);
             let r = {
                 let mut brain = self.brain.lock().unwrap();
-                let mut d = Doer { view: &view, stop: &j.stop, point: &os::point, allowed: yes, canvas: None, pen: String::new(), tools: None, playing: String::new(), home: home.take(), loading: opened };
+                let mut d = Doer { view: &view, stop: &j.stop, point: &os::point, allowed: yes, run: yes || said_run(&own), canvas: None, pen: String::new(), tools: None, playing: String::new(), home: home.take(), loading: opened };
                 let mut line = |l: &str| {
                     if end.is_some() || failed.is_some() || j.stop.load(Relaxed) { return }
                     let Some(a) = read(l) else { if !l.trim().is_empty() { self.note(|| format!("not an action: {}", l.trim())) } return };
@@ -734,7 +743,7 @@ impl App {
                         self.say(Mode::Working, &label(&a, name.as_deref(), false), "");
                         last = label(&a, name.as_deref(), true);
                     }
-                    d.allowed = yes || match name.as_deref() { Some(n) => asked_for(&own, n), None => matches!(a, Action::Type { .. } | Action::Key { .. }) && said_send(&own) };
+                    d.allowed = yes && name.as_deref().is_none_or(|n| agreed(&j.text, n)) || match name.as_deref() { Some(n) => asked_for(&own, n), None => matches!(a, Action::Type { .. } | Action::Key { .. }) && said_send(&own) };
                     if name.as_deref().is_some_and(grave) || matches!(a, Action::Type { enter: true, .. } | Action::Click { x: Some(_), .. }) || matches!(&a, Action::Key { keys } if enters(keys)) { yes = false }
                     match if self.dry && !matches!(a, Action::Done { .. } | Action::Ask { .. } | Action::Ignore | Action::Look) { Ok(Next::Go) } else { d.run(&a) } {
                         Ok(Next::Go) => {}

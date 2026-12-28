@@ -31,7 +31,9 @@ install_name_tool -add_rpath @loader_path "$in/Frameworks/$engine"
 
 model=sherpa-onnx-nemo-parakeet_tdt_transducer_110m-en-36000-int8
 [ -d "target/$model" ] || curl -fsSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$model.tar.bz2" | tar xj -C target
-cp "target/$model"/{encoder.int8.onnx,decoder.int8.onnx,joiner.int8.onnx,tokens.txt} "$in/Resources/speech/"
+vad=silero_vad_v5.onnx
+[ -f "target/$vad" ] || curl -fsSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$vad" -o "target/$vad"
+cp "target/$model"/{encoder.int8.onnx,decoder.int8.onnx,joiner.int8.onnx,tokens.txt} "target/$vad" "$in/Resources/speech/"
 cp LICENSE CREDITS.md "$in/Resources/"
 
 mkdir -p target/icon.iconset

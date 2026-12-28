@@ -147,12 +147,13 @@ impl View {
     pub fn pages(&self) -> Vec<Page> {
         let e = &self.screen.elements;
         let has = |s: &str, l: &[&str]| { let s = s.to_lowercase(); l.iter().any(|p| s.contains(p)) };
-        const PRIVATE: &[&str] = &["incognito", "inprivate", "private browsing"];
+        const PRIVATE: &[&str] = &["incognito", "inprivate", "private browsing", "(private", "private window"];
         if e.iter().any(|e| matches!(e.kind, "button" | "combo") && has(&e.name, PRIVATE)) { return vec![] }
         e.iter().filter(|e| e.kind == "edit" && has(&e.name, &["address and search", "enter address", "address field"])).filter_map(|b| {
             let w = self.screen.windows.iter().find(|w| crate::instant::browser(&w.app) && holds(w.rect, middle(b.rect)))?;
             let v = b.value.trim();
-            if has(&w.title, PRIVATE) || v.len() > 300 || has(v, &["token", "code=", "key=", "oauth", "password", "session"]) { return None }
+            if has(&w.title, PRIVATE) || v.len() > 2000 { return None }
+            let v = &safe(v).filter(|v| v.len() <= 300)?;
             // Half an address, or a search being typed, isn't a page.
             if v.contains(' ') || !v.trim_start_matches("https://").trim_start_matches("http://").split('/').next()?.contains('.') { return None }
             let t = w.title.rsplit_once(" - ").map_or(w.title.as_str(), |t| t.0);
@@ -210,6 +211,17 @@ impl View {
     }
 }
 
+/// An address that's safe to remember: None if it could let somebody into an account, and without any long keys after its question mark.
+fn safe(url: &str) -> Option<String> {
+    let u = url.to_lowercase();
+    if ["token", "code=", "key=", "auth=", "oauth", "/auth/", "/auth?", "password", "session", "sig=", "signature", "ticket=", "secret=", "jwt", "otp=", "/reset", "/verify", "/confirm", "/invite", "/magic", "signin", "login", "logon", "unsubscribe"].iter().any(|w| u.contains(w)) { return None }
+    let Some((page, q)) = url.split_once('?') else { return Some(url.into()) };
+    // A YouTube playlist is the one long mix of letters and numbers that's worth keeping.
+    let key = |p: &&str| p.split_once('=').is_some_and(|(k, v)| k != "list" && v.len() >= 24 && !v.contains(['+', '%']) && v.contains(|c: char| c.is_ascii_digit()) && v.contains(|c: char| c.is_ascii_alphabetic()));
+    let q: Vec<&str> = q.split('&').filter(|p| !key(p)).collect();
+    Some(if q.is_empty() { page.into() } else { format!("{page}?{}", q.join("&")) })
+}
+
 /// A web page that has been on screen. Kept in memory only.
 #[derive(Clone)]
 pub struct Page { pub title: String, pub url: String, pub also: String }
@@ -224,6 +236,8 @@ pub struct Doer<'a> {
     pub point: &'a dyn Fn(Pt),
     /// The user has said yes to the risky step, or asked for it in plain words.
     pub allowed: bool,
+    /// May a command be run in a terminal?
+    pub run: bool,
     pub canvas: Option<[i32; 4]>,
     /// The colour the pen has now, and where the fill tool and the brush are.
     pub pen: String,
@@ -293,6 +307,9 @@ fn named(want: &str, all: Vec<Element>) -> Option<Element> {
     all.into_iter().filter_map(|e| Some((fit(want, &e.name)?, e))).min_by_key(|x| x.0).map(|x| x.1)
 }
 
+/// Does a yes to this question cover pressing this? A yes to "Send it?" doesn't cover "Delete".
+pub fn agreed(question: &str, name: &str) -> bool { !grave(name) || plain(question).contains(&plain(name)) }
+
 /// Did the user's own words ask for this kind of step?
 pub fn asked_for(said: &str, name: &str) -> bool {
     let said = said.to_lowercase();
@@ -307,6 +324,30 @@ pub fn enters(keys: &str) -> bool { keys.to_lowercase().split_whitespace().any(|
 fn messaging(title: &str, app: &str) -> bool {
     let t = format!("{} {}", title, app).to_lowercase();
     ["whatsapp", "discord", "messenger", "telegram", "slack", "teams", "signal", "imessage", "messages", "instagram", "gmail", "outlook", "snapchat"].iter().any(|n| t.split(|c: char| !c.is_alphanumeric()).any(|w| w == *n))
+}
+
+/// Is this a box whose words go out to other people?
+fn sends(name: &str) -> bool {
+    let n = name.to_lowercase();
+    // Talking to an AI isn't telling anybody.
+    if ["search", "chatgpt", "claude", "gemini", "copilot", "grok", "prompt"].iter().any(|w| n.contains(w)) { return false }
+    ["what's happening", "what's on your mind"].iter().any(|w| n.contains(w)) || n.split(|c: char| !c.is_alphanumeric()).any(|w| ["comment", "comments", "reply", "message", "post", "tweet"].contains(&w))
+}
+
+/// Somewhere that Enter runs what's been typed.
+fn terminal(app: &str) -> bool {
+    let a = app.to_lowercase();
+    ["windowsterminal", "cmd", "powershell", "pwsh", "conhost", "openconsole", "wsl", "ubuntu", "mintty", "terminal", "iterm", "iterm2", "warp", "ghostty", "kitty", "alacritty", "wezterm-gui"].iter().any(|t| a.trim_end_matches(".exe") == *t)
+}
+
+/// Does this shortcut open the Run box, or the menu with a terminal in it?
+fn runs(keys: &str) -> bool {
+    keys.to_lowercase().split_whitespace().any(|c| { let k: Vec<&str> = c.split('+').collect(); k.iter().any(|k| matches!(*k, "win" | "super" | "meta")) && k.iter().any(|k| matches!(*k, "r" | "x")) })
+}
+
+/// Did the user plainly say to run something in a terminal?
+pub fn said_run(said: &str) -> bool {
+    said.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| ["run", "terminal", "command", "powershell", "install", "execute"].contains(&w))
 }
 
 /// Did the user plainly say to send something?
@@ -394,11 +435,13 @@ impl Doer<'_> {
 
     /// Opens a page, in the tab this job has just made if it's the same site.
     fn go(&mut self, url: &str) -> Result<()> {
+        if self.stopped() { bail!("Stopped") } // looking up a video can take a while
         let was = self.view.screen.elements.iter().find(|e| e.kind == "document").and_then(|e| os::address(&e.handle));
         *LEFT.lock().unwrap() = (was.map(|w| w.0).unwrap_or_default(), crate::instant::host(url).into());
-        if self.home.take().is_some_and(|h| crate::instant::host(url).ends_with(&h)) && os::windows().iter().any(|w| w.front && crate::instant::browser(&w.app)) {
+        if let Some(h) = self.home.take().filter(|h| crate::instant::host(url).ends_with(h)) && os::windows().iter().any(|w| w.front && crate::instant::browser(&w.app)) {
             let bar = os::look().elements.into_iter().find(|e| e.kind == "edit" && ["address and search", "enter address", "address field"].iter().any(|n| e.name.to_lowercase().contains(n)));
-            if bar.is_some_and(|b| os::focus_element(&b.handle)) {
+            // Until the new tab is up, that's still the address of a page of theirs.
+            if bar.is_some_and(|b| b.value.contains(&h) && os::focus_element(&b.handle)) {
                 os::keys(&format!("{}+a", os::MOD))?;
                 os::type_text(url);
                 return os::keys("delete enter") // delete, or the browser may finish the address its own way
@@ -418,8 +461,16 @@ impl Doer<'_> {
         // In a chat or an email, Enter can send something that can't be taken back.
         let enter = match a { Action::Type { enter, .. } => *enter, Action::Key { keys } => enters(keys), _ => false };
         let chat = (enter || matches!(a, Action::Type { text, .. } if text.contains('\n'))) && os::windows().iter().any(|w| w.front && messaging(&w.title, &w.app));
-        if chat && enter && !self.allowed {
-            if let Action::Type { text, id, .. } = a { self.run(&Action::Type { text: text.clone(), id: id.clone(), enter: false })?; }
+        // A page could talk the AI into running something, so a terminal needs the user's own word.
+        let lines = enter || matches!(a, Action::Type { text, .. } if text.contains('\n'));
+        if lines && !self.run && os::windows().iter().any(|w| w.front && terminal(&w.app)) {
+            if let Action::Type { text, id, .. } = a && !text.contains('\n') { self.act(&Action::Type { text: text.clone(), id: id.clone(), enter: false })?; }
+            return Ok(Next::Ask("Run that command?".into()));
+        }
+        // Comments and posts go out with Enter on other sites too, so there it depends on the box.
+        let posts = || match a { Action::Type { id: Some(i), .. } => self.view.find(i).is_ok_and(|e| sends(&e.name)), _ => sends(&os::focused_name()) };
+        if enter && !self.allowed && (chat || posts()) {
+            if let Action::Type { text, id, .. } = a { self.act(&Action::Type { text: text.clone(), id: id.clone(), enter: false })?; }
             return Ok(Next::Ask("Send it?".into()));
         }
         match a {
@@ -481,7 +532,7 @@ impl Doer<'_> {
             }
             Action::Key { keys } => {
                 // The Run box and similar would let text on a web page turn into a program.
-                if matches!(keys.to_lowercase().as_str(), "win+r" | "win+x") { bail!("That shortcut is blocked") }
+                if runs(keys) { bail!("That shortcut is blocked") }
                 os::keys(keys)?
             }
             Action::Draw { line, color, fill } => {
@@ -527,6 +578,7 @@ impl Doer<'_> {
             Action::Close { id: Some(id), .. } => {
                 let e = self.view.find(id)?;
                 (self.point)([(e.rect[0] + e.rect[2]) / 2, (e.rect[1] + e.rect[3]) / 2]);
+                if !self.allowed && careful(e) { return Ok(Next::Ask(format!("Press \"{}\"?", e.name))) }
                 if e.kind == "tab" { os::close_tab(&e.handle)? } else if !os::press(&e.handle) { os::click([(e.rect[0] + e.rect[2]) / 2, (e.rect[1] + e.rect[3]) / 2], 1, false) }
             }
             Action::Close { window, .. } => os::close_window(window.as_deref())?,
@@ -586,6 +638,31 @@ mod tests {
         assert!(matches!(read(r#"{"do":"mark","text":"hello","at":[100,200,500,300]}"#), Some(Action::Mark { .. })));
         assert!(matches!(read(r#"{"do":"unmark"}"#), Some(Action::Unmark)));
         assert!(read("hint: it is already open").is_none() && read("} {").is_none() && read(r#"{"do":"format disk"}"#).is_none());
+    }
+
+    #[test]
+    fn asks_before_enter_sends_or_runs_something() {
+        for n in ["Add a comment…", "Write a reply", "What's on your mind, Sam?", "Post text", "Message #general"] { assert!(sends(n), "{n}") }
+        for n in ["Search messages", "Enter your postcode", "Message ChatGPT", "Address and search bar", "Title", ""] { assert!(!sends(n), "{n}") }
+        for a in ["WindowsTerminal", "cmd.exe", "powershell", "Terminal", "iTerm2"] { assert!(terminal(a), "{a}") }
+        for a in ["chrome", "notepad", "Commander"] { assert!(!terminal(a), "{a}") }
+        for k in ["win+r", "Super+R", "esc win+x", "meta+r"] { assert!(runs(k), "{k}") }
+        for k in ["ctrl+r", "win+d", "r", "win+shift+s", "enter"] { assert!(!runs(k), "{k}") }
+        assert!(said_run("run npm start in the terminal") && !said_run("show me the running shoes"));
+    }
+
+    #[test]
+    fn a_yes_covers_only_what_was_asked() {
+        assert!(agreed("Yes to \"Press \"Delete file\"?\". Carry on.", "Delete file") && agreed("Yes to \"Send it?\". Carry on.", "Next"));
+        assert!(!agreed("Yes to \"Send it?\". Carry on.", "Delete") && !agreed("Yes to \"Press \"Send\"?\". Carry on.", "Send payment"));
+    }
+
+    #[test]
+    fn remembers_no_address_that_opens_an_account() {
+        for u in ["https://a.com/reset/Ab12", "https://a.com/x?auth=1", "https://a.com/login?next=/", "https://a.com/f?sig=9f", "https://a.com/?ticket=1"] { assert_eq!(safe(u), None, "{u}") }
+        for u in ["https://www.youtube.com/watch?v=GoPu6nkS-Qs&list=PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf", "https://a.com/author/sam", "https://www.ticketmaster.co.uk/event", "https://a.com/find?q=a+very+long+search+with+42+words"] { assert_eq!(safe(u).as_deref(), Some(u)) }
+        assert_eq!(safe("https://www.google.com/search?q=cats&ei=AbC123dEf456GhI789jKl0mN").as_deref(), Some("https://www.google.com/search?q=cats"));
+        assert_eq!(safe("https://a.com/x?s=AbC123dEf456GhI789jKl0mN").as_deref(), Some("https://a.com/x"));
     }
 
     #[test]
