@@ -486,6 +486,13 @@ pub fn marks(s: &str) -> Option<(&'static str, &str)> {
     (!what.is_empty()).then_some((shape, what))
 }
 
+/// Asks to be shown something on the screen, or for something to be drawn on it, and not for a thing to be done.
+pub fn shown(said: &str) -> bool {
+    const HOW: [&str; 22] = [" draw ", " circle ", " underline ", " highlight ", " arrow ", " point ", " mark ", " on my screen ", " on the screen ", " where is ", " where's ", " where are ", " where do ", " where can ", " how do ", " how can ", " how to ", " teach ", " explain ", " show me how ", " show me where ", " show me which "];
+    let s = format!(" {} ", clean(said).1);
+    marks(s.trim()).is_some() || HOW.iter().any(|w| s.contains(w))
+}
+
 /// Asks for the drawings on the screen to go. Only means that while there are some.
 fn wipes(s: &str) -> bool {
     let verb = ["clear", "remove", "erase", "wipe", "delete", "hide", "get rid of", "rub", "take away"].iter().find_map(|v| s.strip_prefix(v));

@@ -1,5 +1,5 @@
 //! Talks to whichever AI account is working, and moves to the next one when a limit is reached.
-use crate::os;
+use crate::{instant, marks, os};
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -252,6 +252,13 @@ fn system() -> String {
     format!("{PROMPT}{}\nThe user's region is {}, so use that country's sites.", if cfg!(target_os = "macos") { mac } else { "\nThis is a Windows PC. To draw, open Paint first." }, os::region())
 }
 
+/// What a web service is told. Free models mark things on the screen whatever was asked, so they only hear about marking when it's wanted.
+fn told(said: &str) -> String {
+    let all = system() + "\n" + EXTRA;
+    if instant::shown(said) || marks::any() { return all }
+    all.lines().filter(|l| !l.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "mark" | "unmark"))).collect::<Vec<_>>().join("\n")
+}
+
 pub fn base64(b: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut s = String::with_capacity(b.len().div_ceil(3) * 4);
@@ -346,7 +353,7 @@ fn client() -> &'static ureq::Agent {
 
 /// Any service that speaks the common chat format: Cloudflare, OpenRouter, DeepSeek, or a model on this computer.
 fn web(a: &Account, past: &[(String, String)], ask: &str, pictures: &[Vec<u8>], stop: &AtomicBool, say: &mut dyn FnMut(&str)) -> Result<()> {
-    let mut messages = vec![json!({"role":"system","content":system() + "\n" + EXTRA})];
+    let mut messages = vec![json!({"role":"system","content":told(said(ask))})];
     for (u, r) in past { messages.push(json!({"role":"user","content":u})); messages.push(json!({"role":"assistant","content":r})) }
     messages.push(if pictures.is_empty() { json!({"role":"user","content":ask}) } else {
         let mut c = vec![json!({"type":"text","text":ask})];
@@ -602,6 +609,17 @@ fn plugins() -> Vec<String> {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn only_hears_about_marking_when_it_is_wanted() {
+        for s in ["circle the cheapest one", "where do I click to change the font", "write hello on my screen", "how do I print this"] { let t = told(s); assert!(t.contains(r#"{"do":"mark""#) && t.contains(r#"{"do":"unmark""#), "{s}") }
+        for s in ["which is the cheapest", "write an email to sam", "how much is it", "open the one about the lighthouse"] {
+            let t = told(s);
+            assert!(!t.contains("mark\"") && !t.contains("with mark"), "{s}");
+            // Nothing else goes missing with it.
+            assert_eq!(system().lines().count() + EXTRA.lines().count() - t.lines().count(), 5, "{s}");
+        }
+    }
 
     fn reply(status: &str, body: &str) -> String { format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}", body.len()) }
 

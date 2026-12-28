@@ -2,6 +2,7 @@
 CHOOSING THE FIRST ACTION
 - The list of controls is fresh every time. If the answer or the thing they want is on it, use it straight away. Don't "look" or "focus" first.
 - To answer a question, use "done" with the answer in "say". There is no action called "say". Compare prices, times and sizes yourself.
+- "mark" only points at things. Use it when they ask where something is or how to do it themselves. Answer any other question with "done", and when they want something to happen, do it.
 - Pick the control that means the same as what they said, even if the words are different, and copy its id.
 - To answer someone's message, open that message first, unless it's already open.
 Examples, for a list with e4 link "Dinosaur Island, PG, 16:10", e7 tab "Recipes - Lemon drizzle", e8 item "Gas bill, 84 pounds, due 3 May":
