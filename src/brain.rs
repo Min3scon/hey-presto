@@ -328,11 +328,11 @@ fn once(a: &Account, dir: &Path, ask: &str, pictures: &[Vec<u8>], stop: &AtomicB
     Ok(())
 }
 
-/// Web requests through the system's own security, waiting at most this many seconds for an answer to begin.
+/// Web requests through the system's own security, waiting at most this many seconds for an answer to begin or go on.
 pub fn web_client(secs: u64) -> ureq::Agent {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-    // A lost connection says nothing, so the whole answer has a limit too. Cloudflare closes a quiet connection after 400 seconds.
-    ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(6))).timeout_recv_response(Some(Duration::from_secs(secs))).timeout_recv_body(Some(Duration::from_secs(secs * 4)))
+    // A lost connection says nothing, so each wait for more of an answer has the same limit. Cloudflare closes a quiet connection after 400 seconds.
+    ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(6))).timeout_recv_response(Some(Duration::from_secs(secs))).timeout_per_read(Some(Duration::from_secs(secs)))
         .max_idle_age(Duration::from_secs(300)).http_status_as_error(false)
         .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build()).build().into()
 }
@@ -634,8 +634,8 @@ mod tests {
         at
     }
 
-    /// One that gives the same reply to every request.
-    fn fake(status: &'static str, body: &'static str) -> String { serve(move |_, _| (reply(status, body), true)) }
+    /// One that gives the same reply to every request, and hangs up. The shared client only keeps ten connections for all the tests.
+    fn fake(status: &'static str, body: &'static str) -> String { serve(move |_, _| (reply(status, body).replacen("\r\n", "\r\nConnection: close\r\n", 1), false)) }
 
     fn run(b: &mut Brain) -> (Result<()>, String) {
         let mut got = String::new();
