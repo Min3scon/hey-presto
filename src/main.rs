@@ -15,8 +15,8 @@ fn main() -> anyhow::Result<()> {
         // Testing from a terminal: say it, play a recording of it, or show what Presto sees.
         Some("do") => {
             let p = app::App::new(true)?;
-            let text = a[1..].join(" ");
-            show(&p, move |p| p.run_once(&text))?;
+            // Each one is a request. A number waits that many seconds.
+            show(&p, move |p| for t in &a[1..] { match t.parse() { Ok(s) => std::thread::sleep(std::time::Duration::from_secs(s)), _ => p.run_once(t) } })?;
         }
         Some("play") => {
             let p = app::App::new(true)?;
