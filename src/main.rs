@@ -5,6 +5,7 @@ mod brain;
 mod ears;
 mod instant;
 mod os;
+mod pack;
 mod tube;
 mod ui;
 
@@ -43,6 +44,12 @@ fn main() -> anyhow::Result<()> {
                 if let Err(e) = r { println!("{e}") }
             });
         }),
+        // Used by the packaging scripts: pack FOLDER_WITH_THE_MODEL FOLDER_TO_MAKE.
+        Some("pack") => match &a[1..] {
+            [from, to] => pack::model(from.as_ref(), to.as_ref())?,
+            [from, to, part] => pack::part(from.as_ref(), to.as_ref(), part)?,
+            _ => anyhow::bail!("pack FROM TO"),
+        },
         // Shows what each line of a file would be taken for, without doing any of it.
         Some("sort") => {
             os::load_apps();
