@@ -284,11 +284,11 @@ impl App {
 
     fn do_plan(self: &Arc<Self>, j: &Job) {
         let v = View { screen: os::Screen { area: [0, 0, 1280, 720], windows: vec![], elements: vec![] }, scale: 1.0 };
-        let mut d = Doer { view: &v, stop: &j.stop, point: &os::point, allowed: true, canvas: None };
+        let mut d = Doer { view: &v, stop: &j.stop, point: &os::point, allowed: true, canvas: None, playing: String::new() };
         let mut end = String::new();
         for a in j.plan.as_ref().unwrap() {
             self.say(Mode::Working, &label(a, None, false), "");
-            match d.run(a) { Ok(Next::Done(s)) => end = s, Ok(_) => end = label(a, None, true), Err(e) => return self.say(Mode::Problem, &e.to_string(), "") }
+            match d.run(a) { Ok(Next::Done(s)) => end = s, Ok(_) => end = if d.playing.is_empty() { label(a, None, true) } else { std::mem::take(&mut d.playing) }, Err(e) => return self.say(Mode::Problem, &e.to_string(), "") }
         }
         self.say(Mode::Done, &end, &seconds(j.ended.elapsed()));
     }
@@ -301,18 +301,29 @@ impl App {
         let mut picture = [" this ", " that ", " here ", " see ", " screen ", " picture ", " image ", " looking at "].iter().any(|w| low.contains(w)) || view.screen.elements.len() < 4;
         let mut ask = format!("{}\nUSER SAID: {}", view.describe(), instant::clean(&j.text).1);
         let (mut problems, mut first, mut did, mut opened) = (0, None::<Duration>, 0, false);
+        // Every drawing starts by opening Paint, so do that while the AI is still thinking.
+        let words = instant::clean(&j.text).1;
+        if cfg!(windows) && ["draw ", "sketch "].iter().any(|w| words.starts_with(w)) && words.split(' ').count() < 9
+            && !words.split(' ').any(|w| matches!(w, "it" | "that" | "this" | "next" | "above" | "below" | "beside" | "another" | "in" | "on" | "around" | "over" | "under")) {
+            ask += "\n(A blank page in Paint is open, in front and ready. Start drawing.)";
+            let (me, j) = (self.clone(), j.clone());
+            thread::spawn(move || {
+                while !j.settled.load(Relaxed) && !j.stop.load(Relaxed) { thread::sleep(Duration::from_millis(5)) }
+                if !j.stop.load(Relaxed) && os::blank_page().is_ok() && me.talk { println!("{:>6} ms  Paint is up", j.ended.elapsed().as_millis()) }
+            });
+        }
         for round in 0..10 {
             let shot = if picture { view.picture() } else { None };
             let (mut buf, mut end, mut failed) = (String::new(), None::<Next>, None::<String>);
             let r = {
                 let mut brain = self.brain.lock().unwrap();
-                let mut d = Doer { view: &view, stop: &j.stop, point: &os::point, allowed: j.yes, canvas: None };
+                let mut d = Doer { view: &view, stop: &j.stop, point: &os::point, allowed: j.yes, canvas: None, playing: String::new() };
                 let mut line = |l: &str| {
                     if end.is_some() || failed.is_some() || j.stop.load(Relaxed) { return }
                     let Some(a) = read(l) else { return };
                     while !j.settled.load(Relaxed) && !j.stop.load(Relaxed) { thread::sleep(Duration::from_millis(5)) }
                     if j.stop.load(Relaxed) { return }
-                    if self.talk { println!("{:>6} ms  {l}", j.ended.elapsed().as_millis()) }
+                    if self.talk { println!("{:>6} ms  {}", j.ended.elapsed().as_millis(), l.trim()) }
                     let name = match &a { Action::Click { id: Some(i), .. } | Action::Close { id: Some(i), .. } => view.screen.elements.iter().find(|e| e.id == *i).map(|e| e.name.clone()), _ => None };
                     if !matches!(a, Action::Look | Action::Done { .. } | Action::Ignore | Action::Ask { .. } | Action::Wait { .. }) {
                         first.get_or_insert_with(|| j.ended.elapsed());
@@ -321,12 +332,20 @@ impl App {
                         self.say(Mode::Working, &label(&a, name.as_deref(), false), "");
                     }
                     d.allowed = j.yes || name.as_deref().is_some_and(|n| asked_for(&j.text, n));
-                    match d.run(&a) { Ok(Next::Go) => {} Ok(n) => end = Some(n), Err(e) => failed = Some(e.to_string()) }
+                    match d.run(&a) {
+                        Ok(Next::Go) => {}
+                        // Say it's finished now; the AI's own sign-off can take another second.
+                        Ok(Next::Done(s)) => { self.say(Mode::Done, if s.is_empty() { "Done" } else { &s }, &seconds(first.filter(|_| did == 1).unwrap_or(j.ended.elapsed()))); end = Some(Next::Done(s)) }
+                        Ok(n) => end = Some(n),
+                        Err(e) => failed = Some(e.to_string()),
+                    }
                 };
                 if round == 0 { self.show(|u| { u.mode = Mode::Working; u.text = sentence(&instant::clean(&j.text).1); u.note.clear() }) }
                 let r = brain.ask(&ask, shot.as_deref(), &j.stop, &mut |t| {
                     buf.push_str(t);
                     while let Some(i) = buf.find('\n') { let l: String = buf.drain(..=i).collect(); line(&l) }
+                    // Act the moment an action is complete rather than waiting for the next line to begin.
+                    if buf.trim_end().ends_with('}') && read(&buf).is_some() { line(&std::mem::take(&mut buf)) }
                 });
                 line(&buf);
                 r
@@ -343,15 +362,14 @@ impl App {
             }
             match end {
                 Some(Next::Look) => {
-                    settle(&j.stop, opened);
+                    view = Arc::new(settle(&j.stop, opened));
                     opened = false;
-                    view = Arc::new(View::now());
                     picture = true;
                     ask = format!("The screen now:\n{}\nCarry on.", view.describe());
                 }
                 Some(Next::Ask(q)) => { *self.asking.lock().unwrap() = Some(q.clone()); return self.say(Mode::Ask, &q, "") }
                 Some(Next::Ignore) => return self.show(|u| u.mode = Mode::Idle),
-                Some(Next::Done(s)) => return self.say(Mode::Done, if s.is_empty() { "Done" } else { &s }, &seconds(first.filter(|_| did == 1).unwrap_or(j.ended.elapsed()))),
+                Some(Next::Done(_)) => return,
                 _ => return self.say(Mode::Done, "Done", &seconds(j.ended.elapsed())),
             }
         }
@@ -366,8 +384,8 @@ impl App {
         let v = View::now();
         *self.view.lock().unwrap() = Some((Instant::now(), Arc::new(v)));
         self.brain.lock().unwrap().warm_up();
-        thread::sleep(Duration::from_millis(200));
-        drop(self.brain.lock().unwrap());
+        thread::sleep(Duration::from_millis(100));
+        self.brain.lock().unwrap().wait_until_warm();
         let t = Instant::now();
         self.said(text, t);
         self.wait();
@@ -376,15 +394,18 @@ impl App {
 }
 
 /// Wait for the screen to stop changing before looking at it again.
-fn settle(stop: &AtomicBool, page: bool) {
-    let title = || os::windows().into_iter().find(|w| w.front).map(|w| w.title).unwrap_or_default();
+fn settle(stop: &AtomicBool, page: bool) -> View {
     let begun = Instant::now();
-    thread::sleep(Duration::from_millis(if page { 900 } else { 250 }));
-    let (mut last, mut same) = (title(), 0);
-    while same < 3 && begun.elapsed() < Duration::from_secs(4) && !stop.load(Relaxed) {
-        thread::sleep(Duration::from_millis(80));
-        let t = title();
-        if t == last && !t.is_empty() { same += 1 } else { same = 0; last = t }
+    thread::sleep(Duration::from_millis(if page { 500 } else { 200 }));
+    let mark = |v: &View| (v.screen.windows.iter().find(|w| w.front).map(|w| w.title.clone()), v.screen.elements.len() / 4);
+    let mut v = View::now();
+    loop {
+        let old = mark(&v);
+        if stop.load(Relaxed) || begun.elapsed() > Duration::from_secs(5) { return v }
+        thread::sleep(Duration::from_millis(120));
+        v = View::now();
+        // A page that has only drawn its frame has links nowhere yet.
+        if mark(&v) == old && (!page || v.screen.elements.iter().filter(|e| e.kind == "link").count() > 6 || begun.elapsed() > Duration::from_secs(3)) { return v }
     }
 }
 
@@ -403,6 +424,7 @@ fn label(a: &Action, name: Option<&str>, past: bool) -> String {
             let host = url.split('/').nth(2).unwrap_or("").trim_start_matches("www.");
             if url.contains("search") { format!("{} {}", p("Searching", "Searched"), if host.contains("youtube") { "YouTube" } else { "Google" }) } else { format!("{} {host}", p("Opening", "Opened")) }
         }
+        Action::Play { channel, search } => format!("{} {}", p("Finding", "Playing"), short(channel.as_deref().or(search.as_deref()).unwrap_or(""))),
         Action::Focus { window } => format!("{} {}", p("Switching to", "Switched to"), short(window)),
         Action::Click { .. } => format!("{} {}", p("Clicking", "Clicked"), name.map(short).unwrap_or_default()),
         Action::Type { .. } => p("Typing", "Typed it"),

@@ -101,7 +101,7 @@ fn work(audio: Receiver<Vec<f32>>, rate: i32, mut rec: Recogniser, quick: impl F
             if text != last && !text.is_empty() { last = text.clone(); out(Heard::Partial(text.clone())) }
             let quiet = gate.quiet as f32 * FRAME;
             let ended = || Instant::now() - Duration::from_secs_f32(quiet);
-            if gate.quiet == 17 && !text.is_empty() { out(Heard::Pause(text.clone(), ended())) }
+            if gate.quiet == 12 && !text.is_empty() { out(Heard::Pause(text.clone(), ended())) }
             // A complete command ends after a short pause. Anything else gets time for a breath.
             if quiet >= 0.7 || (quiet >= 0.26 && quick(&text)) {
                 let t = rec.finish(rate);

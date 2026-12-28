@@ -117,6 +117,7 @@ pub fn parse(said: &str) -> Option<Vec<Action>> {
             if !SITES.iter().any(|x| x.0 == s) && !q.is_empty() { return url(format!("{base}{}", encode(q))) }
         }
     }
+    if let Some(a) = video(s) { return Some(vec![a]) }
     if let Some(t) = s.strip_prefix("type ").filter(|t| !t.is_empty()) { return Some(vec![Action::Type { text: t.into(), enter: false, id: None }]) }
     // Apps and sites
     for p in ["open up ", "open ", "launch ", "start ", "load up ", "load ", "switch to ", "go to ", "go on ", "bring up ", "pull up ", "show me "] {
@@ -139,6 +140,23 @@ pub fn parse(said: &str) -> Option<Vec<Action>> {
     None
 }
 
+/// "put on the newest video from X", "play X's latest video", "play X on youtube"
+fn video(s: &str) -> Option<Action> {
+    let s = ["put on ", "play ", "watch ", "show me ", "open ", "put "].iter().find_map(|p| s.strip_prefix(p))?;
+    let s = s.strip_suffix(" on").unwrap_or(s);
+    if let Some(q) = s.strip_suffix(" on youtube").filter(|q| !q.contains("video")) { return Some(Action::Play { channel: None, search: Some(q.into()) }) }
+    let s = s.strip_suffix(" on youtube").unwrap_or(s).strip_prefix("the ").unwrap_or(s);
+    const NEW: [&str; 5] = ["newest", "latest", "most recent", "last", "new"];
+    for n in NEW {
+        for by in ["from", "by"] { for v in ["video", "youtube video", "upload"] { if let Some(c) = s.strip_prefix(&format!("{n} {v} {by} ")) { return Some(Action::Play { channel: Some(c.into()), search: None }) } } }
+        for v in ["video", "youtube video", "upload"] {
+            if let Some(c) = s.strip_suffix(&format!(" {n} {v}")) { return Some(Action::Play { channel: Some(c.strip_suffix("'s").unwrap_or(c).into()), search: None }) }
+        }
+        if let Some(c) = s.strip_prefix(&format!("{n} ")).and_then(|c| c.strip_suffix(" video")) { return Some(Action::Play { channel: Some(c.into()), search: None }) }
+    }
+    None
+}
+
 pub fn stop(said: &str) -> bool {
     matches!(clean(said).1.as_str(), "stop" | "stop it" | "stop that" | "cancel" | "cancel that" | "never mind" | "nevermind" | "forget it" | "scratch that" | "stop stop" | "leave it")
 }
@@ -154,6 +172,10 @@ pub fn yes_no(said: &str) -> Option<bool> {
 const VERBS: &str = " open close draw find search look put play pause make write type click press go show send delete remove move turn set start stop scroll read summarise summarize reply create add change edit fix book order buy check copy paste save download print switch bring pull tell give explain translate rename tidy organise organize sort fill select highlight zoom skip watch message email text call remind schedule paint sketch colour color rub undo redo google launch load log sign join leave mute quit clear pick choose get take use compare calculate work plan finish carry continue follow like subscribe comment post share upload drag drop resize minimise maximise record count convert ";
 const FOLLOW: &str = " no not actually wait instead also another more bigger smaller again the other that it and but what how where when who why is are does ";
 
+/// Words that only make sense about a computer. With a question or "in ..." in front, they settle it.
+const THINGS: &str = " screen tab tabs window windows app apps browser page website desktop file files folder document email emails inbox download downloads chrome youtube google paint notepad word excel spreadsheet powerpoint spotify discord video volume wifi bluetooth cursor mouse keyboard clipboard ";
+const ASKING: &str = " what what's whats which where where's how who who's is are does when why in on using with ";
+
 /// Is this meant for the computer? Decided here, so other talk never leaves it.
 /// `recent` is true for a few seconds after Presto last did something.
 pub fn for_us(said: &str, recent: bool) -> bool {
@@ -167,7 +189,8 @@ pub fn for_us(said: &str, recent: bool) -> bool {
     // "Tell Sam I said hi" is for us; "look I told you" and "go on then" are people talking.
     let chat = ["look i", "look at you", "look you", "go on", "get out", "come on", "tell me about it", "stop it", "give me a", "leave me", "leave it", "get off", "call me", "play with", "go away", "start again", "take care", "watch out", "wait for", "pick up", "get your", "put your", "like i", "like the", "like that", "like a", "like it", "like you", "like we", "use to", "work is", "text me"];
     if chat.iter().any(|c| s.starts_with(c)) { return false }
-    VERBS.contains(&first) || (recent && FOLLOW.contains(&first))
+    let about_it = ASKING.contains(&first) && s.split(' ').skip(1).any(|w| THINGS.contains(&format!(" {w} ")));
+    VERBS.contains(&first) || about_it || (recent && FOLLOW.contains(&first))
 }
 
 #[cfg(test)]
@@ -184,6 +207,8 @@ mod tests {
         assert!(one("open you tube").contains("youtube.com"));
         assert!(one("can you close this tab").contains("+w"));
         assert!(one("go to bbc dot co dot uk").contains("https://bbc.co.uk"));
+        for s in ["put on the newest video from mkbhd", "play mkbhd's latest video", "Can you put on the latest mkbhd video?"] { assert!(one(s).contains("channel: Some(\"mkbhd\")"), "{s}") }
+        assert!(one("play lofi beats on youtube").contains("search: Some(\"lofi beats\")"));
         assert!(parse("draw a house").is_none());
         assert!(parse("open").is_none());
         assert!(parse("open the door").is_none());
@@ -192,8 +217,8 @@ mod tests {
 
     #[test]
     fn knows_who_is_being_spoken_to() {
-        for s in ["draw a house", "close every tab except the crazy uncle one", "can you make a shopping list", "hey presto what's the weather"] { assert!(for_us(s, false), "{s}") }
-        for s in ["yeah i think we should have pasta for dinner tonight", "what time are you back", "look i told you already", "go on then", "stop", "no not that one", "i'll open it later"] { assert!(!for_us(s, false), "{s}") }
+        for s in ["draw a house", "close every tab except the crazy uncle one", "can you make a shopping list", "hey presto what's the weather", "in paint draw a cat", "what's on my screen", "which tab is playing music"] { assert!(for_us(s, false), "{s}") }
+        for s in ["yeah i think we should have pasta for dinner tonight", "what time are you back", "look i told you already", "go on then", "stop", "no not that one", "i'll open it later", "what are you doing", "in a minute", "did you see that video", "on your left"] { assert!(!for_us(s, false), "{s}") }
         assert!(for_us("no make it red", true));
         assert!(!for_us("yeah i think we should have pasta", true));
     }

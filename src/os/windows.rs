@@ -207,15 +207,27 @@ fn of_app(name: &str) -> Option<HWND> {
     })
 }
 
+/// A clean page to draw on. A drawing that's already there is left alone in its own window.
+pub fn blank_page() -> Result<()> {
+    if let Some(h) = of_app("Paint") {
+        raise(h)?;
+        sleep(Duration::from_millis(30));
+        if canvas().and_then(|c| pixels(c, 300)).is_some_and(|(_, _, px)| px.chunks_exact(4).filter(|p| p[0] < 200 || p[1] < 200 || p[2] < 200).count() < 8) { return Ok(()) }
+    }
+    open("Paint", true)
+}
+
 /// Bring an app to the front, starting it if it isn't running. Returns once its window is ready.
-pub fn open_app(name: &str) -> Result<()> {
+pub fn open_app(name: &str) -> Result<()> { open(name, false) }
+
+fn open(name: &str, another: bool) -> Result<()> {
     com();
     let (label, id) = {
         let apps = APPS.lock().unwrap();
         let i = super::best_match(name, &apps.iter().map(|a| a.name.as_str()).collect::<Vec<_>>());
         match i { Some(i) => (apps[i].name.clone(), Some(apps[i].id.clone())), None => (name.to_string(), None) }
     };
-    if let Some(h) = of_app(&label) { return raise(h) }
+    if let Some(h) = of_app(&label).filter(|_| !another) { return raise(h) }
     let id = id.ok_or_else(|| anyhow!("{name} isn't installed on this PC"))?;
     let before = list();
     unsafe {
@@ -224,7 +236,7 @@ pub fn open_app(name: &str) -> Result<()> {
         if r.0 as isize <= 32 { bail!("Windows couldn't start {label}") }
     }
     let mut new = None;
-    until(10_000, || { new = of_app(&label).or_else(|| list().into_iter().find(|h| !before.contains(h))); new.is_some() });
+    until(10_000, || { new = of_app(&label).filter(|h| !before.contains(h)).or_else(|| list().into_iter().find(|h| !before.contains(h))); new.is_some() });
     let h = new.ok_or_else(|| anyhow!("{label} didn't open a window"))?;
     unsafe { WaitForInputIdleOf(h) };
     if unsafe { GetForegroundWindow() } != h { let _ = raise(h); }
@@ -446,32 +458,55 @@ pub fn scroll(by: i32) {
     send(&[mouse(MOUSEEVENTF_MOVE, home[0], home[1], 0)]);
 }
 
-/// Press and move through every point in one go. A pen is tried first because it leaves the user's mouse alone.
+/// The part of a window under a point, if that window takes strokes handed straight to it.
+/// Then no pointer moves at all and the user can keep using their mouse.
+fn direct(at: Pt) -> Option<HWND> {
+    let mut h = front().filter(|h| exe(*h) == "mspaint")?;
+    loop {
+        let mut c = POINT { x: at[0], y: at[1] };
+        let k = unsafe { let _ = ScreenToClient(h, &mut c); ChildWindowFromPointEx(h, c, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT) };
+        if k.is_invalid() || k == h { return Some(h) }
+        h = k;
+    }
+}
+
+/// Press, move through every point and let go.
 pub fn stroke(points: &[Pt], mut each: impl FnMut(Pt) -> bool) -> Result<()> {
-    if points.is_empty() { return Ok(()) }
-    let home = cursor();
-    let gap = Duration::from_micros(2500);
-    send(&[mouse(MOUSEEVENTF_MOVE, points[0][0], points[0][1], 0)]);
+    let Some(&start) = points.first() else { return Ok(()) };
+    let (to, home) = (direct(start), cursor());
+    let put = |msg: u32, flags: MOUSE_EVENT_FLAGS, down: usize, p: Pt| match to {
+        Some(h) => unsafe {
+            let mut c = POINT { x: p[0], y: p[1] };
+            let _ = ScreenToClient(h, &mut c);
+            let _ = PostMessageW(Some(h), msg, WPARAM(down), LPARAM((c.y as isize) << 16 | (c.x as isize & 0xffff)));
+        },
+        None => send(&[mouse(flags | MOUSEEVENTF_MOVE, p[0], p[1], 0)]),
+    };
+    // An app that's mid-stroke also follows the real mouse, so keep the real mouse off its window.
+    if let Some(h) = to {
+        let mut r = RECT::default();
+        unsafe { let _ = GetWindowRect(GetAncestor(h, GA_ROOT), &mut r); }
+        super::windows_ui::shield(r);
+    }
+    let gap = Duration::from_micros(if to.is_some() { 1200 } else { 2500 });
+    put(WM_MOUSEMOVE, MOUSEEVENTF_MOVE, 0, start);
     sleep(gap);
-    send(&[mouse(MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_MOVE, points[0][0], points[0][1], 0)]);
-    let mut go_on = true;
-    let mut last = points[0];
-    for p in points {
+    put(WM_LBUTTONDOWN, MOUSEEVENTF_LEFTDOWN, 1, start);
+    let (mut go_on, mut last) = (true, start);
+    'all: for p in points {
         // Move in short steps so apps draw a solid line, not a few dots.
-        let far = (p[0] - last[0]).abs().max((p[1] - last[1]).abs());
-        for i in 1..=(far / 24 + 1) {
-            let n = far / 24 + 1;
+        let n = (p[0] - last[0]).abs().max((p[1] - last[1]).abs()) / 24 + 1;
+        for i in 1..=n {
             let q = [last[0] + (p[0] - last[0]) * i / n, last[1] + (p[1] - last[1]) * i / n];
-            send(&[mouse(MOUSEEVENTF_MOVE, q[0], q[1], 0)]);
+            put(WM_MOUSEMOVE, MOUSEEVENTF_MOVE, 1, q);
             go_on = each(q);
+            if !go_on { break 'all }
             sleep(gap);
         }
         last = *p;
-        if !go_on { break }
     }
-    send(&[mouse(MOUSEEVENTF_LEFTUP | MOUSEEVENTF_MOVE, last[0], last[1], 0)]);
-    sleep(gap);
-    send(&[mouse(MOUSEEVENTF_MOVE, home[0], home[1], 0)]);
+    put(WM_LBUTTONUP, MOUSEEVENTF_LEFTUP, 0, last);
+    if to.is_none() { sleep(Duration::from_millis(8)); send(&[mouse(MOUSEEVENTF_MOVE, home[0], home[1], 0)]) }
     if go_on { Ok(()) } else { bail!("Stopped") }
 }
 
@@ -536,11 +571,6 @@ pub fn volume(to: Option<i32>, by: i32) -> Result<i32> {
         if new > 0 { v.SetMute(false, std::ptr::null())?; }
         Ok(new)
     }
-}
-
-/// How loud the computer itself is playing right now, 0 to 1.
-pub fn playing() -> f32 {
-    (|| -> Result<f32> { unsafe { let m: IAudioMeterInformation = speaker()?.Activate(CLSCTX_ALL, None)?; Ok(m.GetPeakValue()?) } })().unwrap_or(0.0)
 }
 
 pub fn esc_down() -> bool {

@@ -10,8 +10,10 @@ use windows::{
 
 static BAR: AtomicIsize = AtomicIsize::new(0);
 static ARROW: AtomicIsize = AtomicIsize::new(0);
+static SHEET: AtomicIsize = AtomicIsize::new(0);
 const REDRAW: u32 = WM_APP + 1;
 const POINT: u32 = WM_APP + 2;
+const SHIELD: u32 = WM_APP + 3;
 
 pub struct Hooks {
     pub paint: Box<dyn Fn(f32) -> Painted>,
@@ -29,6 +31,13 @@ fn hwnd(a: &AtomicIsize) -> Option<HWND> {
 pub fn repaint() { if let Some(h) = hwnd(&BAR) { unsafe { let _ = PostMessageW(Some(h), REDRAW, WPARAM(0), LPARAM(0)); } } }
 pub fn point(p: Pt) { if let Some(h) = hwnd(&BAR) { unsafe { let _ = PostMessageW(Some(h), POINT, WPARAM(p[0] as usize), LPARAM(p[1] as isize)); } } }
 pub fn quit() { if let Some(h) = hwnd(&BAR) { unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); } } }
+
+/// Lays an invisible sheet over part of the screen that catches the real mouse. It lifts itself soon after the last call.
+pub fn shield(r: RECT) {
+    let Some(h) = hwnd(&BAR) else { return };
+    // A new sheet catches nothing until it has been drawn, and mouse moves may already be on their way.
+    if unsafe { SendMessageW(h, SHIELD, None, Some(LPARAM(&r as *const _ as isize))) }.0 == 1 { std::thread::sleep(std::time::Duration::from_millis(60)) }
+}
 
 /// Puts a picture with real transparency on screen.
 fn show(h: HWND, pix: &tiny_skia::Pixmap, x: i32, y: i32) {
@@ -76,7 +85,15 @@ unsafe extern "system" fn bar(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
                 let _ = SetWindowPos(a, Some(HWND_TOPMOST), x - (8.0 * s.scale) as i32, y - (5.0 * s.scale) as i32, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 SetTimer(Some(h), 1, 900, None);
             },
-            WM_TIMER => { let _ = KillTimer(Some(h), w.0); if let Some(a) = hwnd(&ARROW) { let _ = ShowWindow(a, SW_HIDE); } }
+            SHIELD => if let Some(s) = hwnd(&SHEET) {
+                let r = *(l.0 as *const RECT);
+                let new = !IsWindowVisible(s).as_bool();
+                let _ = SetWindowPos(s, Some(HWND_TOPMOST), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                let _ = UpdateWindow(s);
+                SetTimer(Some(h), 2, 1200, None);
+                return LRESULT(new as isize);
+            },
+            WM_TIMER => { let _ = KillTimer(Some(h), w.0); if let Some(a) = hwnd(if w.0 == 1 { &ARROW } else { &SHEET }) { let _ = ShowWindow(a, SW_HIDE); } }
             WM_HOTKEY => (s.hooks.click)(Hit::Power),
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_LBUTTONDOWN => {
@@ -119,6 +136,9 @@ pub fn run(hooks: Hooks) -> Result<()> {
         let style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         let h = CreateWindowExW(style, w!("HeyPresto"), w!("Hey Presto"), WS_POPUP, 0, 0, 1, 1, None, None, Some(me), None)?;
         let a = CreateWindowExW(style | WS_EX_TRANSPARENT, w!("HeyPrestoPointer"), w!(""), WS_POPUP, 0, 0, 1, 1, None, None, Some(me), None)?;
+        let sheet = CreateWindowExW(style, w!("HeyPrestoPointer"), w!(""), WS_POPUP, 0, 0, 1, 1, None, None, Some(me), None)?;
+        let _ = SetLayeredWindowAttributes(sheet, COLORREF(0), 1, LWA_ALPHA);
+        SHEET.store(sheet.0 as isize, Ordering::Relaxed);
         let scale = GetDpiForWindow(h) as f32 / 96.0;
         let saved = (hooks.place)(None).filter(|p| !MonitorFromPoint(POINT_ { x: p[0], y: p[1] + 10 }, MONITOR_DEFAULTTONULL).is_invalid());
         let mut s = Box::new(State { hooks, hits: vec![], at: saved.unwrap_or(home(scale)), scale });

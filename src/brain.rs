@@ -218,6 +218,13 @@ fn once(a: &Account, dir: &Path, ask: &str, picture: Option<&[u8]>, stop: &Atomi
     Ok(())
 }
 
+/// Web requests through the system's own security, waiting at most this many seconds for an answer to begin.
+pub fn web_client(secs: u64) -> ureq::Agent {
+    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+    ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(6))).timeout_recv_response(Some(Duration::from_secs(secs))).http_status_as_error(false)
+        .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build()).build().into()
+}
+
 /// Any service that speaks the common chat format: Groq, Gemini, OpenRouter, DeepSeek, or a model on this computer.
 fn web(a: &Account, past: &[(String, String)], ask: &str, picture: Option<&[u8]>, stop: &AtomicBool, say: &mut dyn FnMut(&str)) -> Result<()> {
     let mut messages = vec![json!({"role":"system","content":system()})];
@@ -226,8 +233,7 @@ fn web(a: &Account, past: &[(String, String)], ask: &str, picture: Option<&[u8]>
         Some(p) => json!({"role":"user","content":[{"type":"text","text":ask},{"type":"image_url","image_url":{"url":format!("data:image/jpeg;base64,{}", base64(p))}}]}),
         None => json!({"role":"user","content":ask}),
     });
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(6))).timeout_recv_response(Some(Duration::from_secs(40))).http_status_as_error(false).build().into();
-    let mut r = agent.post(format!("{}/chat/completions", a.url.trim_end_matches('/'))).header("Authorization", format!("Bearer {}", os::secret(&a.name).unwrap_or_default())).send_json(json!({"model":a.model,"messages":messages,"stream":true}))?;
+    let mut r = web_client(40).post(format!("{}/chat/completions", a.url.trim_end_matches('/'))).header("Authorization", format!("Bearer {}", os::secret(&a.name).unwrap_or_default())).send_json(json!({"model":a.model,"messages":messages,"stream":true}))?;
     if r.status().as_u16() >= 400 {
         let code = r.status().as_u16();
         let v: Value = r.body_mut().read_json().unwrap_or_default();
@@ -289,6 +295,8 @@ impl Brain {
             });
         });
     }
+
+    pub fn wait_until_warm(&self) { drop(self.warm.lock()) }
 
     pub fn cool_down(&self) { if let Ok(mut w) = self.warm.try_lock() { *w = None } }
 

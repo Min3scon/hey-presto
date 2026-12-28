@@ -12,6 +12,7 @@ pub enum Action {
     Open { app: String },
     Url { url: String },
     Focus { window: String },
+    Play { channel: Option<String>, search: Option<String> },
     Click { id: Option<String>, x: Option<f64>, y: Option<f64>, #[serde(default = "one")] count: u8, #[serde(default)] right: bool },
     Type { text: String, #[serde(default)] enter: bool, id: Option<String> },
     Key { keys: String },
@@ -90,6 +91,8 @@ pub struct Doer<'a> {
     /// The user has said yes to the risky step, or asked for it in plain words.
     pub allowed: bool,
     pub canvas: Option<[i32; 4]>,
+    /// Title of the video just put on.
+    pub playing: String,
 }
 
 const RISKY: &[&str] = &["send", "post", "pay", "buy", "purchase", "order", "delete", "publish", "transfer", "checkout", "submit", "unsubscribe", "remove", "empty", "tweet", "book", "donate", "erase", "format"];
@@ -128,6 +131,9 @@ impl Doer<'_> {
                 if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains(char::is_whitespace) { bail!("That isn't a web address") }
                 os::open_url(url)?
             }
+            Action::Play { channel: Some(c), .. } => { let (u, title) = crate::tube::latest(c)?; os::open_url(&u)?; self.playing = title }
+            Action::Play { search: Some(s), .. } => os::open_url(&crate::tube::top(s)?)?,
+            Action::Play { .. } => bail!("The AI didn't say what to play"),
             Action::Focus { window } => { self.canvas = None; os::focus(window)? }
             Action::Click { id: Some(id), count, right, .. } => {
                 let e = self.view.find(id)?;
