@@ -40,6 +40,9 @@ pub fn shield(r: RECT) {
     if unsafe { SendMessageW(h, SHIELD, None, Some(LPARAM(&r as *const _ as isize))) }.0 == 1 { std::thread::sleep(std::time::Duration::from_millis(60)) }
 }
 
+/// Lifts the sheet now, so a real click gets through.
+pub fn unshield() { if let Some(s) = hwnd(&SHEET) { unsafe { let _ = ShowWindow(s, SW_HIDE); } } }
+
 /// Puts a picture with real transparency on screen.
 fn show(h: HWND, pix: &tiny_skia::Pixmap, x: i32, y: i32) {
     let (w, ht) = (pix.width() as i32, pix.height() as i32);

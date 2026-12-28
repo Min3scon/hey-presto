@@ -445,6 +445,7 @@ pub fn cursor() -> Pt {
 }
 
 pub fn click(at: Pt, count: u8, right: bool) {
+    super::windows_ui::unshield();
     let home = cursor();
     let (down, up) = if right { (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP) } else { (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP) };
     let mut v = vec![mouse(MOUSEEVENTF_MOVE, at[0], at[1], 0)];
@@ -477,6 +478,14 @@ fn direct(at: Pt) -> Option<HWND> {
     }
 }
 
+/// The part of Paint with its colours in, above the drawing.
+pub fn toolbox(canvas: [i32; 4]) -> Option<[i32; 4]> {
+    let h = front().filter(|h| exe(*h) == "mspaint")?;
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(h, &mut r).ok()? };
+    (canvas[1] > r.top + 20).then_some([r.left, r.top, r.right, canvas[1]])
+}
+
 /// Press, move through every point and let go.
 pub fn stroke(points: &[Pt], mut each: impl FnMut(Pt) -> bool) -> Result<()> {
     let Some(&start) = points.first() else { return Ok(()) };
@@ -494,6 +503,11 @@ pub fn stroke(points: &[Pt], mut each: impl FnMut(Pt) -> bool) -> Result<()> {
         let mut r = RECT::default();
         unsafe { let _ = GetWindowRect(GetAncestor(h, GA_ROOT), &mut r); }
         super::windows_ui::shield(r);
+        // Paint also puts a dot under the real pointer at the start of each stroke, so move it off the page.
+        unsafe {
+            let _ = GetWindowRect(h, &mut r);
+            if home[0] >= r.left && home[0] < r.right && home[1] >= r.top && home[1] < r.bottom && start[1] >= r.top { let _ = SetCursorPos(home[0], r.top - 4); }
+        }
     }
     let gap = Duration::from_micros(if to.is_some() { 1200 } else { 2500 });
     put(WM_MOUSEMOVE, MOUSEEVENTF_MOVE, 0, start);
