@@ -32,3 +32,14 @@ for a in plain shipped here; do
 done
 cat plain-a.txt plain-b.txt
 for a in shipped here; do for w in a b; do cmp -s plain-$w.words $a-$w.words && echo "$a $w: same words as the plain model" || { echo "$a $w: DIFFERENT"; diff plain-$w.words $a-$w.words; }; done; done
+
+# The first phrase after a quiet spell, during which something else takes nearly all the memory and the file cache is emptied.
+say -o c.wav --data-format=LEI16@16000 "[[slnc 8000]] Close every tab except the crazy uncle one. [[slnc 2000]] Close every tab except the crazy uncle one. [[slnc 75000]] Close every tab except the crazy uncle one. [[slnc 3000]]"
+for a in plain shipped; do
+  PRESTO_TRACE=1 "$a.app/Contents/MacOS/Hey Presto" hear c.wav > $a-c.txt 2>&1 &
+  sleep 30; pid=$(pgrep -f "^$a.app/Contents/MacOS" | head -1)
+  echo "== $a before: $(sudo footprint "$pid" | grep -m1 -i "footprint:") | rss $(ps -o rss= -p "$pid")"
+  (memory_pressure -l critical -s 25 > /dev/null 2>&1 & p=$!; sleep 30; kill $p 2> /dev/null); sudo purge
+  echo "   after:  $(sudo footprint "$pid" | grep -m1 -i "footprint:") | rss $(ps -o rss= -p "$pid")"
+  wait; grep "^read" $a-c.txt
+done
