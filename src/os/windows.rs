@@ -160,6 +160,9 @@ pub fn in_front() -> (String, bool) {
     front().map(|h| { let (m, b) = (monitor(Some(h)), bounds(h)); (title(h), b == [m.left, m.top, m.right, m.bottom]) }).unwrap_or_default()
 }
 
+/// A program starts with the low priority of whatever started it, and passes it on to the AI and the browser. Then everything else goes first.
+pub fn full_speed() { unsafe { let _ = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS); } }
+
 /// Lets everything else on the computer go before this thread.
 pub fn give_way() { unsafe { let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST); } }
 
@@ -400,7 +403,17 @@ const KINDS: [UIA_CONTROLTYPE_ID; 14] = [
     UIA_SliderControlTypeId, UIA_DocumentControlTypeId,
 ];
 
+/// Whether a window is keeping up. Giving up on a read doesn't end it: the program carries on with it, and can do nothing else until
+/// it's done. Asking for another meanwhile makes the wait longer each time, which has frozen Chrome for minutes.
+fn answers(h: HWND) -> bool {
+    unsafe { SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 150, None).0 != 0 || GetLastError() == ERROR_ACCESS_DENIED }
+}
+
+/// Whether the window in front is keeping up, so that what's typed doesn't arrive later, somewhere else.
+pub fn answering() -> bool { front().is_none_or(answers) }
+
 fn elements(h: HWND, area: RECT) -> Result<Vec<Element>> {
+    if !answers(h) { bail!("That window isn't answering") }
     let a = uia()?;
     unsafe {
         let mut any: Option<IUIAutomationCondition> = None;
@@ -824,4 +837,28 @@ pub fn terminal(command: &str) -> Result<()> {
 
 pub fn data_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Hey Presto")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stuck_window_is_left_alone() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || unsafe {
+            let h = CreateWindowExW(Default::default(), w!("STATIC"), w!("stuck"), WS_POPUP, 0, 0, 9, 9, None, None, None, None).unwrap();
+            tx.send(h.0 as isize).unwrap();
+            // It's stuck for a second, then keeps up again.
+            sleep(Duration::from_millis(1000));
+            let mut m = MSG::default();
+            while GetMessageW(&mut m, None, 0, 0).as_bool() { DispatchMessageW(&m); }
+        });
+        let h = HWND(rx.recv().unwrap() as _);
+        let t = Instant::now();
+        assert!(!answers(h));
+        assert!(elements(h, RECT::default()).is_err());
+        assert!(t.elapsed() < Duration::from_millis(700), "took {:?}", t.elapsed());
+        assert!(until(5000, || answers(h)));
+    }
 }

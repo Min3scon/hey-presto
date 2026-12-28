@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
-    sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, Ordering}, mpsc::{Receiver, RecvTimeoutError, channel}},
+    process::{Child, Command, Stdio},
+    sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, Ordering}, mpsc::{Receiver, RecvTimeoutError, Sender, channel}},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -142,15 +142,25 @@ fn command(p: &Path, dir: &Path) -> Command {
 
 /// Claude Code, started once and kept ready so each request skips the start-up wait.
 /// `owed` means the last answer was complete but its closing line is still to come. `told` means it knows what was said before it started.
-struct Warm { child: Child, input: ChildStdin, lines: Receiver<String>, turns: u32, owed: u32, told: bool, model: String }
+struct Warm { child: Child, input: Sender<String>, lines: Receiver<String>, turns: u32, owed: u32, told: bool, model: String }
 
 impl Drop for Warm { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); } }
+
+/// Writing to a program that has stopped reading waits for ever, so it happens on a thread of its own.
+fn writer(mut w: impl Write + Send + 'static) -> Sender<String> {
+    let (tx, rx) = channel::<String>();
+    std::thread::spawn(move || for l in rx { if writeln!(w, "{l}").and_then(|_| w.flush()).is_err() { break } });
+    tx
+}
 
 fn reader(r: impl Read + Send + 'static) -> Receiver<String> {
     let (tx, rx) = channel();
     std::thread::spawn(move || for l in BufReader::new(r).lines() { let Ok(l) = l else { break }; if tx.send(l).is_err() { break } });
     rx
 }
+
+/// Only said when nothing at all came back, so asking again can't do anything twice.
+const SILENT: &str = "Claude took too long to answer";
 
 /// Sonnet gets screens right; Haiku is quicker, and just as good at a plain question.
 const SMART: &str = "claude-sonnet-5-6";
@@ -173,14 +183,13 @@ impl Warm {
         c.stderr(Stdio::null());
         let mut child = c.spawn()?;
         os::tie(&child);
-        let input = child.stdin.take().unwrap();
+        let input = writer(child.stdin.take().unwrap());
         let lines = reader(child.stdout.take().unwrap());
         Ok(Self { child, input, lines, turns: 0, owed: 0, told: false, model: model.into() })
     }
 
     fn send(&mut self, v: Value) -> Result<()> {
-        writeln!(self.input, "{v}")?;
-        Ok(self.input.flush()?)
+        self.input.send(v.to_string()).map_err(|_| anyhow!("Claude Code closed"))
     }
 
     /// Changing model takes a few milliseconds, where a second Claude kept ready would take another 400 MB.
@@ -218,7 +227,7 @@ impl Warm {
                 again = true;
                 self.send(message.clone())?;
             }
-            if !spoke && begun.elapsed() > Duration::from_secs(30) { bail!("Claude took too long to answer") }
+            if !spoke && begun.elapsed() > Duration::from_secs(if self.turns == 1 { 30 } else { 12 }) { bail!("{SILENT}") }
             let line = match self.lines.recv_timeout(Duration::from_millis(30)) {
                 Ok(l) => l,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
@@ -428,8 +437,10 @@ fn trouble(e: &str) -> (u64, &'static str) {
     if says(&["temporarily", "per-min", "per minute"]) { return (60, "busy") }
     if says(&["limit", "quota", "429", "credit", "usage", "exceeded"]) { return (30 * 60, "limit reached") }
     if says(&["log in", "login", "sign in", "401", "token", "authenticat", "unauthorized", "api key"]) { return (86400, "needs signing in") }
-    (60, "not answering")
+    (60, SLOW)
 }
+
+const SLOW: &str = "not answering";
 
 /// Finds out whether an account really works, by asking it something tiny. Gives its state in a word or two.
 pub fn check(a: &Account, dir: &Path) -> Result<String> {
@@ -534,16 +545,17 @@ impl Brain {
             let r = match a.kind.as_str() {
                 "claude" => {
                     let mut w = self.warm.lock().unwrap();
-                    if w.as_mut().is_none_or(|w| w.child.try_wait().ok().flatten().is_some()) { *w = Warm::start(&self.dir, &a).ok() }
-                    let r = match w.as_mut() {
-                        Some(w) => {
-                            let before = if std::mem::replace(&mut w.told, true) { String::new() } else { earlier(&self.past) };
-                            let model = if plain { QUICK } else { SMART };
-                            if a.model.is_empty() { w.switch(model) } else { Ok(()) }.and_then(|_| w.ask(&format!("{before}{text}"), pictures, stop, &mut tell))
-                        }
-                        None => Err(anyhow!("Claude Code didn't start")),
-                    };
-                    if r.is_err() { *w = None }
+                    let mut r = Err(anyhow!("Claude Code didn't start"));
+                    // One that has gone silent is replaced and asked again, once.
+                    for _ in 0..2 {
+                        if w.as_mut().is_none_or(|w| w.child.try_wait().ok().flatten().is_some()) { *w = Warm::start(&self.dir, &a).ok() }
+                        let Some(c) = w.as_mut() else { break };
+                        let before = if std::mem::replace(&mut c.told, true) { String::new() } else { earlier(&self.past) };
+                        let model = if plain { QUICK } else { SMART };
+                        r = if a.model.is_empty() { c.switch(model) } else { Ok(()) }.and_then(|_| c.ask(&format!("{before}{text}"), pictures, stop, &mut tell));
+                        if r.is_err() { *w = None }
+                        if !r.as_ref().is_err_and(|e| e.to_string() == SILENT) || stop.load(Ordering::Relaxed) { break }
+                    }
                     // Every answer makes the next one slower, so get a fresh start ready while nobody is waiting.
                     if w.as_ref().is_some_and(|w| w.turns > 8) && !self.renewing.swap(true, Ordering::Relaxed) {
                         let (w, dir, a, busy) = (self.warm.clone(), self.dir.clone(), a.clone(), self.renewing.clone());
@@ -575,9 +587,11 @@ impl Brain {
                 // Part of the job may already be done, so another AI must not start it again. Nor may one that was told to stop.
                 Err(e) if !got.is_empty() || stop.load(Ordering::Relaxed) => return Err(e),
                 Err(e) => {
-                    let note = self.rest(a.label(), &e.to_string());
+                    let e = e.to_string();
+                    // With nobody else to ask, leaving it alone would only turn the next request away.
+                    let note = if trouble(&e).1 == SLOW && self.usable().count() < 2 { SLOW } else { self.rest(a.label(), &e) };
                     // A web service's own words are for programmers.
-                    why = if a.kind == "key" && note != "not answering" { format!("{}: {note}", a.label()) } else { e.to_string() };
+                    why = if a.kind == "key" && note != SLOW { format!("{}: {note}", a.label()) } else { e };
                 }
             }
         }
