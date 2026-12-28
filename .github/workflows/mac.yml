@@ -23,12 +23,14 @@ jobs:
         run: |
           mkdir -p shots
           cargo build --locked
-          (RUST_BACKTRACE=1 target/debug/hey-presto; echo "ended with $?") &
+          (RUST_BACKTRACE=1 cargo run --locked; echo "ended with $?") &
           sleep 12
           screencapture -x shots/bar.png
           pgrep -l hey-presto
           pkill hey-presto || true
       - name: Work a real app
+        if: always()
+        timeout-minutes: 4
         run: |
           sw_vers
           mkdir -p shots
