@@ -455,10 +455,12 @@ pub fn close_tab(e: &Handle) -> Result<()> {
     hands()?;
     let close = |b: &Ax| ["AXTitle", "AXDescription"].iter().any(|n| ax::<CFString>(b, n).is_some_and(|s| s.to_string().to_lowercase().contains("close")));
     if let Some(b) = list_of(&e.0, "AXChildren").into_iter().find(close) {
-        if act(&b, "AXPress") { return Ok(()) }
+        // Safari answers with an error because the tab it was asked about has gone.
+        if act(&b, "AXPress") || until(300, || ax::<CFString>(&e.0, "AXRole").is_none()) { return Ok(()) }
     }
-    if !press(e) { bail!("Couldn't reach that tab") }
-    sleep(Duration::from_millis(60));
+    // Only once it's the one showing, or the shortcut would close another.
+    let showing = || many(&e.0, &strings(&["AXValue", "AXSelected"])).is_some_and(|v| v.iter().any(|v| yes(v)));
+    if !press(e) || !until(600, showing) { bail!("Couldn't reach that tab") }
     keys("cmd+w")
 }
 
