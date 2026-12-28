@@ -5,9 +5,6 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: mac-${{ github.ref }}
-  cancel-in-progress: true
 
 jobs:
   test:
@@ -25,9 +22,10 @@ jobs:
       - name: Work a real app
         run: |
           sw_vers
-          cargo test --locked -- --ignored --nocapture
+          mkdir -p shots
+          cargo test --locked -- --ignored --nocapture --test-threads=1
       - if: always()
-        run: mkdir -p shots; screencapture -x shots/after-test.png
+        run: screencapture -x shots/after-test.png
       - if: always()
         uses: actions/upload-artifact@v4
         with: { name: test-screenshots, path: shots }

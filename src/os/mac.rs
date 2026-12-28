@@ -651,6 +651,7 @@ mod tests {
         let here = cursor();
         let box_ = look().elements.into_iter().find(|e| e.kind == "document").expect("no text area");
         click([(box_.rect[0] + box_.rect[2]) / 2, (box_.rect[1] + box_.rect[3]) / 2], 1, false);
+        sleep(Duration::from_millis(50));
         assert_eq!(cursor(), here);
         type_text("Héllo wörld, this is longer than one key press 🎉\nline two");
         sleep(Duration::from_millis(400));
@@ -671,5 +672,33 @@ mod tests {
         let (w, h, px) = pixels(s.area, 1280).expect("no Screen Recording permission here");
         println!("picture {w}x{h} took {:?}", t.elapsed());
         assert!(px.chunks(4).any(|p| p[..3] != px[..3]));
+    }
+
+    /// Needs the internet as well.
+    #[test]
+    #[ignore]
+    fn uses_a_browser() {
+        init();
+        load_apps();
+        for b in ["Safari", "Google Chrome"] {
+            let go = |u: &str| assert!(std::process::Command::new("/usr/bin/open").args(["-a", b, u]).status().unwrap().success());
+            go("https://en.wikipedia.org/wiki/Train");
+            open_app(b).unwrap();
+            until(20_000, || windows().iter().any(|w| w.front && w.title.contains("Train")));
+            sleep(Duration::from_secs(3));
+            let t = Instant::now();
+            let s = look();
+            println!("\n{b}: look took {:?}, {} links", t.elapsed(), s.elements.iter().filter(|e| e.kind == "link").count());
+            for w in &s.windows { println!("  window {:?} of {}", w.title, w.app) }
+            for e in s.elements.iter().take(60) { println!("  {} {:?} {:?} {} {:?}", e.kind, e.name, e.value, e.selected, e.rect) }
+            go("https://jspaint.app");
+            let ready = until(20_000, || canvas().is_some());
+            println!("{b}: canvas {:?}", canvas());
+            for e in scan(&front().unwrap()) { if matches!(e.kind, "image" | "tab" | "document") { println!("  {} {:?} {} {:?}", e.kind, e.name, e.selected, e.rect) } }
+            if let Some(c) = canvas() { stroke(&[[c[0] + 20, c[1] + 20], [c[2] - 20, c[3] - 20], [c[2] - 20, c[1] + 20]], |_| true).unwrap() }
+            sleep(Duration::from_millis(500));
+            let _ = std::process::Command::new("/usr/sbin/screencapture").args(["-x", &format!("shots/{b}.png")]).status();
+            assert!(ready, "{b}: nowhere to draw");
+        }
     }
 }
