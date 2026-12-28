@@ -27,6 +27,8 @@ jobs:
           sleep 12
           screencapture -x shots/bar.png
           pgrep -l hey-presto
+          cargo test --locked works_the_bar -- --ignored
+          pgrep -l hey-presto
           pkill hey-presto || true
       - name: Work a real app
         if: always()
@@ -34,7 +36,7 @@ jobs:
         run: |
           sw_vers
           mkdir -p shots
-          cargo test --locked -- --ignored --nocapture --test-threads=1
+          cargo test --locked works_ -- --ignored --skip works_the_bar --nocapture --test-threads=1
       - if: always()
         run: screencapture -x shots/after-test.png
       - if: always()

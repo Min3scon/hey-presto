@@ -303,7 +303,6 @@ fn wake(w: &W) {
     set(&app(w.pid), if chrome { "AXEnhancedUserInterface" } else { "AXManualAccessibility" }, CFBoolean::new(true));
 }
 
-
 /// Several facts about a control in one question.
 fn many(e: &AXUIElement, want: &CFArray<CFString>) -> Option<Vec<CFRetained<CFType>>> {
     let mut v = null::<CFArray>();
@@ -383,14 +382,18 @@ pub fn pixels(area: [i32; 4], w: i32) -> Option<(i32, i32, Vec<u8>)> {
     // Without permission the Mac hands over a picture of the empty desktop, which would only mislead the AI.
     if !CGPreflightScreenCaptureAccess() { return None }
     let h = (area[3] - area[1]) * w / (area[2] - area[0]);
+    let (id, d) = display(area);
     // shortcut: the old one-call capture. Move to ScreenCaptureKit if a future macOS removes it.
     #[allow(deprecated)]
-    let shot = CGDisplayCreateImage(display(area).0)?;
+    let shot = CGDisplayCreateImage(id)?;
     let mut px = vec![0u8; (w * h * 4) as usize];
     let rgb = CGColorSpace::new_device_rgb();
     let c = unsafe { CGBitmapContextCreate(px.as_mut_ptr().cast(), w as usize, h as usize, 8, w as usize * 4, rgb.as_deref(), CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0) }?;
     CGContext::set_interpolation_quality(Some(&c), CGInterpolationQuality::High);
-    CGContext::draw_image(Some(&c), CGRect::new(CGPoint::ZERO, CGSize::new(w as f64, h as f64)), Some(&shot));
+    // The whole screen, placed so that the wanted part fills the picture. This measures up from the bottom.
+    let k = w as f64 / (area[2] - area[0]) as f64;
+    let at = CGPoint::new((d[0] - area[0]) as f64 * k, h as f64 - (d[3] - area[1]) as f64 * k);
+    CGContext::draw_image(Some(&c), CGRect::new(at, CGSize::new((d[2] - d[0]) as f64 * k, (d[3] - d[1]) as f64 * k)), Some(&shot));
     drop(c);
     Some((w, h, px))
 }
@@ -619,7 +622,6 @@ pub fn volume(to: Option<i32>, by: i32) -> Result<i32> {
     Ok(new)
 }
 
-
 pub fn esc_down() -> bool {
     CGEventSource::key_state(CGEventSourceStateID::CombinedSessionState, 53)
 }
@@ -727,6 +729,29 @@ mod tests {
         assert!(until(2000, || !list().iter().any(|w| w.id == was)), "still open");
     }
 
+    /// Needs the app open and switched off, with its bar where it first appears.
+    #[test]
+    #[ignore]
+    fn works_the_bar() {
+        init();
+        let shot = |name: &str| {
+            sleep(Duration::from_secs(1));
+            let _ = std::process::Command::new("/usr/sbin/screencapture").args(["-x", &format!("shots/bar-{name}.png")]).status();
+            let (w, _, px) = pixels(display([0; 4]).1, 1024).unwrap();
+            px[(w * 30 * 4) as usize..].to_vec() // without the menu bar's clock
+        };
+        let closed = shot("closed");
+        click([580, 71], 1, false);
+        assert!(shot("settings") != closed, "the settings button did nothing");
+        click([580, 71], 1, false);
+        assert!(shot("closed-again") == closed, "the settings didn't close");
+        stroke(&[[535, 71], [535, 300]], |_| true).unwrap();
+        let moved = shot("moved");
+        assert!(moved != closed, "dragging did nothing");
+        keys("ctrl+option+space").unwrap();
+        assert!(shot("shortcut") != moved, "the shortcut did nothing");
+    }
+
     /// Needs the internet as well.
     #[test]
     #[ignore]
@@ -764,11 +789,9 @@ mod tests {
                 stroke(&[[c[0] + 40, c[1] + 40], [c[2] - 40, c[3] - 40], [c[2] - 40, c[1] + 40]], |_| true).unwrap();
                 sleep(Duration::from_millis(500));
                 assert_eq!(canvas(), Some(c), "{b}: lost the picture once it was drawn on");
-                let (w, _, px) = pixels(c, 1024).unwrap();
-                let d = display(c).1;
-                let mid = |v: i32, o: i32| (v - o) * 1024 / (d[2] - d[0]);
-                let dark = (-3..4).any(|n| px[((mid((c[1] + c[3]) / 2, d[1]) * w + mid((c[0] + c[2]) / 2, d[0]) + n) * 4) as usize] < 128);
-                assert!(dark, "{b}: no line where it was drawn");
+                let (w, h, px) = pixels(c, c[2] - c[0]).unwrap();
+                let dark = |x: i32, y: i32| (-3..4).any(|n| px[((y * w + x + n) * 4) as usize] < 128);
+                assert!(dark(w / 2, h / 2) && !dark(w / 4, h * 3 / 4), "{b}: no line where it was drawn");
             }
             let _ = std::process::Command::new("/usr/sbin/screencapture").args(["-x", &format!("shots/{b}.png")]).status();
             let s = look();
