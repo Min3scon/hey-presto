@@ -155,6 +155,9 @@ pub const PANEL: f32 = 600.0;
 const ROW: f32 = 44.0;
 
 /// `k` is how many real pixels one design pixel takes on this screen, and `room` is how many the screen is high.
+/// An answer rather than a label. It's set smaller, so it all fits.
+pub fn long(text: &str) -> bool { text.len() > 90 }
+
 pub fn paint_all(u: &Ui, k: f32, room: f32) -> Painted {
     let k = k * u.size;
     let big = 27.0;
@@ -167,12 +170,14 @@ pub fn paint_all(u: &Ui, k: f32, room: f32) -> Painted {
     };
     let ask = u.mode == Mode::Ask;
     let max = 620.0;
-    let mut lines = wrap(shown, big, true, max);
-    if lines.len() > 3 { let n = lines.len() - 3; if u.mode == Mode::Hearing { lines.drain(..n); } else { lines.truncate(3); lines[2].push('…') } }
-    let tw = lines.iter().map(|l| width(l, big, true)).fold(0.0, f32::max);
-    let note_w = if u.note.is_empty() || calm { 0.0 } else { width(&u.note, 18.0, false) + 18.0 };
+    let answer = u.mode == Mode::Done && long(shown);
+    let (big, bold, step, most) = if answer { (23.0, false, 30.0, 8) } else { (big, true, 33.0, 3) };
+    let mut lines = wrap(shown, big, bold, max);
+    if lines.len() > most { let n = lines.len() - most; if u.mode == Mode::Hearing { lines.drain(..n); } else { lines.truncate(most); lines[most - 1].push('…') } }
+    let tw = lines.iter().map(|l| width(l, big, bold)).fold(0.0, f32::max);
+    let note_w = if u.note.is_empty() || calm || answer { 0.0 } else { width(&u.note, 18.0, false) + 18.0 };
     let extra = if ask { width("Yes", 20.0, true) + width("No", 20.0, true) + 60.0 + 26.0 } else if u.mode == Mode::Working { 88.0 } else { 0.0 };
-    let bar_h = 64.0 + (lines.len() as f32 - 1.0) * 33.0;
+    let bar_h = 64.0 + (lines.len() as f32 - 1.0) * step;
     let bar_w = (66.0 + tw + note_w + extra + 58.0).max(196.0);
     let rows = u.rows.len() as f32;
     let panel_h = 76.0 + rows * ROW + 26.0 + 3.0 * ROW + 70.0;
@@ -201,9 +206,9 @@ pub fn paint_all(u: &Ui, k: f32, room: f32) -> Painted {
     }
     p.hit(x, 10.0, 60.0, bar_h, Hit::Power);
 
-    let top = cy - (lines.len() as f32 - 1.0) * 16.5;
+    let top = cy - (lines.len() as f32 - 1.0) * step / 2.0;
     let tint = if calm { DIM } else if u.mode == Mode::Problem { FLAME } else { PAPER };
-    for (i, l) in lines.iter().enumerate() { p.text(l, x + 64.0, top + i as f32 * 33.0, big, true, tint); }
+    for (i, l) in lines.iter().enumerate() { p.text(l, x + 64.0, top + i as f32 * step, big, bold, tint); }
     let mut right = x + bar_w - 20.0;
     // Settings: two sliders.
     for (dy, dot) in [(-5.0, 6.0), (5.0, -6.0)] {
@@ -315,7 +320,8 @@ mod tests {
 
     #[test]
     fn every_state_draws_and_its_buttons_are_inside() {
-        for (m, t) in [(Mode::Idle, ""), (Mode::Hearing, "close every tab except the crazy uncle one and the other one that has the really long name about trains in it please"), (Mode::Working, "Drawing"), (Mode::Done, "Opened Google Chrome"), (Mode::Ask, "Send it to Sam?"), (Mode::Problem, "Calculator isn't installed on this PC")] {
+        for (m, t) in [(Mode::Idle, ""), (Mode::Hearing, "close every tab except the crazy uncle one and the other one that has the really long name about trains in it please"), (Mode::Working, "Drawing"), (Mode::Done, "Opened Google Chrome"), (Mode::Ask, "Send it to Sam?"), (Mode::Problem, "Calculator isn't installed on this PC"),
+            (Mode::Done, "Yes, it was a good one. You were two nil down at half time and still won three two, and the winner came in the last minute. The first half was poor though, because they kept getting in behind on the left.")] {
             for panel in [false, true] {
                 let p = paint_all(&sample(m, t, panel), 1.5, 1e4);
                 assert!(paint_all(&sample(m, t, true), 1.5, 700.0).pix.height() <= 701, "{m:?}: Quit is off the bottom");

@@ -4,7 +4,7 @@ use crate::{tube::{self, Channel},
     brain::{self, Account, Brain, everyone},
     ears::{self, Heard},
     gpt, instant, local, names, os,
-    ui::{Hit, Mode, Painted, Row, Ui, paint_all},
+    ui::{self, Hit, Mode, Painted, Row, Ui, paint_all},
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -156,7 +156,7 @@ impl App {
             // Clear it once there's been time to read it, unless something newer is showing.
             // A question lapses too, so a "yeah" said to someone else later can't set it off.
             let (me, n) = (self.clone(), self.turn.fetch_add(1, Relaxed) + 1);
-            let hold = Duration::from_millis(if mode == Mode::Ask { 20_000 } else { 2600 + 45 * text.len() as u64 });
+            let hold = Duration::from_millis(if mode == Mode::Ask { 20_000 } else { 2600 + if ui::long(text) { 65 } else { 45 } * text.len() as u64 });
             thread::spawn(move || {
                 thread::sleep(hold);
                 if me.turn.load(Relaxed) != n { return }
@@ -566,7 +566,8 @@ impl App {
         instant::stop(t) || (!self.unnamed(t) && self.plan(t).1.is_empty()) || (instant::yes_no(t).is_some() && self.asking.lock().unwrap().is_some())
     }
 
-    fn recent(&self) -> bool { self.now.lock().unwrap().as_ref().is_some_and(|j| j.settled.load(Relaxed) && (j.acted.load(Relaxed) || j.yes || instant::for_us(&j.text, false))) || self.last.lock().unwrap().elapsed() < Duration::from_secs(12) }
+    /// Just after something was done or while an answer is showing, what's said next is probably for Presto too.
+    fn recent(&self) -> bool { { let u = self.ui.lock().unwrap(); u.mode == Mode::Done && ui::long(&u.text) } || self.now.lock().unwrap().as_ref().is_some_and(|j| j.settled.load(Relaxed) && (j.acted.load(Relaxed) || j.yes || instant::for_us(&j.text, false))) || self.last.lock().unwrap().elapsed() < Duration::from_secs(12) }
 
     /// The user wants to be called by name first, and wasn't.
     fn unnamed(&self, t: &str) -> bool { self.cfg.lock().unwrap().name_only && !instant::clean(t).0 }
@@ -814,6 +815,8 @@ impl App {
                     while let Some(i) = buf.find('\n') { let l: String = buf.drain(..=i).collect(); line(&l) }
                     // Act the moment an action is complete rather than waiting for the next line to begin.
                     if buf.trim_end().ends_with('}') && read(&buf).is_some() { line(&std::mem::take(&mut buf)) }
+                    // An answer shows as it's written, not once it's finished.
+                    if let Some(s) = saying(&buf).filter(|_| j.settled.load(Relaxed) && !j.acted.load(Relaxed) && !j.stop.load(Relaxed)) { self.show(|u| { u.mode = Mode::Done; u.text = s; u.note.clear() }) }
                 });
                 line(&buf);
                 r
@@ -982,6 +985,15 @@ fn key_page(name: &str) -> &'static str {
     match name { "Cloudflare" => "https://dash.cloudflare.com/?to=/:account/ai/workers-ai", "Groq" => "https://console.groq.com/keys", "Gemini" => "https://aistudio.google.com/apikey", "OpenRouter" => "https://openrouter.ai/settings/keys", _ => "https://platform.deepseek.com/api_keys" }
 }
 
+/// The words so far of an answer that's still being written, up to the last whole one.
+fn saying(line: &str) -> Option<String> {
+    let (head, s) = line.split_once("\"say\"")?;
+    if !head.contains("\"done\"") { return None }
+    let s = s.trim_start_matches([':', ' ']).strip_prefix('"')?;
+    let s = &s[..s.rfind(' ')?];
+    Some(s.replace("\\n", " ").replace("\\\"", "\"").trim_end_matches('\\').into())
+}
+
 fn get_page(kind: &str) -> &'static str {
     match kind { "claude" => "https://code.claude.com/docs/en/setup", "grok" => "https://x.ai/cli", "kimi" => "https://www.kimi.com/code", _ => "https://qwen.ai/qwencode" }
 }
@@ -989,6 +1001,14 @@ fn get_page(kind: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_shows_while_it_is_written() {
+        assert_eq!(saying(r#"{"do":"done","say":"It was \"clo"#).as_deref(), Some("It was"));
+        assert_eq!(saying(r#"{"do":"done","say":"It was \"close\" at the"#).as_deref(), Some("It was \"close\" at"));
+        assert_eq!(saying(r#"{"do": "done", "say": "Not bad at"#).as_deref(), Some("Not bad"));
+        for s in [r#"{"do":"done","say":"Yes"#, r#"{"do":"open","app":"Paint an"#, ""] { assert_eq!(saying(s), None, "{s}") }
+    }
 
     #[test]
     fn saved_accounts_are_brought_up_to_date() {
