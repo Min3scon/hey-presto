@@ -33,6 +33,7 @@ model=sherpa-onnx-nemo-parakeet_tdt_transducer_110m-en-36000-int8
 [ -d "target/$model" ] || curl -fsSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$model.tar.bz2" | tar xj -C target
 cp "target/$model"/{encoder.int8.onnx,decoder.int8.onnx,joiner.int8.onnx,tokens.txt} "$in/Resources/speech/"
 cp LICENSE CREDITS.md "$in/Resources/"
+cp assets/bpe.vocab "$in/Resources/speech/"
 
 mkdir -p target/icon.iconset
 for s in 16 32 128 256 512; do
