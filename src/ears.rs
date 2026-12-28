@@ -1,4 +1,5 @@
 //! Listens and turns speech into words on this computer. Sleeps while the room is quiet.
+#![allow(deprecated)] // name() is the only name cpal gives that matches the ones already saved in settings
 use anyhow::{Result, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use sherpa_onnx::{OnlineRecognizer, OnlineRecognizerConfig, OnlineStream};
@@ -144,7 +145,7 @@ pub fn listen(model: &Path, mic: &str, quick: impl Fn(&str) -> bool + Send + 'st
     let host = cpal::default_host();
     let dev = host.input_devices()?.find(|d| !mic.is_empty() && d.name().is_ok_and(|n| n == mic)).or_else(|| host.default_input_device()).ok_or_else(|| anyhow!("No microphone found"))?;
     let conf = dev.default_input_config()?;
-    let (rate, ch) = (conf.sample_rate().0 as i32, conf.channels() as usize);
+    let (rate, ch) = (conf.sample_rate() as i32, conf.channels() as usize);
     let rec = Recogniser::new(model)?;
     let (tx, rx) = channel::<Vec<f32>>();
     std::thread::Builder::new().name("ears".into()).spawn(move || work(rx, rate, rec, quick, out))?;

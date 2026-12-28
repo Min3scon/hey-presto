@@ -150,7 +150,7 @@ impl Warm {
 }
 
 fn system() -> String {
-    let mac = "\nThis is a Mac. Shortcuts use cmd, not ctrl. There is no Paint: to draw, open https://jspaint.app first, then draw.";
+    let mac = "\nThis is a Mac. Shortcuts use cmd, not ctrl. There is no Paint: to draw, open https://jspaint.app first, then draw. Drawings there are black outlines only, so leave out \"color\" and \"fill\" and never promise colours. When an Apple app such as TextEdit or Pages asks about a file that was never saved, its \"Don't Save\" button is called \"Delete\".";
     format!("{PROMPT}{}", if cfg!(target_os = "macos") { mac } else { "\nThis is a Windows PC. To draw, open Paint first." })
 }
 

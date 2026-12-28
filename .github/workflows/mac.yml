@@ -1,0 +1,102 @@
+name: Mac
+on:
+  push:
+    branches: [mac]
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: test-${{ hashFiles('Cargo.lock') }}
+      - run: cargo test --locked
+      - name: The bar
+        run: |
+          mkdir -p shots
+          cargo build --locked
+          (RUST_BACKTRACE=1 cargo run --locked; echo "ended with $?") &
+          sleep 12
+          screencapture -x shots/bar.png
+          pgrep -l hey-presto
+          cargo test --locked works_the_bar -- --ignored
+          pgrep -l hey-presto
+          pkill hey-presto || true
+      - name: Work a real app
+        if: always()
+        timeout-minutes: 4
+        run: |
+          sw_vers
+          mkdir -p shots
+          cargo test --locked works_ -- --ignored --skip works_the_bar --nocapture --test-threads=1
+      - if: always()
+        run: screencapture -x shots/after-test.png
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: test-screenshots, path: shots }
+
+  package:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: package-${{ hashFiles('Cargo.lock') }}
+      - run: packaging/mac.sh
+      - uses: actions/upload-artifact@v4
+        with: { name: Hey-Presto-Mac, path: dist/Hey-Presto-Mac.zip }
+
+      - name: What the app is made of
+        run: |
+          app="dist/Hey Presto.app/Contents"
+          du -sh "$app" dist/Hey-Presto-Mac.zip
+          mkdir -p shots; sips -s format png "$app/Resources/icon.icns" --out shots/icon.png
+          lipo -info "$app/MacOS/Hey Presto" "$app"/Frameworks/*
+          otool -L "$app/MacOS/Hey Presto" "$app"/Frameworks/libsherpa* | grep -v "/System\|/usr/lib"
+          otool -l "$app/MacOS/Hey Presto" | grep -A2 LC_RPATH
+          for f in "$app/MacOS/Hey Presto" "$app"/Frameworks/*; do vtool -show-build "$f" | grep -E "architecture|minos"; done
+          codesign -dv --entitlements - "dist/Hey Presto.app"
+
+      - name: Hear
+        # Before the app opens. With its microphone question on the screen, this got stuck.
+        run: |
+          app="dist/Hey Presto.app/Contents/MacOS/Hey Presto"
+          say -o said.wav --file-format=WAVE --data-format=LEI16@16000 "open text edit"
+          "$app" hear said.wav | tee heard.txt
+          grep -qi "open text" heard.txt
+          perl -e 'alarm 40; exec @ARGV' "$app" hear || echo "NOT CHECKED: the microphone didn't open on this machine"
+
+      - name: Still open after 15 seconds
+        run: |
+          mkdir -p shots
+          # Opened the way a person would, so it has none of the permissions the runner gives its own shell.
+          open --stdout said.txt --stderr said.txt "dist/Hey Presto.app"
+          sleep 15
+          pid=$(pgrep -x "Hey Presto") || { echo "It closed"; cat said.txt; sleep 5; tail -n +2 ~/Library/Logs/DiagnosticReports/Hey*.ips | jq '{exception, termination, asi, crashed: [.threads[] | select(.triggered) | .name, .queue, (.frames[] | "\(.imageIndex) \(.symbol // .imageOffset)")], images: [.usedImages[].name]}'; exit 1; }
+          screencapture -x shots/opened.png
+          top -l 2 -s 5 -pid "$pid" -stats pid,command,cpu,mem | tail -1
+          open "dist/Hey Presto.app"; sleep 2
+          echo "copies running: $(pgrep -x "Hey Presto" | wc -l)"
+
+      - name: See and do
+        run: |
+          app="dist/Hey Presto.app/Contents/MacOS/Hey Presto"
+          "$app" see
+          "$app" do "open TextEdit"
+          "$app" see
+          screencapture -x shots/textedit.png
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: screenshots, path: shots }
