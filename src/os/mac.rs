@@ -139,7 +139,8 @@ pub fn screens() -> Vec<[i32; 4]> {
 
 /// Such as "en_GB".
 pub fn region() -> String {
-    std::process::Command::new("defaults").args(["read", "-g", "AppleLocale"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "unknown".into())
+    static IT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    IT.get_or_init(|| std::process::Command::new("defaults").args(["read", "-g", "AppleLocale"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "unknown".into())).clone()
 }
 
 /// The time in UTC, for the log.
@@ -241,8 +242,9 @@ fn by_title(name: &str) -> Option<W> {
     let n = name.to_lowercase();
     let mut all = list();
     let i = all.iter().position(|w| w.title.to_lowercase() == n)
-        .or_else(|| all.iter().position(|w| w.title.to_lowercase().contains(&n)))
-        .or_else(|| all.iter().position(|w| squash(&w.app) == squash(name)))?;
+        // "Word" is Microsoft Word, and "Chrome" is Google Chrome.
+        .or_else(|| { let n = squash(name); all.iter().position(|w| squash(&w.app) == n).or_else(|| all.iter().position(|w| n.len() > 2 && squash(&w.app).ends_with(&n))) })
+        .or_else(|| all.iter().position(|w| super::has_words(&w.title, name)))?;
     Some(all.swap_remove(i))
 }
 
@@ -534,6 +536,12 @@ fn blank(page: Rect) -> Option<Rect> {
 
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" { fn IsSecureEventInputEnabled() -> u8; }
+
+/// The name of the box that typing goes into.
+pub fn focused_name() -> String {
+    let Some(e) = front().and_then(|w| ax::<AXUIElement>(&app(w.pid), "AXFocusedUIElement")) else { return String::new() };
+    ["AXTitle", "AXDescription", "AXPlaceholderValue"].iter().filter_map(|a| ax::<CFString>(&e, a)).map(|s| s.to_string()).collect::<Vec<_>>().join(" ")
+}
 
 pub fn password_focused() -> bool {
     match front().and_then(|w| ax::<AXUIElement>(&app(w.pid), "AXFocusedUIElement")) {

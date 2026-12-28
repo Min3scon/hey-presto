@@ -14,6 +14,13 @@ pub use self::{mac::*, mac_ui::{Hooks, SHARP, bar_rect, mark, only_one, point, q
 
 pub type Pt = [i32; 2];
 
+/// Is this name in the title, starting where a word starts? "Word" isn't in "Crossword".
+fn has_words(title: &str, name: &str) -> bool {
+    let clean = |s: &str| s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    let n = clean(name);
+    !n.is_empty() && format!(" {}", clean(title)).contains(&format!(" {n}"))
+}
+
 #[derive(Clone)]
 pub struct Win { pub title: String, pub app: String, pub front: bool, pub rect: [i32; 4] }
 
@@ -45,4 +52,13 @@ pub fn best_match(want: &str, names: &[&str]) -> Option<usize> {
         99
     };
     names.iter().enumerate().map(|(i, n)| (score(n), n.len(), i)).filter(|x| x.0 < 99).min().map(|x| x.2)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_name_has_to_start_where_a_word_does() {
+        for (t, n) in [("Document1 - Word", "word"), ("(3) Lofi beats - YouTube - Google Chrome", "youtube"), ("notes.txt - Notepad", "Notes"), ("Quiz: part 2", "quiz part")] { assert!(super::has_words(t, n), "{n}") }
+        for (t, n) in [("Daily Crossword - Google Chrome", "word"), ("Notepad", ""), ("Discord", "cord")] { assert!(!super::has_words(t, n), "{n}") }
+    }
 }
