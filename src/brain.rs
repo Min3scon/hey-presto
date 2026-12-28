@@ -7,11 +7,13 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
-    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc::{Receiver, channel}},
-    time::{Duration, Instant},
+    sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, Ordering}, mpsc::{Receiver, RecvTimeoutError, channel}},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub const PROMPT: &str = include_str!("prompt.txt");
+/// Free models need a few more words to choose the right first step.
+const EXTRA: &str = include_str!("extra.txt");
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Account {
@@ -42,18 +44,71 @@ impl Account {
         Some(match self.kind.as_str() { "claude" => "claude auth login", "chatgpt" => "codex login", "grok" => "grok login", "qwen" => "qwen auth", "kimi" => "kimi login", _ => return None })
     }
     pub fn ready(&self) -> bool {
-        match self.program() { Some(p) => find(p).is_some(), None => os::secret(&self.name).is_some() || self.url.contains("//localhost") || self.url.contains("//127.0.0.1") }
+        match self.program() { Some(p) => find(p).is_some(), None => self.wants().is_none() }
     }
+    /// The account ID and key somebody pasted. Only Cloudflare needs the ID, and the two are kept together as "ID key".
+    fn saved(&self) -> (String, String) {
+        let s = secret(&self.name).unwrap_or_default();
+        match s.split_once(' ') { Some((id, key)) => (id.into(), key.into()), None => (String::new(), s) }
+    }
+    /// What still has to be pasted before it can be used.
+    pub fn wants(&self) -> Option<&'static str> {
+        if self.url.contains("//localhost") || self.url.contains("//127.0.0.1") { return None }
+        let (id, key) = self.saved();
+        match (self.url.contains("{id}") && id.is_empty(), key.is_empty()) {
+            (false, false) => None,
+            (true, false) => Some("still needs the account ID"),
+            (false, true) if !id.is_empty() => Some("still needs the token"),
+            _ => Some("no key yet"),
+        }
+    }
+    /// Whether this looks like a key, and not just whatever was copied last.
+    pub fn fits(&self, t: &str) -> bool {
+        t.len() > 15 && t.len() < 400 && !t.contains(char::is_whitespace)
+            && (!self.url.contains("{id}") || account_id(t).is_some() || t.len() >= 40 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)))
+    }
+    /// Saves what was copied. Cloudflare's two halves can come in either order, and its token may be able to tell us the ID.
+    pub fn keep(&self, copied: &str) -> Result<()> {
+        let Some((accounts, _)) = self.url.split_once("/{id}") else { return os::set_secret(&self.name, copied) };
+        let (id, key) = join(self.saved(), copied, || own_id(accounts, copied));
+        os::set_secret(&self.name, &format!("{id} {key}"))
+    }
+}
+
+/// The tests never touch the real keys.
+fn secret(name: &str) -> Option<String> {
+    if !cfg!(test) { return os::secret(name) }
+    Some(match name { "Cloudflare" => "0123456789abcdef0123456789abcdef a-token", "Half" => " a-token", "Other half" => "0123456789abcdef0123456789abcdef ", "Groq" => "a-key", _ => return None }.into())
+}
+
+/// Cloudflare's account ID is 32 letters and numbers. It's also in the address of every page there, so copying that works too.
+fn account_id(t: &str) -> Option<String> {
+    t.split(|c: char| !c.is_ascii_alphanumeric()).find(|w| w.len() == 32 && w.bytes().all(|b| b.is_ascii_hexdigit())).map(Into::into)
+}
+
+/// Puts what was copied with the half already there. A new token may belong to another account, so its own ID wins.
+fn join((id, key): (String, String), copied: &str, own: impl FnOnce() -> Option<String>) -> (String, String) {
+    match account_id(copied) { Some(i) => (i, key), None => (own().unwrap_or(id), copied.into()) }
+}
+
+/// Asks Cloudflare which account a token belongs to. Not every token is allowed to say, and it could be more than one.
+fn own_id(accounts: &str, token: &str) -> Option<String> {
+    let v: Value = client().get(accounts).header("Authorization", format!("Bearer {token}")).call().ok()?.body_mut().read_json().ok()?;
+    match v["result"].as_array()?.as_slice() { [one] => account_id(one["id"].as_str()?), _ => None }
 }
 
 pub fn everyone() -> Vec<Account> {
     vec![
         Account::cli("claude"), Account::cli("chatgpt"), Account::cli("grok"), Account::cli("kimi"), Account::cli("qwen"),
-        Account::key("Groq", "https://api.groq.com/openai/v1", "qwen/qwen3.8-27b"),
-        Account::key("Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.5-flash-lite"),
+        Account::key("Cloudflare", "https://api.cloudflare.com/client/v4/accounts/{id}/ai/v1", "@cf/google/gemma-4-26b-a4b-it"),
         Account::key("OpenRouter", "https://openrouter.ai/api/v1", "google/gemma-4-26b-a4b-it:free"),
         Account::key("DeepSeek", "https://api.deepseek.com/v1", "deepseek-flash"),
     ]
+}
+
+/// No longer offered: their terms rule out consumers, or free use in the UK. A key saved earlier still works.
+pub fn retired() -> [Account; 2] {
+    [Account::key("Groq", "https://api.groq.com/openai/v1", "qwen/qwen3.8-27b"), Account::key("Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.5-flash-lite")]
 }
 
 /// Finds an AI company's own command-line app without starting a shell.
@@ -265,13 +320,21 @@ fn once(a: &Account, dir: &Path, ask: &str, pictures: &[Vec<u8>], stop: &AtomicB
 /// Web requests through the system's own security, waiting at most this many seconds for an answer to begin.
 pub fn web_client(secs: u64) -> ureq::Agent {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-    ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(6))).timeout_recv_response(Some(Duration::from_secs(secs))).http_status_as_error(false)
+    // A lost connection says nothing, so the whole answer has a limit too. Cloudflare closes a quiet connection after 400 seconds.
+    ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(6))).timeout_recv_response(Some(Duration::from_secs(secs))).timeout_recv_body(Some(Duration::from_secs(secs * 4)))
+        .max_idle_age(Duration::from_secs(300)).http_status_as_error(false)
         .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build()).build().into()
 }
 
-/// Any service that speaks the common chat format: Groq, Gemini, OpenRouter, DeepSeek, or a model on this computer.
+/// One client for every AI request, so its connection stays open between the steps of a job.
+fn client() -> &'static ureq::Agent {
+    static C: OnceLock<ureq::Agent> = OnceLock::new();
+    C.get_or_init(|| web_client(40))
+}
+
+/// Any service that speaks the common chat format: Cloudflare, OpenRouter, DeepSeek, or a model on this computer.
 fn web(a: &Account, past: &[(String, String)], ask: &str, pictures: &[Vec<u8>], stop: &AtomicBool, say: &mut dyn FnMut(&str)) -> Result<()> {
-    let mut messages = vec![json!({"role":"system","content":system()})];
+    let mut messages = vec![json!({"role":"system","content":system() + "\n" + EXTRA})];
     for (u, r) in past { messages.push(json!({"role":"user","content":u})); messages.push(json!({"role":"assistant","content":r})) }
     messages.push(if pictures.is_empty() { json!({"role":"user","content":ask}) } else {
         let mut c = vec![json!({"type":"text","text":ask})];
@@ -281,31 +344,72 @@ fn web(a: &Account, past: &[(String, String)], ask: &str, pictures: &[Vec<u8>], 
     });
     let mut body = json!({"model":a.model,"messages":messages,"stream":true});
     // Thinking first would make every step slower.
-    match a.name.as_str() { "Groq" => body["reasoning_effort"] = json!("none"), "OpenRouter" => body["reasoning"] = json!({"effort":"none"}), _ => {} }
-    let mut r = web_client(40).post(format!("{}/chat/completions", a.url.trim_end_matches('/'))).header("Authorization", format!("Bearer {}", os::secret(&a.name).unwrap_or_default())).send_json(body)?;
-    if r.status().as_u16() >= 400 {
-        let code = r.status().as_u16();
-        // Many free models can only read. The list of controls is usually enough for them.
-        if !pictures.is_empty() && matches!(code, 400 | 404 | 413 | 415 | 422) { return web(a, past, ask, &[], stop, say) }
-        let v: Value = r.body_mut().read_json().unwrap_or_default();
-        let why = v["error"]["message"].as_str().or(v[0]["error"]["message"].as_str()).unwrap_or("no reason given");
-        bail!("{} said no ({code}{}): {why}", a.label(), if code == 429 { ", limit reached" } else { "" })
+    match a.name.as_str() {
+        "Groq" => body["reasoning_effort"] = json!("none"),
+        "OpenRouter" => body["reasoning"] = json!({"effort":"none"}),
+        // It doesn't say how short an answer is cut if nobody asks for a length, and a drawing is long.
+        "Cloudflare" => { body["chat_template_kwargs"] = json!({"enable_thinking":false}); body["max_completion_tokens"] = json!(4000); body["temperature"] = json!(0) }
+        _ => {}
     }
-    for l in BufReader::new(r.body_mut().as_reader()).lines() {
+    // Nothing can interrupt a wait for the network, so it happens on its own thread, and "stop" just walks away from it.
+    let (tx, rx) = channel();
+    let a = a.clone();
+    let name = a.label().to_string();
+    std::thread::spawn(move || if let Err(e) = fetch(&a, body, |l| tx.send(Ok(l)).is_ok()) { let _ = tx.send(Err(e)); });
+    let (mut last, mut begun) = (Instant::now(), false);
+    loop {
         if stop.load(Ordering::Relaxed) { return Ok(()) }
-        let l = l?;
+        let l = match rx.recv_timeout(Duration::from_millis(30)) {
+            Ok(l) => l?,
+            Err(RecvTimeoutError::Timeout) if begun && last.elapsed() > Duration::from_secs(15) => bail!("{name} went quiet"),
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        };
+        (last, begun) = (Instant::now(), true);
         let Some(d) = l.strip_prefix("data:") else { continue };
         if let Ok(v) = serde_json::from_str::<Value>(d.trim()) { if let Some(t) = v["choices"][0]["delta"]["content"].as_str() { say(t) } }
     }
-    Ok(())
 }
 
-/// How long to leave an account alone after an error, and why in plain words.
+/// Sends a request and hands over the answer line by line, for as long as `line` wants more.
+fn fetch(a: &Account, mut body: Value, line: impl Fn(String) -> bool) -> Result<()> {
+    let (id, key) = a.saved();
+    let at = format!("{}/chat/completions", a.url.trim_end_matches('/').replace("{id}", &id));
+    let send = |b: &Value| client().post(&at).header("Authorization", format!("Bearer {key}")).send_json(b);
+    loop {
+        // The service may have closed the connection that was kept. No answer has begun, so asking once more is safe.
+        let mut r = send(&body).or_else(|e| if closed(&e) { send(&body) } else { Err(e) })?;
+        let code = r.status().as_u16();
+        if code < 400 {
+            for l in BufReader::new(r.body_mut().as_reader()).lines() { if !line(l?) { break } }
+            return Ok(());
+        }
+        let v: Value = r.body_mut().read_json().unwrap_or_default();
+        // Many free models can only read. The list of controls is usually enough for them.
+        let ask = &mut body["messages"].as_array_mut().unwrap().last_mut().unwrap()["content"];
+        if ask.is_array() && matches!(code, 400 | 404 | 413 | 415 | 422) { *ask = ask[0]["text"].take(); continue }
+        let why = v["error"]["message"].as_str().or(v[0]["error"]["message"].as_str()).or(v["errors"][0]["message"].as_str()).unwrap_or("no reason given");
+        if code == 401 || code == 403 && ["authentic", "token", "key"].iter().any(|w| why.to_lowercase().contains(w)) { bail!("{} didn't accept the key", a.label()) }
+        bail!("{} said no ({code}{}): {why}", a.label(), if code == 429 { ", limit reached" } else { "" })
+    }
+}
+
+fn closed(e: &ureq::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(e, ureq::Error::Io(e) if matches!(e.kind(), UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe | NotConnected))
+}
+
+/// How many seconds to leave an account alone after an error, and why in plain words.
 fn trouble(e: &str) -> (u64, &'static str) {
     let low = e.to_lowercase();
-    if ["limit", "quota", "429", "credit", "usage", "exceeded"].iter().any(|w| low.contains(w)) { return (30, "limit reached") }
-    if ["log in", "login", "sign in", "401", "token", "authenticat", "unauthorized", "api key"].iter().any(|w| low.contains(w)) { return (24 * 60, "needs signing in") }
-    (1, "not answering")
+    let says = |w: &[&str]| w.iter().any(|w| low.contains(w));
+    if says(&["didn't accept the key"]) { return (86400, "wrong key") }
+    // Cloudflare and OpenRouter both count by the day in UTC.
+    if says(&["daily free allocation", "free-models-per-day"]) { return (86400 - SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_secs() % 86400), "used up for today") }
+    if says(&["temporarily", "per-min", "per minute"]) { return (60, "busy") }
+    if says(&["limit", "quota", "429", "credit", "usage", "exceeded"]) { return (30 * 60, "limit reached") }
+    if says(&["log in", "login", "sign in", "401", "token", "authenticat", "unauthorized", "api key"]) { return (86400, "needs signing in") }
+    (60, "not answering")
 }
 
 /// Finds out whether an account really works, by asking it something tiny. Gives its state in a word or two.
@@ -330,9 +434,11 @@ pub struct Brain {
     accounts: Vec<Account>,
     warm: Arc<Mutex<Option<Warm>>>,
     /// Accounts to leave alone until a time, after a limit or a failure.
-    resting: Vec<(String, Instant, String)>,
+    resting: Vec<(String, SystemTime, String)>,
     past: Vec<(String, String)>,
     renewing: Arc<AtomicBool>,
+    /// The web service last reached, and when.
+    reached: Mutex<Option<(String, Instant)>>,
     pub used: String,
 }
 
@@ -342,7 +448,7 @@ impl Brain {
         std::fs::create_dir_all(dir.join(".claude"))?;
         // Coding plugins the user may have would slow Claude down and change how it answers here.
         std::fs::write(dir.join(".claude/settings.json"), json!({"enabledPlugins": plugins().into_iter().filter(|p| !p.starts_with("project-boundary")).map(|p| (p, false)).collect::<std::collections::BTreeMap<_, _>>()}).to_string())?;
-        Ok(Self { dir, accounts, warm: Arc::default(), resting: vec![], past: vec![], renewing: Arc::default(), used: String::new() })
+        Ok(Self { dir, accounts, warm: Arc::default(), resting: vec![], past: vec![], renewing: Arc::default(), reached: Mutex::default(), used: String::new() })
     }
 
     pub fn set(&mut self, a: Vec<Account>) {
@@ -350,31 +456,43 @@ impl Brain {
     }
 
     fn order(&self) -> Vec<Account> {
-        let now = Instant::now();
+        let now = SystemTime::now();
         self.accounts.iter().filter(|a| a.on && a.ready() && !self.resting.iter().any(|r| r.0 == a.label() && r.1 > now)).cloned().collect()
     }
 
     /// Leave this account alone for a while, so later requests don't wait for it to fail again.
     pub fn rest(&mut self, label: &str, why: &str) -> &'static str {
-        let (mins, note) = trouble(why);
+        let (secs, note) = trouble(why);
         self.resting.retain(|r| r.0 != label);
-        self.resting.push((label.into(), Instant::now() + Duration::from_secs(mins * 60), note.into()));
+        // By the clock on the wall, because the other kind stands still while a Mac sleeps.
+        self.resting.push((label.into(), SystemTime::now() + Duration::from_secs(secs), note.into()));
         note
     }
 
     pub fn resting(&self) -> Vec<(String, String)> {
-        self.resting.iter().filter(|r| r.1 > Instant::now()).map(|r| (r.0.clone(), r.2.clone())).collect()
+        self.resting.iter().filter(|r| r.1 > SystemTime::now()).map(|r| (r.0.clone(), r.2.clone())).collect()
     }
 
-    /// Start Claude in the background if it's next in line, so it's ready by the time the user finishes speaking.
+    /// Start Claude in the background if it's next in line, or open the connection to a web service, so it's ready by the time the user finishes speaking.
     pub fn warm_up(&self) {
-        let Some(a) = self.order().first().filter(|a| a.kind == "claude").cloned() else { return };
+        let Some(a) = self.order().into_iter().next() else { return };
+        if a.kind == "key" { return self.reach(&a) }
+        if a.kind != "claude" { return }
         let (w, dir) = (self.warm.clone(), self.dir.clone());
         std::thread::spawn(move || {
             let mut w = w.lock().unwrap();
             if w.as_mut().is_some_and(|w| w.child.try_wait().ok().flatten().is_none()) { return }
             *w = Warm::ready(&dir, &a);
         });
+    }
+
+    /// Opens the connection, or finds out whether the one left idle still works. It sends no key, so it uses none of the allowance.
+    fn reach(&self, a: &Account) {
+        let mut r = self.reached.lock().unwrap();
+        if r.as_ref().is_some_and(|r| r.0 == a.label() && r.1.elapsed() < Duration::from_secs(20)) { return }
+        *r = Some((a.label().into(), Instant::now()));
+        let at = a.url.split("/{id}").next().unwrap_or_default().to_string();
+        std::thread::spawn(move || { let _ = client().head(at).config().timeout_global(Some(Duration::from_secs(5))).build().call(); });
     }
 
     pub fn wait_until_warm(&self) { drop(self.warm.lock()) }
@@ -427,6 +545,7 @@ impl Brain {
             match r {
                 Ok(()) => {
                     self.used = a.label().into();
+                    if a.kind == "key" { *self.reached.lock().unwrap() = Some((self.used.clone(), Instant::now())) }
                     self.past.push((format!("USER SAID: {}", said(text)), got));
                     if self.past.len() > 20 { self.past.remove(0); }
                     return Ok(());
@@ -434,8 +553,9 @@ impl Brain {
                 // Part of the job may already be done, so another AI must not start it again.
                 Err(e) if !got.is_empty() => return Err(e),
                 Err(e) => {
-                    why = e.to_string();
-                    self.rest(a.label(), &why);
+                    let note = self.rest(a.label(), &e.to_string());
+                    // A web service's own words are for programmers.
+                    why = if a.kind == "key" && note != "not answering" { format!("{}: {note}", a.label()) } else { e.to_string() };
                 }
             }
         }
@@ -468,24 +588,45 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
 
-    /// A stand-in AI service that gives one fixed reply to every request.
-    fn fake(status: &'static str, body: &'static str) -> String {
+    fn reply(status: &str, body: &str) -> String { format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}", body.len()) }
+
+    /// A stand-in AI service. `answer` gets the number of the connection and the request, and gives back what to send and whether to stay connected.
+    fn serve(answer: impl Fn(usize, &str) -> (String, bool) + Send + Sync + 'static) -> String {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = format!("http://{}/v1", l.local_addr().unwrap());
-        std::thread::spawn(move || for s in l.incoming() {
-            let mut s = s.unwrap();
-            let mut r = BufReader::new(s.try_clone().unwrap());
-            let mut len = 0;
-            loop {
-                let mut h = String::new();
-                r.read_line(&mut h).unwrap();
-                if let Some(n) = h.to_lowercase().strip_prefix("content-length:") { len = n.trim().parse().unwrap() }
-                if h == "\r\n" || h.is_empty() { break }
-            }
-            r.read_exact(&mut vec![0; len]).unwrap();
-            write!(s, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        let answer = Arc::new(answer);
+        std::thread::spawn(move || for (n, s) in l.incoming().enumerate() {
+            let (mut s, answer) = (s.unwrap(), answer.clone());
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                loop {
+                    let (mut all, mut len) = (String::new(), 0);
+                    loop {
+                        let mut h = String::new();
+                        if r.read_line(&mut h).unwrap_or(0) == 0 { return }
+                        if let Some(n) = h.to_lowercase().strip_prefix("content-length:") { len = n.trim().parse().unwrap() }
+                        all += &h;
+                        if h == "\r\n" { break }
+                    }
+                    let mut body = vec![0; len];
+                    r.read_exact(&mut body).unwrap();
+                    all += &String::from_utf8_lossy(&body);
+                    let (say, stay) = answer(n, &all);
+                    let _ = s.write_all(say.as_bytes());
+                    if !stay { let _ = s.shutdown(std::net::Shutdown::Both); return }
+                }
+            });
         });
         at
+    }
+
+    /// One that gives the same reply to every request.
+    fn fake(status: &'static str, body: &'static str) -> String { serve(move |_, _| (reply(status, body), true)) }
+
+    fn run(b: &mut Brain) -> (Result<()>, String) {
+        let mut got = String::new();
+        let r = b.ask("USER SAID: hi", &[], false, &AtomicBool::new(false), &mut |s| got += s);
+        (r, got)
     }
 
     fn brain(a: Vec<Account>) -> Brain {
@@ -509,6 +650,7 @@ mod tests {
             Account::key("Fresh", &fake("200 OK", GOOD), "m"),
         ]);
         let mut got = String::new();
+        client(); // the first one takes a while to make, and that isn't what's being timed
         let t = Instant::now();
         b.ask("USER SAID: hi", &[], false, &AtomicBool::new(false), &mut |s| got += s).unwrap();
         assert_eq!((got.as_str(), b.used.as_str()), (r#"{"do":"ignore"}"#, "Fresh"));
@@ -529,26 +671,123 @@ mod tests {
     /// A service that turns down anything with a picture in it, like a text-only model.
     #[test]
     fn asks_again_without_the_picture() {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let at = format!("http://{}/v1", l.local_addr().unwrap());
-        std::thread::spawn(move || for s in l.incoming() {
-            let mut s = s.unwrap();
-            let mut r = BufReader::new(s.try_clone().unwrap());
-            let mut len = 0;
-            loop {
-                let mut h = String::new();
-                r.read_line(&mut h).unwrap();
-                if let Some(n) = h.to_lowercase().strip_prefix("content-length:") { len = n.trim().parse().unwrap() }
-                if h == "\r\n" || h.is_empty() { break }
-            }
-            let mut body = vec![0; len];
-            r.read_exact(&mut body).unwrap();
-            let (status, body) = if String::from_utf8_lossy(&body).contains("image_url") { ("400 Bad Request", "{}") } else { ("200 OK", GOOD) };
-            write!(s, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-        });
+        let at = serve(|_, r| (if r.contains("image_url") { reply("400 Bad Request", "{}") } else { reply("200 OK", GOOD) }, true));
         let mut got = String::new();
         web(&Account::key("Reader", &at, "m"), &[], "hi", &[vec![1, 2, 3]], &AtomicBool::new(false), &mut |t| got.push_str(t)).unwrap();
         assert_eq!(got, "{\"do\":\"ignore\"}");
+    }
+
+    #[test]
+    fn cloudflare_gets_its_id_its_token_the_picture_and_no_thinking() {
+        let (tx, rx) = channel();
+        let at = serve(move |_, r| { tx.send(r.to_string()).unwrap(); (reply("200 OK", GOOD), true) });
+        web(&Account::key("Cloudflare", &format!("{at}/accounts/{{id}}/ai/v1"), "m"), &[], "hi", &[b"Man".to_vec()], &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let r = rx.recv().unwrap();
+        assert!(r.starts_with("POST /v1/accounts/0123456789abcdef0123456789abcdef/ai/v1/chat/completions "), "{r}");
+        assert!(r.contains("Bearer a-token\r\n"), "{r}");
+        let v: Value = serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(v["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(v["messages"][1]["content"][1]["image_url"]["url"], "data:image/jpeg;base64,TWFu");
+        assert!(v["messages"][0]["content"].as_str().unwrap().contains("CHOOSING THE FIRST ACTION") && !system().contains("CHOOSING THE FIRST ACTION"));
+    }
+
+    #[test]
+    fn knows_used_up_from_busy_from_a_wrong_key() {
+        for (status, body, note, most) in [
+            ("429 Too Many Requests", r#"{"success":false,"errors":[{"code":3036,"message":"You have used up your daily free allocation of 10,000 neurons."}]}"#, "used up for today", 86400),
+            ("429 Too Many Requests", r#"{"success":false,"errors":[{"code":3040,"message":"Capacity temporarily exceeded, please try again."}]}"#, "busy", 60),
+            ("401 Unauthorized", r#"{"success":false,"errors":[{"code":10000,"message":"Authentication error"}]}"#, "wrong key", 86400),
+            ("403 Forbidden", r#"{"success":false,"errors":[{"code":9109,"message":"Invalid access token"}]}"#, "wrong key", 86400),
+        ] {
+            let mut b = brain(vec![Account::key("First", &fake(status, body), "m")]);
+            let e = run(&mut b).0.unwrap_err().to_string();
+            assert_eq!(e, format!("First: {note}"));
+            let end = b.resting[0].1;
+            assert!(end <= SystemTime::now() + Duration::from_secs(most) && end > SystemTime::now(), "{note}");
+            if note == "used up for today" { assert!((end.duration_since(UNIX_EPOCH).unwrap().as_secs() + 5) % 86400 < 10, "not midnight") }
+            // The next account answers instead.
+            b.set(vec![Account::key("First", &fake(status, body), "m"), Account::key("Second", &fake("200 OK", GOOD), "m")]);
+            assert_eq!((run(&mut b).1.as_str(), b.used.as_str()), (r#"{"do":"ignore"}"#, "Second"));
+        }
+    }
+
+    #[test]
+    fn keeps_one_connection_open_and_opens_it_early() {
+        let (tx, rx) = channel();
+        let at = serve(move |n, r| { tx.send((n, r.split(' ').next().unwrap().to_string())).unwrap(); (if r.starts_with("HEAD") { reply("404 Not Found", "") } else { reply("200 OK", GOOD) }, true) });
+        let mut b = brain(vec![Account::key("Kept", &at, "m")]);
+        b.warm_up();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(20)).unwrap(), (0, "HEAD".into()));
+        std::thread::sleep(Duration::from_millis(200));
+        for _ in 0..3 { run(&mut b).0.unwrap(); b.warm_up() }
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![(0, "POST".to_string()); 3]);
+    }
+
+    #[test]
+    fn asks_once_more_if_the_connection_had_closed_but_never_after_a_word() {
+        let count = |answer: fn(usize) -> (String, bool)| {
+            let n = Arc::new(Mutex::new(0));
+            let m = n.clone();
+            let mut b = brain(vec![Account::key("Shut", &serve(move |_, _| { let mut n = m.lock().unwrap(); *n += 1; answer(*n) }), "m")]);
+            let (r, got) = run(&mut b);
+            (r.is_ok(), got, *n.lock().unwrap())
+        };
+        assert_eq!(count(|n| if n == 1 { (String::new(), false) } else { (reply("200 OK", GOOD), true) }), (true, r#"{"do":"ignore"}"#.into(), 2));
+        assert_eq!(count(|_| (String::new(), false)), (false, String::new(), 2));
+        assert_eq!(count(|_| (reply("200 OK", GOOD).split_inclusive("\n\n").next().unwrap().into(), false)), (false, r#"{"do":"ig"#.into(), 1));
+    }
+
+    #[test]
+    fn stop_ends_the_wait_at_once() {
+        // One never answers, the other goes quiet halfway.
+        for half in [false, true] {
+            let at = serve(move |_, _| { if !half { std::thread::sleep(Duration::from_secs(5)) } (reply("200 OK", GOOD).split_inclusive("\n\n").next().unwrap().into(), true) });
+            let stop = Arc::new(AtomicBool::new(false));
+            let s = stop.clone();
+            let (tx, rx) = channel();
+            std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(400)); let t = Instant::now(); s.store(true, Ordering::Relaxed); tx.send(t).unwrap() });
+            web(&Account::key("Slow", &at, "m"), &[], "hi", &[], &stop, &mut |_| {}).unwrap();
+            let t = rx.recv().unwrap().elapsed();
+            assert!(t < Duration::from_millis(100), "took {t:?}");
+        }
+    }
+
+    #[test]
+    fn cloudflares_two_halves_come_in_either_order() {
+        let (id, other) = ("0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210");
+        let token = "cfut_Abcdefghijklmnopqrstuvwxyz0123456789ABCD";
+        let both = (id.to_string(), token.to_string());
+        let none = || (String::new(), String::new());
+        assert_eq!(join(join(none(), token, || None), id, || panic!()), both);
+        assert_eq!(join(join(none(), id, || None), token, || None), both);
+        assert_eq!(join(none(), &format!("https://dash.cloudflare.com/{id}/ai/workers-ai"), || None).0, id);
+        assert_eq!(join((other.into(), "old".into()), token, || Some(id.into())), both, "the token knows best");
+        let at = |n| Account::key(n, "https://x.test/accounts/{id}/ai/v1", "m");
+        assert_eq!(["Cloudflare", "Half", "Other half", "None"].map(|n| at(n).wants()), [None, Some("still needs the account ID"), Some("still needs the token"), Some("no key yet")]);
+        assert!(at("Half").fits(token) && at("Half").fits(id) && !at("Half").fits("https://example.com/a/long/address/that/isnt/a/key") && !at("Half").fits("two words that were copied last, whatever they were"));
+    }
+
+    #[test]
+    fn a_token_can_tell_us_its_account() {
+        let ids = |body| own_id(&fake("200 OK", body), "t");
+        assert_eq!(ids(r#"{"result":[{"id":"0123456789abcdef0123456789abcdef","name":"Me"}]}"#).as_deref(), Some("0123456789abcdef0123456789abcdef"));
+        assert_eq!(ids(r#"{"result":[{"id":"0123456789abcdef0123456789abcdef"},{"id":"fedcba9876543210fedcba9876543210"}]}"#), None);
+        assert_eq!(own_id(&fake("403 Forbidden", r#"{"result":null}"#), "t"), None);
+    }
+
+    /// Asks Cloudflare for something it refuses, ten times each on new connections and on the kept one. Run by hand: it needs the internet.
+    #[test]
+    #[ignore]
+    fn times_a_new_and_a_kept_connection() {
+        let middle = |f: &dyn Fn()| { let mut v: Vec<u128> = (0..10).map(|_| { let t = Instant::now(); f(); t.elapsed().as_millis() }).collect(); v.sort(); (v[5], v[9]) };
+        let at = "https://api.cloudflare.com/client/v4/accounts/00000000000000000000000000000000/ai/v1/chat/completions";
+        let ask = |c: &ureq::Agent| assert_eq!(c.post(at).send_json(json!({"stream":true})).unwrap().body_mut().read_to_string().map(|s| s.contains("errors")).unwrap(), true);
+        let t = Instant::now();
+        client();
+        println!("making the client {} ms", t.elapsed().as_millis());
+        println!("new connection, median and slowest ms: {:?}", middle(&|| ask(&web_client(40))));
+        ask(client());
+        println!("kept connection, median and slowest ms: {:?}", middle(&|| ask(client())));
     }
 
     #[test]

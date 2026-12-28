@@ -24,12 +24,19 @@ Opening apps and websites, playing YouTube videos, volume, scrolling and tabs al
 
 | AI | How | Good to know |
 |---|---|---|
-| Groq | Free account, then paste a key | Can see pictures. About 40 to 100 requests a day. Groq says it doesn't train on what you send |
-| Gemini | Free Google account, then paste a key | Can see pictures. Outside the UK and Europe, Google may use what free users send, including pictures of your screen, and people may read it |
-| OpenRouter | Free account, then paste a key | Can see pictures. About 50 requests a day. The company running the model may keep what you send |
+| Cloudflare | Free account with no card, then paste a token | Can see pictures. About 200 to 350 requests a day (our estimate). Cloudflare says it doesn't train on what you send |
+| OpenRouter | Free account, then paste a key | Can see pictures. 50 requests a day. The company running the model may keep what you send |
 | ChatGPT | The ChatGPT desktop app or [Codex](https://developers.openai.com/codex/cli), signed in | [OpenAI says](https://help.openai.com/en/articles/11369540) Codex is included across ChatGPT plans, including Free and Go, so a free account may work. We haven't tested a free account |
 
 Press **Paste key** and Hey Presto opens the right page. Copy your key there, then press it again.
+
+For Cloudflare, sign up, then on that page:
+
+1. Press **Use REST API**, then **Create a Workers AI API Token**, then **Create API Token**.
+2. Press **Copy API Token**, then **Paste key** in Hey Presto.
+3. If the row then says it still needs the account ID, copy that from the same page and press **Paste key** again.
+
+A long job uses one request for each step. The daily allowance starts again at midnight UTC. Groq and Gemini are no longer offered, because their terms rule out personal use or free use in the UK. If you'd already added a key for one, it still works.
 
 **With a paid plan**
 

@@ -29,11 +29,21 @@ fn config_file() -> PathBuf { os::data_dir().join("settings.json") }
 impl Config {
     fn load() -> Self {
         let mut c: Self = std::fs::read(config_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        for a in everyone() {
-            // Companies retire models, so a saved one is brought up to date.
-            match c.accounts.iter_mut().find(|x| x.label() == a.label()) { Some(x) => (x.url, x.model) = (a.url, a.model), None => c.accounts.push(a) }
-        }
+        c.renew();
         c
+    }
+    /// Brings saved accounts up to date, because companies retire models and change their terms.
+    fn renew(&mut self) {
+        let old = brain::retired();
+        self.accounts.retain(|a| a.ready() || !old.iter().any(|o| o.label() == a.label()));
+        for a in old.into_iter().chain(everyone().into_iter().rev()) {
+            match self.accounts.iter_mut().find(|x| x.label() == a.label()) {
+                Some(x) => (x.url, x.model) = (a.url, a.model),
+                None if brain::retired().contains(&a) => {}
+                // New ones go above the other web services, and below the apps somebody already has.
+                None => { let i = self.accounts.iter().rposition(|x| x.kind != "key").map_or(0, |i| i + 1); self.accounts.insert(i, a) }
+            }
+        }
     }
     fn save(&self) {
         let _ = std::fs::create_dir_all(os::data_dir());
@@ -172,7 +182,7 @@ impl App {
                 let rest = resting.iter().find(|r| r.0 == a.label()).map(|r| r.1.clone());
                 let key = a.kind == "key";
                 let known = me.known.lock().unwrap().iter().find(|k| k.0 == a.label()).map(|k| k.1.clone());
-                let state = match rest.or(known) { Some(r) => sentence(&r), None if ready && !a.on => "Off".into(), None if ready => "Checking".into(), None if key => "No key yet".into(), None => "Not installed".into() };
+                let state = match rest.or(known) { Some(r) => sentence(&r), None if ready && !a.on => "Off".into(), None if ready => "Checking".into(), None if key => sentence(a.wants().unwrap_or("no key yet")), None => "Not installed".into() };
                 let button = if key { "Paste key" } else if !ready { "Get it" } else if state == "Needs signing in" { "Sign in" } else { "" };
                 Row { name: a.label().into(), state, on: a.on, ready, button }
             }).collect();
@@ -184,21 +194,42 @@ impl App {
     fn check_accounts(self: &Arc<Self>, one_by_one: bool) {
         let me = self.clone();
         thread::spawn(move || {
-            let dir = me.brain.lock().unwrap().dir.clone();
             let all = me.cfg.lock().unwrap().accounts.clone();
             let todo = all.into_iter().filter(|a| a.on && a.ready()).filter(|a| { let mut k = me.known.lock().unwrap(); let new = !k.iter().any(|k| k.0 == a.label()); if new { k.push((a.label().into(), "Checking".into())) } new });
             let mut running = vec![];
             for a in todo.collect::<Vec<_>>() {
-                let (me, dir) = (me.clone(), dir.clone());
-                let t = thread::spawn(move || {
-                    let state = match brain::check(&a, &dir) { Ok(s) => s, Err(e) => me.brain.lock().unwrap().rest(a.label(), &e.to_string()).into() };
-                    if let Some(k) = me.known.lock().unwrap().iter_mut().find(|k| k.0 == a.label()) { k.1 = state }
-                    if me.ui.lock().unwrap().panel { me.rows() }
-                });
+                let me = me.clone();
+                let t = thread::spawn(move || { let _ = me.try_out(&a); });
                 if one_by_one { let _ = t.join(); } else { running.push(t) }
             }
             for t in running { let _ = t.join(); }
         });
+    }
+
+    /// Finds out whether an account works, and remembers the answer.
+    fn try_out(self: &Arc<Self>, a: &Account) -> Result<(), &'static str> {
+        let dir = self.brain.lock().unwrap().dir.clone();
+        let r = brain::check(a, &dir).map_err(|e| self.brain.lock().unwrap().rest(a.label(), &e.to_string()));
+        let state = r.clone().unwrap_or_else(Into::into);
+        { let mut k = self.known.lock().unwrap(); k.retain(|k| k.0 != a.label()); k.push((a.label().into(), state)) }
+        if self.ui.lock().unwrap().panel { self.rows() }
+        r.map(|_| ())
+    }
+
+    /// Saves a key somebody copied, tries it, and says on the bar what's left to do.
+    fn new_key(self: &Arc<Self>, a: &Account, key: &str) {
+        let n = a.label();
+        if let Err(e) = a.keep(key) { return self.say(Mode::Problem, &e.to_string(), "") }
+        self.forget_rest();
+        self.rows();
+        if let Some(w) = a.wants() { return self.say(Mode::Done, &format!("{n} {w}. Copy it, then press Paste key"), "") }
+        self.say(Mode::Working, &format!("Trying {n}"), "");
+        match self.try_out(a) {
+            Ok(()) => self.say(Mode::Done, &format!("{n} is ready"), ""),
+            Err("wrong key") => self.say(Mode::Problem, &format!("{n} didn't accept that. Copy it again, then press Paste key"), ""),
+            Err(e) => self.say(Mode::Problem, &format!("{n}: {e}"), ""),
+        }
+        self.check_accounts(false);
     }
 
     pub fn click(self: &Arc<Self>, h: Hit) {
@@ -226,9 +257,18 @@ impl App {
             Hit::Connect(i) => {
                 let Some(a) = self.cfg.lock().unwrap().accounts.get(i).cloned() else { return };
                 if a.kind == "key" {
-                    match os::clipboard().map(|k| k.trim().to_string()).filter(|k| k.len() > 15 && k.len() < 400 && !k.contains(char::is_whitespace)) {
-                        Some(k) => match os::set_secret(a.label(), &k) { Ok(()) => { self.forget_rest(); self.say(Mode::Done, &format!("{} key saved", a.label()), "") } Err(e) => self.say(Mode::Problem, &e.to_string(), "") },
-                        None => { let _ = os::open_url(key_page(a.label())); self.say(Mode::Problem, "Copy your key, then press Paste key again", "") }
+                    match os::clipboard().map(|k| k.trim().to_string()).filter(|k| a.fits(k)) {
+                        // Trying it goes over the web, so not on the drawing thread.
+                        Some(k) => { let me = self.clone(); thread::spawn(move || me.new_key(&a, &k)); return }
+                        None => {
+                            let _ = os::open_url(key_page(a.label()));
+                            let how = match a.wants() {
+                                Some(w) if w.starts_with("still") => format!("{} {w}. Copy it, then press Paste key", a.label()),
+                                _ if a.label() == "Cloudflare" => "There, press Use REST API, make a token and copy it. Then press Paste key".into(),
+                                _ => "Copy your key, then press Paste key again".into(),
+                            };
+                            self.say(Mode::Problem, &how, "");
+                        }
                     }
                 } else if a.ready() {
                     self.forget_rest();
@@ -874,9 +914,29 @@ fn log_file(talk: bool) -> Option<Mutex<std::fs::File>> {
 }
 
 fn key_page(name: &str) -> &'static str {
-    match name { "Groq" => "https://console.groq.com/keys", "Gemini" => "https://aistudio.google.com/apikey", "OpenRouter" => "https://openrouter.ai/settings/keys", _ => "https://platform.deepseek.com/api_keys" }
+    match name { "Cloudflare" => "https://dash.cloudflare.com/?to=/:account/ai/workers-ai", "Groq" => "https://console.groq.com/keys", "Gemini" => "https://aistudio.google.com/apikey", "OpenRouter" => "https://openrouter.ai/settings/keys", _ => "https://platform.deepseek.com/api_keys" }
 }
 
 fn get_page(kind: &str) -> &'static str {
     match kind { "claude" => "https://code.claude.com/docs/en/setup", "chatgpt" => "https://developers.openai.com/codex/cli", "grok" => "https://x.ai/cli", "kimi" => "https://www.kimi.com/code", _ => "https://qwen.ai/qwencode" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_accounts_are_brought_up_to_date() {
+        let old = |n: &str| Account::key(n, "https://old.test", "old");
+        let mine = Account::key("Mine", "http://localhost:1/v1", "m");
+        let mut c = Config { accounts: vec![old("OpenRouter"), Account::cli("claude"), Account::cli("chatgpt"), old("Groq"), old("Gemini"), old("DeepSeek"), mine.clone()], ..Config::default() };
+        c.renew();
+        // Groq has a key here, and Gemini doesn't.
+        let names: Vec<_> = c.accounts.iter().map(Account::label).collect();
+        assert_eq!(names[..3], ["OpenRouter", "Claude", "ChatGPT"]);
+        assert_eq!(names[names.len() - 4..], ["Cloudflare", "Groq", "DeepSeek", "Mine"]);
+        assert!(c.accounts.iter().all(|a| a.model != "old") && c.accounts.contains(&mine));
+        let free: Vec<_> = everyone().into_iter().filter(|a| a.kind == "key").map(|a| a.name).collect();
+        assert_eq!(free, ["Cloudflare", "OpenRouter", "DeepSeek"]);
+    }
 }

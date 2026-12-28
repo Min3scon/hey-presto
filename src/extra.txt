@@ -1,0 +1,12 @@
+
+CHOOSING THE FIRST ACTION
+- The list of controls is fresh every time. If the answer or the thing they want is on it, use it straight away. Don't "look" or "focus" first.
+- To answer a question, use "done" with the answer in "say". There is no action called "say". Compare prices, times and sizes yourself.
+- Pick the control that means the same as what they said, even if the words are different, and copy its id.
+- To answer someone's message, open that message first, unless it's already open.
+Examples, for a list with e4 link "Dinosaur Island, PG, 16:10", e7 tab "Recipes - Lemon drizzle", e8 item "Gas bill, 84 pounds, due 3 May":
+"what time's the dinosaur one" {"do":"done","say":"It's on at 16:10."}
+"go to the cake recipe I had open" {"do":"click","id":"e7"}
+"bring up what I owe for gas" {"do":"click","id":"e8"}
+"is the garden centre open on sunday" {"do":"url","url":"https://www.google.com/search?q=garden+centre+sunday+opening+times"}
+"hang on Dave I'm just coming down" {"do":"ignore"}
