@@ -1,5 +1,5 @@
 //! Talks to whichever AI account is working, and moves to the next one when a limit is reached.
-use crate::{gpt::{self, Gpt}, instant, local, marks, os};
+use crate::{gpt::{self, Gpt}, instant, local, marks, os, services};
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -61,14 +61,15 @@ impl Account {
             (false, false) => None,
             (true, false) => Some("still needs the account ID"),
             (false, true) if !id.is_empty() => Some("still needs the token"),
-            _ if matches!(self.name.as_str(), "Cloudflare" | "OpenRouter") => Some("free, needs a key"),
             _ => Some("no key yet"),
         }
     }
     /// Whether this looks like a key, and not just whatever was copied last.
     pub fn fits(&self, t: &str) -> bool {
-        t.len() > 15 && t.len() < 400 && !t.contains(char::is_whitespace)
-            && (!self.url.contains("{id}") || account_id(t).is_some() || t.len() >= 40 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)))
+        let cloudflare = self.url.contains("{id}");
+        let least = if cloudflare { 40 } else { 16 };
+        t.len() < 400 && (cloudflare && !t.contains(char::is_whitespace) && account_id(t).is_some()
+            || t.len() >= least && t.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)))
     }
     /// Saves what was copied. Cloudflare's two halves can come in either order, and its token may be able to tell us the ID.
     pub fn keep(&self, copied: &str) -> Result<()> {
@@ -101,20 +102,11 @@ fn own_id(accounts: &str, token: &str) -> Option<String> {
 }
 
 pub fn everyone() -> Vec<Account> {
-    let mut all = vec![
-        Account::cli("claude"), Account::cli("chatgpt"), Account::cli("grok"), Account::cli("kimi"), Account::cli("qwen"),
-        Account::key("Cloudflare", "https://api.cloudflare.com/client/v4/accounts/{id}/ai/v1", "@cf/google/gemma-4-26b-a4b-it"),
-        Account::key("OpenRouter", "https://openrouter.ai/api/v1", "google/gemma-4-26b-a4b-it:free"),
-        Account::key("DeepSeek", "https://api.deepseek.com/v1", "deepseek-flash"),
-    ];
+    let mut all: Vec<_> = ["claude", "chatgpt", "grok", "kimi", "qwen"].map(Account::cli).into();
+    all.extend(services::offered());
     // Last, for when none of the others can answer.
     if local::offered() { all.push(Account { name: local::NAME.into(), ..Account::cli("here") }) }
     all
-}
-
-/// No longer offered: their terms rule out consumers, or free use in the UK. A key saved earlier still works.
-pub fn retired() -> [Account; 2] {
-    [Account::key("Groq", "https://api.groq.com/openai/v1", "qwen/qwen3.8-27b"), Account::key("Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.5-flash-lite")]
 }
 
 /// Finds an AI company's own command-line app without starting a shell.
@@ -371,7 +363,7 @@ fn client() -> &'static ureq::Agent {
     C.get_or_init(|| web_client(40))
 }
 
-/// Any service that speaks the common chat format: Cloudflare, OpenRouter, DeepSeek, or a model on this computer.
+/// Any service that speaks the common chat format: the ones in services.rs, or a model on this computer.
 fn web(a: &Account, past: &[(String, String)], ask: &str, pictures: &[Vec<u8>], stop: &AtomicBool, say: &mut dyn FnMut(&str)) -> Result<()> {
     let here = a.kind == "here";
     let mut messages = if here { local::messages() } else { vec![json!({"role":"system","content":told(said(ask))})] };
@@ -390,6 +382,8 @@ fn web(a: &Account, past: &[(String, String)], ask: &str, pictures: &[Vec<u8>], 
     match a.name.as_str() {
         "Groq" => body["reasoning_effort"] = json!("none"),
         "OpenRouter" => body["reasoning"] = json!({"effort":"none"}),
+        // It passes requests on to other companies, so only to ones that don't train on them.
+        "Vercel" => body["providerOptions"] = json!({"gateway":{"disallowPromptTraining":true}}),
         // It doesn't say how short an answer is cut if nobody asks for a length, and a drawing is long.
         "Cloudflare" => { body["chat_template_kwargs"] = json!({"enable_thinking":false}); body["max_completion_tokens"] = json!(4000); body["temperature"] = json!(0) }
         local::NAME => { body["chat_template_kwargs"] = json!({"enable_thinking":false}); body["max_tokens"] = json!(500); body["temperature"] = json!(0); body["grammar"] = json!(local::GRAMMAR) }
@@ -431,14 +425,29 @@ fn fetch(a: &Account, mut body: Value, line: impl Fn(String) -> bool) -> Result<
             for l in BufReader::new(r.body_mut().as_reader()).lines() { if !line(l?) { break } }
             return Ok(());
         }
+        let back = if code == 429 { back_in(|h| r.headers().get(h)?.to_str().ok()) } else { None };
         let v: Value = r.body_mut().read_json().unwrap_or_default();
         // Many free models can only read. The list of controls is usually enough for them.
         let ask = &mut body["messages"].as_array_mut().unwrap().last_mut().unwrap()["content"];
         if ask.is_array() && matches!(code, 400 | 404 | 413 | 415 | 422) { *ask = ask[0]["text"].take(); continue }
         let why = v["error"]["message"].as_str().or(v[0]["error"]["message"].as_str()).or(v["errors"][0]["message"].as_str()).unwrap_or("no reason given");
+        // Some services repeat the key they were given.
+        let why = if key.is_empty() { why.into() } else { why.replace(&key, "(the key)") };
         if code == 401 || code == 403 && ["authentic", "token", "key"].iter().any(|w| why.to_lowercase().contains(w)) { bail!("{} didn't accept the key", a.label()) }
-        bail!("{} said no ({code}{}): {why}", a.label(), if code == 429 { ", limit reached" } else { "" })
+        bail!("{} said no ({code}{}{}): {why}", a.label(), if code == 429 { ", limit reached" } else { "" }, back.map(|s| format!("{BACK}{s}")).unwrap_or_default())
     }
+}
+
+const BACK: &str = ", back in seconds: ";
+
+/// How many seconds until a limit ends, if the reply's headers say. OpenRouter gives the time itself, in thousandths of a second.
+/// shortcut: a Retry-After that's a date is passed over and the usual wait is used. Vercel says it may send one; read dates if that turns out to matter.
+fn back_in<'a>(header: impl Fn(&str) -> Option<&'a str>) -> Option<u64> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs_f64();
+    let wait = header("retry-after").and_then(|h| h.trim().parse::<f64>().ok())
+        .or_else(|| header("x-ratelimit-reset")?.trim().parse::<f64>().ok().filter(|t| *t > 1e12).map(|t| t / 1000.0 - now))?;
+    // A nonsense time must not shut an account out for ever, or have it asked again without a pause.
+    wait.is_finite().then(|| wait.ceil().clamp(1.0, 86400.0) as u64)
 }
 
 fn closed(e: &ureq::Error) -> bool {
@@ -451,6 +460,10 @@ fn trouble(e: &str) -> (u64, &'static str) {
     let low = e.to_lowercase();
     let says = |w: &[&str]| w.iter().any(|w| low.contains(w));
     if says(&["didn't accept the key"]) { return (86400, "wrong key") }
+    if says(&["credit card", "payment method"]) { return (86400, "needs a card added") }
+    // OpenRouter's free models may be trained on, and its privacy page has a switch for that.
+    if says(&["data policy"]) { return (86400, "allow free models") }
+    if let Some(s) = low.split_once(BACK).and_then(|(_, s)| s.split(')').next()?.parse().ok()) { return (s, if s <= 120 { "busy" } else if s > 3600 && says(&["per-day", "per day", "daily"]) { "used up for today" } else { "limit reached" }) }
     // Cloudflare and OpenRouter both count by the day in UTC.
     if says(&["daily free allocation", "free-models-per-day"]) { return (86400 - SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_secs() % 86400), "used up for today") }
     if says(&["temporarily", "per-min", "per minute"]) { return (60, "busy") }
@@ -487,6 +500,8 @@ pub struct Brain {
     /// The web service last reached, and when.
     reached: Mutex<Option<(String, Instant)>>,
     pub used: String,
+    /// The AI that has just taken over from another one, for the bar to say.
+    pub who: Arc<Mutex<Option<String>>>,
 }
 
 impl Brain {
@@ -495,7 +510,7 @@ impl Brain {
         std::fs::create_dir_all(dir.join(".claude"))?;
         // Coding plugins the user may have would slow Claude down and change how it answers here.
         std::fs::write(dir.join(".claude/settings.json"), json!({"enabledPlugins": plugins().into_iter().filter(|p| !p.starts_with("project-boundary")).map(|p| (p, false)).collect::<std::collections::BTreeMap<_, _>>()}).to_string())?;
-        Ok(Self { dir, accounts, warm: Arc::default(), gpt: Arc::default(), resting: vec![], past: vec![], renewing: Arc::default(), reached: Mutex::default(), used: String::new() })
+        Ok(Self { dir, accounts, warm: Arc::default(), gpt: Arc::default(), resting: vec![], past: vec![], renewing: Arc::default(), reached: Mutex::default(), used: String::new(), who: Arc::default() })
     }
 
     pub fn set(&mut self, a: Vec<Account>) {
@@ -570,7 +585,12 @@ impl Brain {
         let mut why = String::new();
         for a in self.order() {
             let mut got = String::new();
-            let mut tell = |t: &str| { got.push_str(t); say(t) };
+            let mut tell = |t: &str| {
+                // Known from its first word, because the bar may say it's done before the answer has ended.
+                if self.used != a.label() { self.used = a.label().into(); *self.who.lock().unwrap() = Some(self.used.clone()) }
+                got.push_str(t);
+                say(t)
+            };
             let r = match a.kind.as_str() {
                 "claude" => {
                     let mut w = self.warm.lock().unwrap();
@@ -832,6 +852,8 @@ mod tests {
     #[test]
     fn knows_used_up_from_busy_from_a_wrong_key() {
         for (status, body, note, most) in [
+            ("403 Forbidden", r#"{"error":{"message":"AI Gateway requires a valid credit card on file to service requests.","type":"customer_verification_required"}}"#, "needs a card added", 86400),
+            ("404 Not Found", r#"{"error":{"message":"No endpoints found matching your data policy (Free model training).","code":404}}"#, "allow free models", 86400),
             ("429 Too Many Requests", r#"{"success":false,"errors":[{"code":3036,"message":"You have used up your daily free allocation of 10,000 neurons."}]}"#, "used up for today", 86400),
             ("429 Too Many Requests", r#"{"success":false,"errors":[{"code":3040,"message":"Capacity temporarily exceeded, please try again."}]}"#, "busy", 60),
             ("401 Unauthorized", r#"{"success":false,"errors":[{"code":10000,"message":"Authentication error"}]}"#, "wrong key", 86400),
@@ -847,6 +869,45 @@ mod tests {
             b.set(vec![Account::key("First", &fake(status, body), "m"), Account::key("Second", &fake("200 OK", GOOD), "m")]);
             assert_eq!((run(&mut b).1.as_str(), b.used.as_str()), (r#"{"do":"ignore"}"#, "Second"));
         }
+    }
+
+    #[test]
+    fn comes_back_when_the_reply_says_the_limit_ends() {
+        let soon = (SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 7200) * 1000;
+        for (header, note, secs) in [("Retry-After: 7".to_string(), "busy", 7), ("retry-after: 600".into(), "limit reached", 600), (format!("X-RateLimit-Reset: {soon}"), "used up for today", 7200), ("Retry-After: 99999999".into(), "used up for today", 86400), ("Retry-After: soon".into(), "used up for today", 86400)] {
+            let full = reply("429 Too Many Requests", r#"{"error":{"message":"Rate limit exceeded: free-models-per-day"}}"#).replacen("\r\n", &format!("\r\n{header}\r\nConnection: close\r\n"), 1);
+            let mut b = brain(vec![Account::key("Full", &serve(move |_, _| (full.clone(), false)), "m"), Account::key("Next", &fake("200 OK", GOOD), "m")]);
+            assert_eq!((run(&mut b).1.as_str(), b.used.as_str()), (r#"{"do":"ignore"}"#, "Next"));
+            assert_eq!(b.resting(), vec![("Full".to_string(), note.to_string())], "{header}");
+            let left = b.resting[0].1.duration_since(SystemTime::now()).unwrap().as_secs();
+            assert!(left <= secs && (header.contains("soon") || left + 10 > secs), "{header}: {left}");
+        }
+    }
+
+    #[test]
+    fn says_which_ai_it_is_only_when_that_changes() {
+        let mut b = brain(vec![Account::key("One", &fake("200 OK", GOOD), "m"), Account::key("Two", &fake("200 OK", GOOD), "m")]);
+        let who = |b: &mut Brain| { run(b).0.unwrap(); b.who.lock().unwrap().take() };
+        assert_eq!((who(&mut b).as_deref(), who(&mut b)), (Some("One"), None));
+        b.rest("One", "limit");
+        assert_eq!((who(&mut b).as_deref(), who(&mut b)), (Some("Two"), None));
+    }
+
+    #[test]
+    fn a_key_never_shows_in_an_error() {
+        // "Groq" has a key in the tests, and this service repeats it.
+        let e = web(&Account::key("Groq", &fake("500 Oops", r#"{"error":{"message":"bad: a-key"}}"#), "m"), &[], "hi", &[], &AtomicBool::new(false), &mut |_| {}).unwrap_err().to_string();
+        assert!(e.contains("(the key)") && !e.contains("a-key"), "{e}");
+    }
+
+    #[test]
+    fn vercel_is_told_not_to_pass_it_to_anybody_who_trains_on_it() {
+        let (tx, rx) = channel();
+        let at = serve(move |_, r| { tx.send(r.to_string()).unwrap(); (reply("200 OK", GOOD), true) });
+        web(&Account::key("Vercel", &at, "m"), &[], "hi", &[], &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let r = rx.recv().unwrap();
+        let v: Value = serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(v["providerOptions"], json!({"gateway":{"disallowPromptTraining":true}}), "{}", r.chars().take(300).collect::<String>());
     }
 
     #[test]
@@ -902,6 +963,8 @@ mod tests {
         assert_eq!(join((other.into(), "old".into()), token, || Some(id.into())), both, "the token knows best");
         let at = |n| Account::key(n, "https://x.test/accounts/{id}/ai/v1", "m");
         assert_eq!(["Cloudflare", "Half", "Other half", "None"].map(|n| at(n).wants()), [None, Some("still needs the account ID"), Some("still needs the token"), Some("no key yet")]);
+        let other = Account::key("Other", "https://x.test/v1", "m");
+        assert!(other.fits("sk-or-v1-0123456789abcdef") && !other.fits("https://example.com/a/page") && !other.fits("short") && !other.fits("hunter2!hunter2!hunter2!"));
         assert!(at("Half").fits(token) && at("Half").fits(id) && !at("Half").fits("https://example.com/a/long/address/that/isnt/a/key") && !at("Half").fits("two words that were copied last, whatever they were"));
     }
 

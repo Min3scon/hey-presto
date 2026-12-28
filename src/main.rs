@@ -10,6 +10,7 @@ mod marks;
 mod names;
 mod os;
 mod pack;
+mod services;
 mod tube;
 mod ui;
 
