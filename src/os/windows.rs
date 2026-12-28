@@ -53,6 +53,24 @@ fn uia() -> Result<IUIAutomation> {
     })
 }
 
+/// Runs `f` and keeps the memory it needs from being moved to the disk while the room is quiet.
+/// Windows does that to the speech model within minutes on a busy PC, and the first words afterwards then take up to three seconds.
+pub fn keep<T>(f: impl FnOnce() -> T) -> T {
+    use windows::Win32::System::{Memory::*, SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX}};
+    unsafe {
+        // A PC with 8 GB needs it for other things more than this needs a quick first word.
+        let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        if GlobalMemoryStatusEx(&mut m).is_err() || m.ullTotalPhys < 11 << 30 { return f() }
+        let me = GetCurrentProcess();
+        // Give everything back first, so that only what `f` really uses returns, not what loading left behind.
+        let _ = SetProcessWorkingSetSizeEx(me, usize::MAX, usize::MAX, SETPROCESSWORKINGSETSIZEEX_FLAGS(0));
+        let r = f();
+        // Measured: reading a phrase uses 125 MB, nearly all of it the model. The most is only a hint.
+        let _ = SetProcessWorkingSetSizeEx(me, 150 << 20, 1 << 30, QUOTA_LIMITS_HARDWS_MIN_ENABLE);
+        r
+    }
+}
+
 // ---------- windows ----------
 
 fn title(h: HWND) -> String {

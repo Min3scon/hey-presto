@@ -418,6 +418,9 @@ const THINGS: &str = " screen tab tabs window windows app apps browser page webs
 /// How people start when they're talking to each other or about something, rather than asking for it.
 const TALK: &str = " i i'm i've i'd i'll we we're we've we'll you you're you've you'll he he's she she's they they're it it's that that's this these those my our your his her their the a an some yeah yes yep yup nah no nope oh ah hmm well maybe because but and did didn't do don't does doesn't have has had was were wasn't there there's if honestly actually mate dad mum bro dude guys sorry thanks to of at not every most so ";
 
+/// A word Presto's own commands or ordinary talk use, so not a name by itself.
+pub fn everyday(w: &str) -> bool { [START, VERBS, FOLLOW, THINGS, TALK].iter().any(|l| l.contains(&format!(" {w} "))) }
+
 /// What the user is pointing at by name: "the video that says priceless", "subscriptions".
 pub struct Target {
     pub words: Vec<String>,

@@ -26,6 +26,9 @@ pub fn init() {
     unsafe { AXUIElement::new_system_wide().set_messaging_timeout(0.25) };
 }
 
+/// Windows only so far. After running short of memory, the first words took 0.7 s on an Apple test machine and 2.8 s on an Intel one.
+pub fn keep<T>(f: impl FnOnce() -> T) -> T { f() }
+
 // ---------- permission ----------
 
 /// Shows the Mac's own questions, only for what hasn't been allowed yet.
