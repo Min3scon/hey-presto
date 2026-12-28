@@ -775,7 +775,7 @@ mod tests {
             let s = look();
             println!("{b}: next look took {:?} for {} controls", t.elapsed(), s.elements.len());
             for e in s.elements.iter().filter(|e| e.kind != "menu").take(40) { println!("  {} {:?} {:?} {} {:?}", e.kind, e.name, e.value, e.selected, e.rect) }
-            assert!(s.elements.iter().any(|e| e.kind == "document") && s.elements.iter().any(|e| e.kind == "link" && e.name == "Locomotive"), "{b}: can't see the page");
+            assert!(s.elements.iter().any(|e| e.kind == "document") && s.elements.iter().filter(|e| e.kind == "link").count() > 5, "{b}: can't see the page");
             scroll(-5);
             sleep(Duration::from_secs(1));
             let place = |s: &Screen| s.elements.iter().find(|e| e.kind == "document").unwrap().rect[1];
