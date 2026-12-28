@@ -1,0 +1,411 @@
+//! Talks to whichever AI account is working, and moves to the next one when a limit is reached.
+use crate::os;
+use anyhow::{Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc::{Receiver, channel}},
+    time::{Duration, Instant},
+};
+
+pub const PROMPT: &str = include_str!("prompt.txt");
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Account {
+    /// claude, chatgpt, grok, qwen, kimi, or key for a service reached with an API key.
+    pub kind: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default = "yes")]
+    pub on: bool,
+}
+fn yes() -> bool { true }
+
+impl Account {
+    pub fn cli(kind: &str) -> Self { Self { kind: kind.into(), name: String::new(), url: String::new(), model: String::new(), on: true } }
+    pub fn key(name: &str, url: &str, model: &str) -> Self { Self { kind: "key".into(), name: name.into(), url: url.into(), model: model.into(), on: true } }
+    pub fn label(&self) -> &str {
+        match self.kind.as_str() { "claude" => "Claude", "chatgpt" => "ChatGPT", "grok" => "Grok", "qwen" => "Qwen", "kimi" => "Kimi", _ => &self.name }
+    }
+    /// The official app that has to be installed for this account, if it uses one.
+    fn program(&self) -> Option<&'static str> {
+        Some(match self.kind.as_str() { "claude" => "claude", "chatgpt" => "codex", "grok" => "grok", "qwen" => "qwen", "kimi" => "kimi", _ => return None })
+    }
+    pub fn sign_in(&self) -> Option<&'static str> {
+        Some(match self.kind.as_str() { "claude" => "claude auth login", "chatgpt" => "codex login", "grok" => "grok login", "qwen" => "qwen auth", "kimi" => "kimi login", _ => return None })
+    }
+    pub fn ready(&self) -> bool {
+        match self.program() { Some(p) => find(p).is_some(), None => os::secret(&self.name).is_some() || self.url.contains("//localhost") || self.url.contains("//127.0.0.1") }
+    }
+}
+
+pub fn everyone() -> Vec<Account> {
+    vec![
+        Account::cli("claude"), Account::cli("chatgpt"), Account::cli("grok"), Account::cli("kimi"), Account::cli("qwen"),
+        Account::key("Groq", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b"),
+        Account::key("Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-flash-latest"),
+        Account::key("OpenRouter", "https://openrouter.ai/api/v1", "z-ai/glm-5.3:free"),
+        Account::key("DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat"),
+    ]
+}
+
+/// Finds an AI company's own command-line app without starting a shell.
+pub fn find(name: &str) -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?);
+    let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+    let mut v: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).map(|d| d.join(&file)).collect()).unwrap_or_default();
+    for d in [".local/bin", ".claude/local", ".grok/bin", ".kimi-code/bin", ".codex/bin", ".npm-global/bin", "AppData/Roaming/npm"] { v.push(home.join(d).join(&file)) }
+    if cfg!(windows) {
+        let npm = home.join("AppData/Roaming/npm/node_modules");
+        if name == "claude" { v.push(npm.join("@anthropic-ai/claude-code/bin/claude.exe")) }
+        if name == "codex" {
+            // The ChatGPT app keeps its own copy in a folder named after the version.
+            if let Ok(d) = std::fs::read_dir(home.join("AppData/Local/OpenAI/Codex/bin")) { v.extend(d.flatten().map(|f| f.path().join("codex.exe"))) }
+        }
+        if name == "qwen" { v.push(home.join("AppData/Local/qwen-code/bin/qwen.cmd")); v.push(home.join("AppData/Roaming/npm/qwen.cmd")) }
+    } else {
+        for d in ["/opt/homebrew/bin", "/usr/local/bin"] { v.push(Path::new(d).join(&file)) }
+        if name == "codex" { v.push("/Applications/ChatGPT.app/Contents/Resources/codex".into()); v.push("/Applications/Codex.app/Contents/Resources/codex".into()) }
+    }
+    v.into_iter().find(|p| p.is_file())
+}
+
+fn command(p: &Path, dir: &Path) -> Command {
+    let mut c = Command::new(p);
+    c.current_dir(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    os::quiet(&mut c);
+    c
+}
+
+/// Claude Code, started once and kept ready so each request skips the start-up wait.
+struct Warm { child: Child, input: ChildStdin, lines: Receiver<String>, turns: u32 }
+
+impl Drop for Warm { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); } }
+
+fn reader(r: impl Read + Send + 'static) -> Receiver<String> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || for l in BufReader::new(r).lines() { let Ok(l) = l else { break }; if tx.send(l).is_err() { break } });
+    rx
+}
+
+impl Warm {
+    fn start(dir: &Path, a: &Account) -> Result<Self> {
+        let p = find("claude").ok_or_else(|| anyhow!("Claude Code isn't installed"))?;
+        let model = if a.model.is_empty() { "claude-sonnet-5-6" } else { &a.model };
+        let mut c = command(&p, dir);
+        c.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--tools", "", "--strict-mcp-config",
+            "--disable-slash-commands", "--no-session-persistence", "--effort", "low", "--model", model, "--system-prompt", &system()]);
+        c.stderr(Stdio::null());
+        let mut child = c.spawn()?;
+        os::tie(&child);
+        let input = child.stdin.take().unwrap();
+        let lines = reader(child.stdout.take().unwrap());
+        Ok(Self { child, input, lines, turns: 0 })
+    }
+
+    fn send(&mut self, v: Value) -> Result<()> {
+        writeln!(self.input, "{v}")?;
+        Ok(self.input.flush()?)
+    }
+
+    fn ask(&mut self, text: &str, picture: Option<&[u8]>, stop: &AtomicBool, say: &mut dyn FnMut(&str)) -> Result<()> {
+        self.turns += 1;
+        let mut content = vec![];
+        if let Some(p) = picture { content.push(json!({"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":base64(p)}})) }
+        content.push(json!({"type":"text","text":text}));
+        self.send(json!({"type":"user","message":{"role":"user","content":content}}))?;
+        let (mut stopped, begun) = (None::<Instant>, Instant::now());
+        let mut spoke = false;
+        loop {
+            if stop.load(Ordering::Relaxed) && stopped.is_none() {
+                stopped = Some(Instant::now());
+                self.send(json!({"type":"control_request","request_id":format!("stop{}", self.turns),"request":{"subtype":"interrupt"}}))?;
+            }
+            if stopped.is_some_and(|t| t.elapsed() > Duration::from_secs(3)) { bail!("Claude didn't stop in time") }
+            if !spoke && begun.elapsed() > Duration::from_secs(45) { bail!("Claude took too long to answer") }
+            let line = match self.lines.recv_timeout(Duration::from_millis(30)) {
+                Ok(l) => l,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => bail!("Claude Code closed"),
+            };
+            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            match v["type"].as_str() {
+                Some("stream_event") => if let Some(t) = v["event"]["delta"]["text"].as_str() { spoke = true; if stopped.is_none() { say(t) } },
+                Some("result") => {
+                    if stopped.is_some() { return Ok(()) }
+                    if v["is_error"].as_bool() == Some(true) { bail!("{}", v["result"].as_str().or(v["errors"][0].as_str()).unwrap_or("Claude had a problem")) }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn system() -> String {
+    let mac = "\nThis is a Mac. Shortcuts use cmd, not ctrl. There is no Paint: to draw, open https://jspaint.app first, then draw.";
+    format!("{PROMPT}{}", if cfg!(target_os = "macos") { mac } else { "\nThis is a Windows PC. To draw, open Paint first." })
+}
+
+pub fn base64(b: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(b.len().div_ceil(3) * 4);
+    for c in b.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 { s.push(if i <= c.len() { T[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' }) }
+    }
+    s
+}
+
+/// The other companies' apps answer one request per start.
+fn once(a: &Account, dir: &Path, ask: &str, picture: Option<&[u8]>, stop: &AtomicBool, say: &mut dyn FnMut(&str)) -> Result<()> {
+    let p = find(a.program().unwrap_or("")).ok_or_else(|| anyhow!("{} isn't installed", a.label()))?;
+    let mut c = command(&p, dir);
+    let shot = dir.join("screen.jpg");
+    if let Some(p) = picture { std::fs::write(&shot, p)? }
+    let full = format!("{}\n\n{ask}", system());
+    let mut stdin = Some(full.clone());
+    match a.kind.as_str() {
+        "chatgpt" => {
+            c.args(["exec", "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "-s", "read-only", "-c", "model_reasoning_effort=\"low\""]);
+            if picture.is_some() { c.arg("-i").arg(&shot); }
+            c.arg("-");
+        }
+        "grok" => { c.args(["-p", &full, "--output-format", "streaming-json", "--effort", "low", "--disable-web-search"]); stdin = None }
+        "kimi" => { c.args(["-p", &full, "--output-format", "stream-json"]); stdin = None }
+        "qwen" => { c.args(["--output-format", "stream-json", "--include-partial-messages", "--approval-mode", "plan"]); }
+        k => bail!("Unknown account type {k}"),
+    }
+    if !a.model.is_empty() { c.args(["-m", &a.model]); }
+    let mut child = c.spawn()?;
+    os::tie(&child);
+    if let Some(t) = stdin { child.stdin.take().unwrap().write_all(t.as_bytes())? } else { drop(child.stdin.take()) }
+    let errors = reader(child.stderr.take().unwrap());
+    let lines = reader(child.stdout.take().unwrap());
+    let begun = Instant::now();
+    let (mut wrong, mut spoke) = (String::new(), false);
+    loop {
+        if stop.load(Ordering::Relaxed) || begun.elapsed() > Duration::from_secs(90) { let _ = child.kill(); let _ = child.wait(); if spoke || stop.load(Ordering::Relaxed) { return Ok(()) } bail!("{} took too long to answer", a.label()) }
+        match lines.recv_timeout(Duration::from_millis(30)) {
+            Ok(l) => {
+                let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
+                if let Some(e) = v["error"]["message"].as_str().or_else(|| (v["type"] == "error").then(|| v["message"].as_str()).flatten()) { wrong = e.into(); continue }
+                // Each app words its stream differently; these are the places the reply text turns up.
+                let t = v["event"]["delta"]["text"].as_str()
+                    .or_else(|| (v["item"]["type"] == "agent_message").then(|| v["item"]["text"].as_str()).flatten())
+                    .or_else(|| (v["type"] == "text").then(|| v["data"].as_str().or(v["text"].as_str())).flatten())
+                    .or_else(|| (a.kind == "kimi" && v["role"] == "assistant").then(|| v["content"].as_str().or(v["content"][0]["text"].as_str())).flatten());
+                if let Some(t) = t {
+                    if t.contains("[API Error") { wrong = t.into(); continue }
+                    spoke = true;
+                    say(t);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(_) => break,
+        }
+    }
+    let ok = child.wait()?.success();
+    if !wrong.is_empty() { bail!("{wrong}") }
+    if !spoke { bail!("{}", errors.try_iter().last().filter(|_| !ok).unwrap_or_else(|| format!("{} gave no answer", a.label()))) }
+    Ok(())
+}
+
+/// Any service that speaks the common chat format: Groq, Gemini, OpenRouter, DeepSeek, or a model on this computer.
+fn web(a: &Account, past: &[(String, String)], ask: &str, picture: Option<&[u8]>, stop: &AtomicBool, say: &mut dyn FnMut(&str)) -> Result<()> {
+    let mut messages = vec![json!({"role":"system","content":system()})];
+    for (u, r) in past { messages.push(json!({"role":"user","content":u})); messages.push(json!({"role":"assistant","content":r})) }
+    messages.push(match picture {
+        Some(p) => json!({"role":"user","content":[{"type":"text","text":ask},{"type":"image_url","image_url":{"url":format!("data:image/jpeg;base64,{}", base64(p))}}]}),
+        None => json!({"role":"user","content":ask}),
+    });
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(6))).timeout_recv_response(Some(Duration::from_secs(40))).http_status_as_error(false).build().into();
+    let mut r = agent.post(format!("{}/chat/completions", a.url.trim_end_matches('/'))).header("Authorization", format!("Bearer {}", os::secret(&a.name).unwrap_or_default())).send_json(json!({"model":a.model,"messages":messages,"stream":true}))?;
+    if r.status().as_u16() >= 400 {
+        let code = r.status().as_u16();
+        let v: Value = r.body_mut().read_json().unwrap_or_default();
+        let why = v["error"]["message"].as_str().or(v[0]["error"]["message"].as_str()).unwrap_or("no reason given");
+        bail!("{} said no ({code}{}): {why}", a.label(), if code == 429 { ", limit reached" } else { "" })
+    }
+    for l in BufReader::new(r.body_mut().as_reader()).lines() {
+        if stop.load(Ordering::Relaxed) { return Ok(()) }
+        let l = l?;
+        let Some(d) = l.strip_prefix("data:") else { continue };
+        if let Ok(v) = serde_json::from_str::<Value>(d.trim()) { if let Some(t) = v["choices"][0]["delta"]["content"].as_str() { say(t) } }
+    }
+    Ok(())
+}
+
+pub struct Brain {
+    dir: PathBuf,
+    accounts: Vec<Account>,
+    warm: Arc<Mutex<Option<Warm>>>,
+    /// Accounts to leave alone until a time, after a limit or a failure.
+    resting: Vec<(String, Instant, String)>,
+    past: Vec<(String, String)>,
+    pub used: String,
+}
+
+impl Brain {
+    pub fn new(data: &Path, accounts: Vec<Account>) -> Result<Self> {
+        let dir = data.join("ai");
+        std::fs::create_dir_all(dir.join(".claude"))?;
+        // Coding plugins the user may have would slow Claude down and change how it answers here.
+        std::fs::write(dir.join(".claude/settings.json"), json!({"enabledPlugins": plugins().into_iter().filter(|p| !p.starts_with("project-boundary")).map(|p| (p, false)).collect::<std::collections::BTreeMap<_, _>>()}).to_string())?;
+        Ok(Self { dir, accounts, warm: Arc::default(), resting: vec![], past: vec![], used: String::new() })
+    }
+
+    pub fn set(&mut self, a: Vec<Account>) {
+        if self.accounts != a { self.accounts = a; self.resting.clear(); *self.warm.lock().unwrap() = None }
+    }
+
+    fn order(&self) -> Vec<Account> {
+        let now = Instant::now();
+        self.accounts.iter().filter(|a| a.on && a.ready() && !self.resting.iter().any(|r| r.0 == a.label() && r.1 > now)).cloned().collect()
+    }
+
+    pub fn resting(&self) -> Vec<(String, String)> {
+        self.resting.iter().filter(|r| r.1 > Instant::now()).map(|r| (r.0.clone(), r.2.clone())).collect()
+    }
+
+    /// Start Claude in the background if it's next in line, so it's ready by the time the user finishes speaking.
+    pub fn warm_up(&self) {
+        let Some(a) = self.order().first().filter(|a| a.kind == "claude").cloned() else { return };
+        let (w, dir) = (self.warm.clone(), self.dir.clone());
+        std::thread::spawn(move || {
+            let mut w = w.lock().unwrap();
+            if w.as_mut().is_some_and(|w| w.child.try_wait().ok().flatten().is_none()) { return }
+            *w = Warm::start(&dir, &a).ok().and_then(|mut w| {
+                // The first request on a fresh start is the slow one, so spend it now.
+                w.ask("Warm-up. Reply only {\"do\":\"ignore\"}", None, &AtomicBool::new(false), &mut |_| {}).ok()?;
+                Some(w)
+            });
+        });
+    }
+
+    pub fn cool_down(&self) { if let Ok(mut w) = self.warm.try_lock() { *w = None } }
+
+    /// Sends one request and passes back the reply as it arrives. Tries each account in turn.
+    pub fn ask(&mut self, text: &str, picture: Option<&[u8]>, stop: &AtomicBool, say: &mut dyn FnMut(&str)) -> Result<()> {
+        let mut why = String::new();
+        for a in self.order() {
+            let mut got = String::new();
+            let mut tell = |t: &str| { got.push_str(t); say(t) };
+            let r = match a.kind.as_str() {
+                "claude" => {
+                    let mut w = self.warm.lock().unwrap();
+                    // A very long conversation gets slower, so begin again now and then.
+                    if w.as_mut().is_none_or(|w| w.turns > 40 || w.child.try_wait().ok().flatten().is_some()) { *w = Warm::start(&self.dir, &a).ok() }
+                    let r = match w.as_mut() { Some(w) => w.ask(text, picture, stop, &mut tell), None => Err(anyhow!("Claude Code didn't start")) };
+                    if r.is_err() { *w = None }
+                    r
+                }
+                "key" => web(&a, &self.past, text, picture, stop, &mut tell),
+                _ => {
+                    let before = self.past.last().map(|p| format!("(Last request: {} You did: {})\n", said(&p.0), p.1.replace('\n', " "))).unwrap_or_default();
+                    once(&a, &self.dir, &format!("{before}{text}"), picture, stop, &mut tell)
+                }
+            };
+            match r {
+                Ok(()) => {
+                    self.used = a.label().into();
+                    self.past.push((format!("USER SAID: {}", said(text)), got));
+                    if self.past.len() > 6 { self.past.remove(0); }
+                    return Ok(());
+                }
+                // Part of the job may already be done, so another AI must not start it again.
+                Err(e) if !got.is_empty() => return Err(e),
+                Err(e) => {
+                    why = e.to_string();
+                    let low = why.to_lowercase();
+                    let limit = ["limit", "quota", "429", "credit", "usage", "exceeded"].iter().any(|w| low.contains(w));
+                    let sign_in = ["log in", "login", "sign in", "401", "token", "authenticat", "unauthorized", "api key"].iter().any(|w| low.contains(w));
+                    let (mins, note) = if limit { (30, "limit reached") } else if sign_in { (24 * 60, "needs signing in") } else { (1, "not answering") };
+                    self.resting.retain(|r| r.0 != a.label());
+                    self.resting.push((a.label().into(), Instant::now() + Duration::from_secs(mins * 60), note.into()));
+                }
+            }
+        }
+        if why.is_empty() {
+            if let Some(r) = self.resting().first() { bail!("{}: {}. Add another AI in settings.", r.0, r.1) }
+            bail!("No AI is connected yet. Open settings to add one.")
+        }
+        bail!("{why}")
+    }
+}
+
+fn said(t: &str) -> &str { t.rsplit("USER SAID: ").next().unwrap_or(t) }
+
+/// Names of the Claude Code plugins this user has, so they can be left out here.
+fn plugins() -> Vec<String> {
+    let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) else { return vec![] };
+    std::fs::read_to_string(Path::new(&home).join(".claude/settings.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| Some(v["enabledPlugins"].as_object()?.keys().cloned().collect())).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    /// A stand-in AI service that gives one fixed reply to every request.
+    fn fake(status: &'static str, body: &'static str) -> String {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://{}/v1", l.local_addr().unwrap());
+        std::thread::spawn(move || for s in l.incoming() {
+            let mut s = s.unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut len = 0;
+            loop {
+                let mut h = String::new();
+                r.read_line(&mut h).unwrap();
+                if let Some(n) = h.to_lowercase().strip_prefix("content-length:") { len = n.trim().parse().unwrap() }
+                if h == "\r\n" || h.is_empty() { break }
+            }
+            r.read_exact(&mut vec![0; len]).unwrap();
+            write!(s, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        at
+    }
+
+    fn brain(a: Vec<Account>) -> Brain {
+        let d = std::env::temp_dir().join(format!("presto-test-{}-{}", std::process::id(), a.len()));
+        Brain::new(&d, a).unwrap()
+    }
+
+    const GOOD: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"do\\\":\\\"ig\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"nore\\\"}\"}}]}\n\ndata: [DONE]\n\n";
+
+    #[test]
+    fn moves_on_when_a_limit_is_reached_and_remembers() {
+        let mut b = brain(vec![
+            Account::key("Full", &fake("429 Too Many Requests", r#"{"error":{"message":"Rate limit reached"}}"#), "m"),
+            Account::key("Fresh", &fake("200 OK", GOOD), "m"),
+        ]);
+        let mut got = String::new();
+        let t = Instant::now();
+        b.ask("USER SAID: hi", None, &AtomicBool::new(false), &mut |s| got += s).unwrap();
+        assert_eq!((got.as_str(), b.used.as_str()), (r#"{"do":"ignore"}"#, "Fresh"));
+        assert!(t.elapsed() < Duration::from_secs(1), "switching took {:?}", t.elapsed());
+        assert_eq!(b.resting(), vec![("Full".to_string(), "limit reached".to_string())]);
+        assert_eq!(b.order().len(), 1);
+    }
+
+    #[test]
+    fn says_so_when_every_account_is_used_up() {
+        let mut b = brain(vec![Account::key("Full", &fake("429 Too Many Requests", "{}"), "m")]);
+        let e = b.ask("USER SAID: hi", None, &AtomicBool::new(false), &mut |_| {}).unwrap_err().to_string();
+        assert!(e.contains("limit"), "{e}");
+        let e = b.ask("USER SAID: hi", None, &AtomicBool::new(false), &mut |_| {}).unwrap_err().to_string();
+        assert!(e.contains("Full: limit reached"), "{e}");
+    }
+
+    #[test]
+    fn encodes_pictures() { assert_eq!((base64(b"Man"), base64(b"Ma"), base64(b"M")), ("TWFu".into(), "TWE=".into(), "TQ==".into())) }
+}

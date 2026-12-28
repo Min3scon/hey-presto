@@ -1,0 +1,46 @@
+//! What the rest of the app may ask the computer to do. One file per system, same functions in both.
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+mod windows_ui;
+#[cfg(windows)]
+pub use self::{windows::*, windows_ui::{Hooks, only_one, point, quit, repaint, run}};
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(target_os = "macos")]
+pub use self::mac::*;
+
+pub type Pt = [i32; 2];
+
+#[derive(Clone)]
+pub struct Win { pub title: String, pub app: String, pub front: bool }
+
+#[derive(Clone)]
+pub struct Element {
+    pub id: String,
+    pub kind: &'static str,
+    pub name: String,
+    pub value: String,
+    pub selected: bool,
+    pub rect: [i32; 4],
+    pub handle: Handle,
+}
+
+#[derive(Clone)]
+pub struct Screen { pub area: [i32; 4], pub windows: Vec<Win>, pub elements: Vec<Element> }
+
+/// The app the user most likely meant. Speech splits and joins words, so spaces don't count.
+pub fn best_match(want: &str, names: &[&str]) -> Option<usize> {
+    let squash = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let w = squash(want);
+    if w.len() < 2 { return None }
+    let score = |n: &str| {
+        let s = squash(n);
+        if s == w { return 0 }
+        let words: Vec<String> = n.split_whitespace().map(squash).collect();
+        if words.last() == Some(&w) { return 1 } // "chrome" is "Google Chrome"
+        if words.contains(&w) || s.starts_with(&w) && w.len() > 3 { return 2 }
+        99
+    };
+    names.iter().enumerate().map(|(i, n)| (score(n), n.len(), i)).filter(|x| x.0 < 99).min().map(|x| x.2)
+}
