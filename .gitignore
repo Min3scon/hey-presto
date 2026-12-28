@@ -1,0 +1,4 @@
+/target
+/models
+*.log
+.DS_Store
