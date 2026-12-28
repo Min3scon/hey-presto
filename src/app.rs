@@ -801,8 +801,10 @@ fn settle(stop: &AtomicBool, page: bool) -> View {
         let now = Some(mark(&v));
         let same = now == old;
         old = now;
-        if stop.load(Relaxed) || begun.elapsed() > Duration::from_secs(5) || !page && same { return v }
         if !same { since = t }
+        // Asking the AI about a half-loaded page costs more than waiting for it. Some pages never keep still, though.
+        let most = match page { false => 1200, true if t - since < Duration::from_millis(1500) => 9000, true => 5000 };
+        if stop.load(Relaxed) || begun.elapsed() > Duration::from_millis(most) || !page && same { return v }
         if page {
             let e = &v.screen.elements;
             let doc = e.iter().filter(|e| e.kind == "document").max_by_key(|e| (e.rect[2] - e.rect[0]) as i64 * (e.rect[3] - e.rect[1]) as i64);
