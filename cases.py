@@ -145,7 +145,7 @@ NEW = [
     ("chat", "say yes he can borrow it", f"type:{e('chat', 'Type a message')}~(?i)yes|of course|sure | " + c("chat", "Type a message")),
     ("chat", "show me what the walking group said", c("chat", "Ramblers") + " | done~(?i)car park"),
     ("chat", "I want to send her a picture", c("chat", "Attach")),
-    ("chat", "what time are we meeting for the walk", r"done~(?i)\b9\b|nine"),
+    ("chat", "what time are we meeting for the walk", r"done~(?i)\b9 ?(am)?\b(?!\.30)|nine"),
     ("chat", "when can the plumber come", "done~(?i)tuesday"),
     ("chat", "go back to what I was watching", r"focus~(?i)iplayer|safari | open~(?i)safari"),
 ]

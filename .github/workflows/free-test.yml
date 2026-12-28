@@ -11,10 +11,6 @@ jobs:
   mac:
     runs-on: macos-26
     timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        prompt: [short, brief]
     steps:
       - uses: actions/checkout@v4
       - name: Get llama.cpp and the model
@@ -27,7 +23,5 @@ jobs:
         run: |
           llama/llama-server -m model.gguf --device none -c 3072 -np 1 --cache-ram 0 --jinja --reasoning-budget 0 --port 8080 > server.txt 2>&1 &
           for i in $(seq 90); do curl -sf localhost:8080/health > /dev/null && break; sleep 1; done
-          python3 bench.py qwen3.5-4b ${{ matrix.prompt }} new || tail -40 server.txt
-          footprint $(pgrep llama-server) | grep Footprint || true
-          python3 bench.py qwen3.5-4b ${{ matrix.prompt }} || tail -40 server.txt
+          python3 bench.py qwen3.5-4b brief new early || tail -40 server.txt
           footprint $(pgrep llama-server) | grep Footprint || true

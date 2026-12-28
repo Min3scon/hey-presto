@@ -1,5 +1,5 @@
 """Puts the forty requests to a model on this computer and marks the first action.
-  bench.py NAME full|short|shots|plus|both|brief [part/parts] [no-grammar] [new]     needs llama-server on port 8080. Adds to results/NAME.jsonl"""
+  bench.py NAME full|short|shots|plus|both|brief [part/parts] [no-grammar] [new] [early]     needs llama-server on port 8080. Adds to results/NAME.jsonl"""
 import json, os, statistics as st, sys, time, urllib.request
 import cases, shots
 
@@ -14,9 +14,20 @@ str ::= "\"" ([^"\\\x00-\x1F] | "\\" ["\\/nt]){1,240} "\""
 '''
 
 EARLIER = []
+def post(path, body):
+    with urllib.request.urlopen(urllib.request.Request(URL.split("/v1/")[0] + path, json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=900) as r: return json.load(r)
+
+def early(system, text):
+    """Reads everything up to the words he says, and writes nothing. Gives the seconds it took."""
+    t = time.time(); p = post("/apply-template", {"messages": messages(system, text), "chat_template_kwargs": {"enable_thinking": False}})["prompt"]
+    post("/completion", {"prompt": p[:p.rindex("USER SAID:") + 10], "n_predict": 0, "cache_prompt": True})
+    return time.time() - t
+
+def messages(system, text): return [{"role": "system", "content": system}] + [m for u, a in EARLIER for m in ({"role": "user", "content": u}, {"role": "assistant", "content": a})] + [{"role": "user", "content": text}]
+
 def ask(system, text, grammar):
     body = {"model": "m", "stream": True, "temperature": 0, "max_tokens": 160, "cache_prompt": True, "timings_per_token": True, "chat_template_kwargs": {"enable_thinking": False},
-            "messages": [{"role": "system", "content": system}] + [m for u, a in EARLIER for m in ({"role": "user", "content": u}, {"role": "assistant", "content": a})] + [{"role": "user", "content": text}]}
+            "messages": messages(system, text)}
     if grammar: body["grammar"] = GRAMMAR
     t, said, act, tm, raw = time.time(), "", None, {}, []
     with urllib.request.urlopen(urllib.request.Request(URL, json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=900) as r:
@@ -43,7 +54,9 @@ def main():
     got = []
     for i, case in enumerate(todo):
         if i % parts != part - 1: continue
-        said, a, act, tm = ask(system, cases.describe(case[0], case[1]), grammar)
+        text = cases.describe(case[0], case[1])
+        if "early" in rest: print(f"   read the screen beforehand in {early(system, text):.1f} s", flush=True)
+        said, a, act, tm = ask(system, text, grammar)
         r = dict(name=name, prompt=which, case=i, screen=case[0], ask=case[1], said=said, right=cases.right(case, a), act=round(act, 2), read=tm.get("prompt_n"), read_speed=round(tm.get("prompt_per_second") or 0, 1), write_speed=round(tm.get("predicted_per_second") or 0, 1), wrote=tm.get("predicted_n"))
         got.append(r); out.write(json.dumps(r) + "\n"); out.flush()
         print(f"{'ok   ' if r['right'] else 'WRONG'} {r['act']:6.2f}s read {r['read']} at {r['read_speed']}/s wrote {r['wrote']} at {r['write_speed']}/s | {case[1]} -> {said[:150]}", flush=True)
