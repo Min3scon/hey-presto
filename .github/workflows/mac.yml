@@ -30,6 +30,10 @@ jobs:
           cargo test --locked works_the_bar -- --ignored
           pgrep -l hey-presto
           pkill hey-presto || true
+          cargo run --locked -- mark &
+          sleep 5
+          screencapture -x shots/marks.png
+          sleep 5
       - name: Work a real app
         if: always()
         timeout-minutes: 4

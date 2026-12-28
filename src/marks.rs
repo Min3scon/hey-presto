@@ -61,7 +61,7 @@ fn meet(a: Rect, b: Rect) -> bool { a[0] < b[2] && b[0] < a[2] && a[1] < b[3] &&
 #[cfg(not(test))]
 use os::mark as show;
 #[cfg(test)]
-fn show(pix: tiny_skia::Pixmap, at: Pt) { tests::SHOWN.lock().unwrap().push((pix, at)) }
+fn show(pix: tiny_skia::Pixmap, at: Pt) { let _ = os::mark; tests::SHOWN.lock().unwrap().push((pix, at)) }
 
 /// Puts pen strokes on screen, in a see-through picture just big enough for them.
 fn ink(lines: &[Vec<P>], w: f32, c: [u8; 3], area: Rect) {
