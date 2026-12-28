@@ -1,5 +1,5 @@
 //! The short list of things Presto can do, and doing them safely.
-use crate::os::{self, Element, Pt, Screen};
+use crate::{grid::{BOARD, Board, End}, os::{self, Element, Pt, Screen}};
 use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
 use std::{sync::atomic::{AtomicBool, Ordering}, thread::sleep, time::{Duration, Instant}};
@@ -21,6 +21,8 @@ pub enum Action {
     Key { keys: String },
     Draw { line: Vec<[f64; 2]>, color: Option<String>, fill: Option<String> },
     Drag { from: [f64; 2], to: [f64; 2] },
+    /// Moves on anything made of equal squares.
+    Grid { at: Option<[f64; 4]>, size: Option<[usize; 2]>, #[serde(default)] go: String, first: Option<String>, #[serde(default)] then: std::collections::BTreeMap<String, String> },
     /// Drawing or writing over the screen itself.
     Mark { shape: Option<String>, id: Option<String>, at: Option<Vec<f64>>, line: Option<Vec<[f64; 2]>>, text: Option<String>, color: Option<String> },
     Unmark,
@@ -235,13 +237,16 @@ fn safe(url: &str) -> Option<String> {
 pub struct Page { pub title: String, pub url: String, pub also: String }
 
 #[derive(Debug, PartialEq)]
-pub enum Next { Go, Look, Ask(String), Done(String), Ignore, List(String) }
+/// `Told` is news for the AI that needs no new picture.
+pub enum Next { Go, Told(String), Look, Ask(String), Done(String), Ignore, List(String) }
 
 pub struct Doer<'a> {
     pub view: &'a View,
     pub stop: &'a AtomicBool,
     /// Where the action is happening, for the on-screen pointer.
     pub point: &'a dyn Fn(Pt),
+    /// Puts what's happening on the bar.
+    pub tell: &'a dyn Fn(&str),
     /// The user has said yes to the risky step, or asked for it in plain words.
     pub allowed: bool,
     /// May a command be run in a terminal?
@@ -270,7 +275,7 @@ pub fn risky(name: &str) -> bool {
 /// A control that can do something that can't be undone. A link's name is often a title, so only a button's whole name counts.
 fn careful(e: &Element) -> bool {
     let n = e.name.to_lowercase();
-    risky(&n) || (!matches!(e.kind, "link" | "tab" | "item" | "edit" | "document") && grave(&n))
+    risky(&n) || (!matches!(e.kind, "link" | "tab" | "item" | "edit" | "document") && (grave(&n) || admits(&n)))
 }
 
 /// Each one makes the AI a little slower.
@@ -321,14 +326,26 @@ fn named(want: &str, all: Vec<Element>) -> Option<Element> {
     all.into_iter().filter_map(|e| Some((fit(want, &e.name)?, e))).min_by_key(|x| x.0).map(|x| x.1)
 }
 
-/// Does a yes to this question cover pressing this? A yes to "Send it?" doesn't cover "Delete".
-pub fn agreed(question: &str, name: &str) -> bool { !grave(name) || plain(question).contains(&plain(name)) }
+/// Money, deleting for good, and letting somebody or something in. A yes to anything else doesn't cover these.
+const SERIOUS: &[&str] = &["pay", "buy", "purchase", "order", "transfer", "checkout", "donate", "book", "delete", "erase", "format", "allow", "grant", "authorise", "authorize", "permission", "permissions", "access", "payment"];
+
+pub fn serious(name: &str) -> bool {
+    let n = name.to_lowercase();
+    let w: Vec<&str> = n.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    w.len() <= 12 && w.iter().any(|x| SERIOUS.contains(x)) && !w.iter().any(|x| x.starts_with("cookie"))
+}
+
+/// Is this a button that lets somebody or something in?
+fn admits(name: &str) -> bool { serious(name) && name.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|x| matches!(x, "allow" | "grant" | "authorise" | "authorize" | "permission" | "access")) }
+
+/// Does a yes to this question cover pressing this? One yes is enough for the whole job, except for something serious that wasn't in the question.
+pub fn agreed(question: &str, name: &str) -> bool { !serious(name) || plain(question).contains(&plain(name)) }
 
 /// Did the user's own words ask for this kind of step?
 pub fn asked_for(said: &str, name: &str) -> bool {
     let said = said.to_lowercase();
     let n = name.to_lowercase();
-    RISKY.iter().any(|r| n.contains(r) && said.split(|c: char| !c.is_alphanumeric()).any(|w| w == *r)) && !["pay", "buy", "purchase", "order", "transfer", "checkout", "donate", "book"].iter().any(|m| n.contains(m))
+    RISKY.iter().chain(&["allow", "grant", "authorise", "authorize"]).any(|r| n.contains(r) && said.split(|c: char| !c.is_alphanumeric()).any(|w| w == *r)) && !["pay", "buy", "purchase", "order", "transfer", "checkout", "donate", "book"].iter().any(|m| n.contains(m))
 }
 
 /// Does this shortcut press Enter?
@@ -622,7 +639,25 @@ impl Doer<'_> {
                 });
             }
             Action::Wait { ms, .. } => if !self.loading { self.wait(ms.unwrap_or(300).min(1000), || false); },
-            Action::Look => return Ok(Next::Look),
+            Action::Grid { at, size, go, first, then } => {
+                let mut kept = BOARD.lock().unwrap();
+                if let (Some(at), Some(size)) = (at, size) {
+                    let (a, b) = (self.view.real(at[0], at[1]), self.view.real(at[2], at[3]));
+                    let r = [a[0], a[1], b[0], b[1]];
+                    if !kept.as_ref().is_some_and(|k| k.same(r, *size)) { *kept = Some(Board::new(r, *size, first.as_deref().unwrap_or("a1"))?) }
+                }
+                let b = kept.as_mut().ok_or_else(|| anyhow!("Say where the grid is, with \"at\" and \"size\""))?;
+                for p in b.points(go)? {
+                    if !self.allowed && let Some(e) = self.view.screen.elements.iter().find(|e| careful(e) && holds(e.rect, p)) { return Ok(Next::Ask(format!("Press \"{}\"?", e.name))) }
+                }
+                return b.play(go, then, &|| self.stopped(), self.tell).map(news)
+            }
+            Action::Look => {
+                // In a game there's nothing to look at until the other side has moved, and then only a square or two is new.
+                let mut b = BOARD.lock().unwrap();
+                if let Some(b) = b.as_mut().filter(|b| b.moved()) { (self.tell)("Waiting for their move"); return b.wait(&|| self.stopped()).map(news) }
+                return Ok(Next::Look)
+            }
             Action::Ask { text } => return Ok(Next::Ask(text.clone())),
             Action::Done { say } => return Ok(Next::Done(say.clone().unwrap_or_default())),
             Action::Ignore => return Ok(Next::Ignore),
@@ -630,6 +665,8 @@ impl Doer<'_> {
         Ok(Next::Go)
     }
 }
+
+fn news(e: End) -> Next { match e { End::Fine => Next::Go, End::Told(t) => Next::Told(t), End::Lost => Next::Look } }
 
 /// Fit a 0-1000 drawing into the canvas without squashing it.
 fn place(line: &[[f64; 2]], b: [i32; 4]) -> Vec<Pt> {
@@ -649,6 +686,24 @@ pub fn read(line: &str) -> Option<Action> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_yes_is_enough_except_for_something_serious() {
+        // Said yes to sending: everything ordinary that follows is covered.
+        for n in ["Send", "Post", "Submit", "Remove from list", "Unsubscribe", "Publish", "Continue", "Don't Save"] { assert!(agreed("Yes to \"Send it to Sam?\". Carry on.", n), "{n}") }
+        // Money, deleting for good and letting something in are asked about again.
+        for n in ["Pay now", "Buy", "Place order", "Delete account", "Allow", "Grant access", "Authorize Spotify", "Allow this app to access your files"] { assert!(!agreed("Yes to \"Send it to Sam?\". Carry on.", n), "{n}") }
+        // Unless that was the question.
+        assert!(agreed("Yes to \"Press \"Allow\"?\". Carry on.", "Allow") && agreed("Yes to \"Delete the old photos?\". Carry on.", "Delete"));
+        assert!(serious("Give Zoom permission to use the camera?") && !serious("Send it to Sam?") && !serious("Allow all cookies"));
+        assert!(admits("Allow") && !admits("Buy") && asked_for("click allow", "Allow") && !asked_for("open the camera page", "Allow"));
+    }
+
+    #[test]
+    fn reads_moves_on_a_grid() {
+        assert!(matches!(read(r#"{"do":"grid","at":[91,93,641,643],"size":[9,9],"go":"c1=4 d1=6"}"#), Some(Action::Grid { at: Some(_), size: Some([9, 9]), .. })));
+        assert!(matches!(read(r#"{"do":"grid","then":{"e7>e5":"g1>f3"}}"#), Some(Action::Grid { at: None, then, .. }) if then.len() == 1));
+    }
 
     #[test]
     fn reads_what_the_ai_writes() {
@@ -676,7 +731,7 @@ mod tests {
     #[test]
     fn a_yes_covers_only_what_was_asked() {
         assert!(agreed("Yes to \"Press \"Delete file\"?\". Carry on.", "Delete file") && agreed("Yes to \"Send it?\". Carry on.", "Next"));
-        assert!(!agreed("Yes to \"Send it?\". Carry on.", "Delete") && !agreed("Yes to \"Press \"Send\"?\". Carry on.", "Send payment"));
+        assert!(!agreed("Yes to \"Send it?\". Carry on.", "Delete") && !agreed("Yes to \"Press \"Send\"?\". Carry on.", "Send payment to Sam"));
     }
 
     #[test]

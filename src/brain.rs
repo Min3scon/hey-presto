@@ -1,5 +1,5 @@
 //! Talks to whichever AI account is working, and moves to the next one when a limit is reached.
-use crate::{gpt::{self, Gpt}, instant, local, marks, os};
+use crate::{act::View, gpt::{self, Gpt}, instant, local, marks, os};
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -142,7 +142,7 @@ pub fn command(p: &Path, dir: &Path) -> Command {
 
 /// Claude Code, started once and kept ready so each request skips the start-up wait.
 /// `owed` means the last answer was complete but its closing line is still to come. `told` means it knows what was said before it started.
-struct Warm { child: Child, input: Sender<String>, lines: Receiver<String>, turns: u32, owed: u32, told: bool, model: String, smart: String }
+struct Warm { child: Child, input: Sender<String>, lines: Receiver<String>, turns: u32, owed: u32, told: bool, model: String, smart: String, shown: Option<Arc<View>> }
 
 impl Drop for Warm { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); } }
 
@@ -201,7 +201,7 @@ impl Warm {
         os::tie(&child);
         let input = writer(child.stdin.take().unwrap());
         let lines = reader(child.stdout.take().unwrap());
-        Ok(Self { child, input, lines, turns: 0, owed: 0, told: false, model: smart.into(), smart: smart.into() })
+        Ok(Self { child, input, lines, turns: 0, owed: 0, told: false, model: smart.into(), smart: smart.into(), shown: None })
     }
 
     fn send(&mut self, v: Value) -> Result<()> {
@@ -476,6 +476,10 @@ pub fn check(a: &Account, dir: &Path) -> Result<String> {
 }
 
 pub struct Brain {
+    /// The screen being asked about, and how to ask if the AI has already been shown it.
+    pub view: Option<(Arc<View>, String)>,
+    /// In the middle of a game, where a fresh start would forget the position.
+    pub long: bool,
     pub dir: PathBuf,
     accounts: Vec<Account>,
     warm: Arc<Mutex<Option<Warm>>>,
@@ -495,7 +499,7 @@ impl Brain {
         std::fs::create_dir_all(dir.join(".claude"))?;
         // Coding plugins the user may have would slow Claude down and change how it answers here.
         std::fs::write(dir.join(".claude/settings.json"), json!({"enabledPlugins": plugins().into_iter().filter(|p| !p.starts_with("project-boundary")).map(|p| (p, false)).collect::<std::collections::BTreeMap<_, _>>()}).to_string())?;
-        Ok(Self { dir, accounts, warm: Arc::default(), gpt: Arc::default(), resting: vec![], past: vec![], renewing: Arc::default(), reached: Mutex::default(), used: String::new() })
+        Ok(Self { dir, accounts, warm: Arc::default(), gpt: Arc::default(), resting: vec![], past: vec![], renewing: Arc::default(), reached: Mutex::default(), used: String::new(), view: None, long: false })
     }
 
     pub fn set(&mut self, a: Vec<Account>) {
@@ -581,12 +585,16 @@ impl Brain {
                         let Some(c) = w.as_mut() else { break };
                         let before = if std::mem::replace(&mut c.told, true) { String::new() } else { earlier(&self.past) };
                         let model = if plain { QUICK.into() } else { c.smart.clone() };
+                        // It has this very screen already, from when the request was only half said, so the words alone are enough.
+                        let had = self.view.as_ref().filter(|v| c.shown.as_ref().is_some_and(|s| Arc::ptr_eq(s, &v.0)));
+                        let (text, pictures) = had.map_or((text, pictures), |v| (v.1.as_str(), &[][..]));
+                        if !pictures.is_empty() { c.shown = self.view.as_ref().map(|v| v.0.clone()) }
                         r = if a.model.is_empty() { c.switch(&model) } else { Ok(()) }.and_then(|_| c.ask(&format!("{before}{text}"), pictures, stop, &mut tell));
                         if r.is_err() { *w = None }
                         if !r.as_ref().is_err_and(|e| e.to_string() == SILENT) || stop.load(Ordering::Relaxed) { break }
                     }
                     // Every answer makes the next one slower, so get a fresh start ready while nobody is waiting.
-                    if w.as_ref().is_some_and(|w| w.turns > 8) && !self.renewing.swap(true, Ordering::Relaxed) {
+                    if w.as_ref().is_some_and(|w| w.turns > 8) && !self.long && !self.renewing.swap(true, Ordering::Relaxed) {
                         let (w, dir, a, busy) = (self.warm.clone(), self.dir.clone(), a.clone(), self.renewing.clone());
                         std::thread::spawn(move || {
                             let new = Warm::ready(&dir, &a);

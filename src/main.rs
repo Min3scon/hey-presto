@@ -4,6 +4,7 @@ mod app;
 mod brain;
 mod ears;
 mod gpt;
+mod grid;
 mod instant;
 mod local;
 mod marks;
