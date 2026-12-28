@@ -161,8 +161,8 @@ pub fn read_text(area: [i32; 4]) -> Vec<(String, [i32; 4])> {
     if empty(area) { return vec![] }
     let go = || {
         let (aw, ah) = (area[2] - area[0], area[3] - area[1]);
-        // Twice the points is every dot of a Retina screen, which small print needs.
-        let (w, h, px) = pixels(area, aw * 2)?;
+        // Three dots for each point. With two, the quick reader made "longer" into "loThJer" on a screen that isn't Retina.
+        let (w, h, px) = pixels(area, aw * 3)?;
         let (w, h, aw, ah) = (w as usize, h as usize, aw as f64, ah as f64);
         let (data, rgb) = (CGDataProvider::with_cf_data(Some(&CFData::from_bytes(&px))), CGColorSpace::new_device_rgb());
         let img = unsafe { CGImage::new(w, h, 8, 32, w * 4, rgb.as_deref(), CGBitmapInfo(CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0), data.as_deref(), null(), false, CGColorRenderingIntent::RenderingIntentDefault) }?;
