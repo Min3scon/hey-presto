@@ -24,12 +24,13 @@ Opening apps and websites, playing YouTube videos, volume, scrolling and tabs al
 
 | AI | How | Good to know |
 |---|---|---|
-| Cloudflare | Free account with no card, then paste a token | Can see pictures. About 200 to 350 requests a day (our estimate). Cloudflare says it doesn't train on what you send |
-| OpenRouter | Free account, then paste a key | Can see pictures. 50 requests a day. The company running the model may keep what you send |
-| ChatGPT | Press **Sign in**, then sign in on OpenAI's own page | Can see pictures. The first time, it gets OpenAI's official [connector](https://github.com/openai/codex) (about 100 MB to download, 310 MB on disk). [OpenAI says](https://help.openai.com/en/articles/11369540) this kind of use is included with ChatGPT plans, including Free and Go. It doesn't say how much. We haven't tested a free account yet |
+| Cloudflare | Free account with no card, then paste a token | Can see pictures. About 200 to 350 requests a day (our estimate). Cloudflare says it doesn't keep what you send or train on it |
+| Vercel | Free Hobby account with a payment card on file, then paste a key | Can see pictures. $5 of use a month, which is a few thousand requests (our estimate). Hey Presto tells it to use only companies that don't train on what you send. Don't buy credit, because that ends the free $5 |
+| OpenRouter | Free account (18 or over), then paste a key | Can see pictures. 50 requests a day. **Google runs this free model, and may keep what you send and train on it** |
+| ChatGPT | Press **Sign in**, then sign in on OpenAI's own page | Can see pictures. The first time, it gets OpenAI's official [connector](https://github.com/openai/codex) (about 100 MB to download, 310 MB on disk). [OpenAI says](https://help.openai.com/en/articles/11369540) this kind of use is included with ChatGPT plans, including Free and Go. It doesn't say how much. **OpenAI may train on what you send** until you turn off **Improve the model for everyone** in ChatGPT's settings, under **Data controls**. We haven't tested a free account yet |
 | On this Mac | Press **Get 2.6 GB** | For Macs with an Apple chip. Used when the others have run out or there's no internet, and nothing you say or show leaves the Mac. It can't see pictures or draw, and it's slower. The model is Qwen 3.5 4B, made by Alibaba and [packed by Unsloth](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF). [llama.cpp](https://github.com/ggml-org/llama.cpp) runs it. It needs 8 GB of disk free to start with and takes up 2.9 GB. It uses about 3 GB of memory, and gives that back after 10 minutes unused. Press **Remove** to take it off again |
 
-Press **Paste key** and Hey Presto opens the right page. Copy your key there, then press it again.
+Press the sliders on the bar, then **Show** beside **Add a free AI**. Press **Get a key** and Hey Presto opens the right page. Make a key there and copy it, then press **Paste key**. Hey Presto tries it straight away and keeps it in Windows Credential Manager or the Mac's Keychain. It doesn't look at what you've copied until you press **Paste key**.
 
 For Cloudflare, sign up, then on that page:
 
@@ -37,7 +38,11 @@ For Cloudflare, sign up, then on that page:
 2. Press **Copy API Token**, then **Paste key** in Hey Presto.
 3. If the row then says it still needs the account ID, copy that from the same page and press **Paste key** again.
 
-A long job uses one request for each step. The daily allowance starts again at midnight UTC. Groq and Gemini are no longer offered, because their terms rule out personal use or free use in the UK. If you'd already added a key for one, it still works.
+If Vercel says it needs a card added, add one there, then switch Vercel off and on again in Hey Presto. If OpenRouter says to allow free models, do that on [its privacy page](https://openrouter.ai/settings/privacy), then the same.
+
+A long job uses one request for each step. Cloudflare's and OpenRouter's daily allowance starts again at midnight UTC.
+
+**[What each company's terms say](docs/free-ai.md)**, with links, and why Gemini, Groq, Mistral and others are left out. If you'd already added a Gemini or Groq key, it still works, but their terms rule out this kind of use.
 
 **With a paid plan**
 
@@ -45,10 +50,12 @@ A long job uses one request for each step. The daily allowance starts again at m
 |---|---|
 | Claude | [Claude Code](https://code.claude.com/docs/en/setup), signed in. Pro or Max |
 | Grok | [Grok Build](https://x.ai/cli), signed in. [Grok's plans page](https://docs.grok.com/build/agents-window/models-and-pricing) says Free includes limited use. We haven't tested a free account |
-| Kimi, Qwen | Their own command-line apps, signed in |
+| Kimi, Qwen | Their own command-line apps, signed in, with a paid plan |
 | DeepSeek | A key with credit on it |
 
-Connect more than one and Hey Presto uses them from the top down. When one reaches its limit it moves to the next by itself, and comes back later.
+Connect more than one and Hey Presto uses them from the top down. When one reaches its limit it moves to the next by itself, and comes back later. The bar says which AI answered whenever that changes.
+
+**To switch**, say "use ChatGPT", "switch to Cloudflare" or "use Claude again", or press **Use first** in settings. To get to Claude's or ChatGPT's own window, say "open" or "go to".
 
 Claude is the one it's built around and tested with. It stays ready in the background, so it answers fastest. **The others are new and have only been tested with stand-ins.**
 

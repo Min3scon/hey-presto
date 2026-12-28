@@ -3,8 +3,14 @@
 mod windows;
 #[cfg(windows)]
 mod windows_ui;
+#[cfg(feature = "page")]
+mod page;
+#[cfg(feature = "page")]
+pub use page::{pixels, windows, look, beside, screens, tap, click, stroke, type_text, keys, to, cursor, bar_rect, in_front, answering, esc_down, password_focused, focused_name, read_text, press, focus_element, scroll, focus, close_window, close_tab, show, blank_page, open_app, open_url, volume};
+#[cfg(all(windows, not(feature = "page")))]
+pub use self::windows_ui::bar_rect;
 #[cfg(windows)]
-pub use self::{windows::*, windows_ui::{Hooks, SHARP, bar_rect, mark, only_one, point, quit, repaint, run, unmark}};
+pub use self::{windows::*, windows_ui::{Hooks, SHARP, mark, only_one, point, quit, repaint, run, unmark}};
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]

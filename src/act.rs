@@ -44,6 +44,8 @@ pub struct View {
     /// How many of the controls are in the front window. The rest are on other monitors.
     main: usize,
     pub others: Vec<[i32; 4]>,
+    /// Made once, because a request is often sent again as more of it is heard.
+    shots: std::sync::OnceLock<Vec<Vec<u8>>>,
 }
 
 const LONG: i32 = 1280;
@@ -85,10 +87,10 @@ impl View {
         number(&mut screen.elements);
         // A monitor showing only the desktop has nothing to say, and every picture slows the AI down.
         let others = os::screens().into_iter().filter(|s| *s != screen.area && screen.windows.iter().any(|w| holds(*s, middle(w.rect)))).collect();
-        Self { main: screen.elements.len(), screen, scale, others }
+        Self { main: screen.elements.len(), screen, scale, others, shots: Default::default() }
     }
 
-    pub fn blank() -> Self { Self { screen: Screen { area: [0, 0, 1280, 720], windows: vec![], elements: vec![] }, scale: 1.0, main: 0, others: vec![] } }
+    pub fn blank() -> Self { Self { screen: Screen { area: [0, 0, 1280, 720], windows: vec![], elements: vec![] }, scale: 1.0, main: 0, others: vec![], shots: Default::default() } }
 
     /// Every monitor, the one in use first.
     pub fn areas(&self) -> Vec<[i32; 4]> { std::iter::once(self.screen.area).chain(self.others.iter().copied()).collect() }
@@ -210,10 +212,13 @@ impl View {
     }
 
     /// This screen as a JPEG, in the same pixels the AI is told about, then a small one of each other screen.
-    pub fn pictures(&self) -> Vec<Vec<u8>> {
-        let mut v: Vec<_> = jpeg(self.screen.area, LONG).into_iter().collect();
-        if !v.is_empty() { v.extend(self.others.iter().filter_map(|a| jpeg(*a, LONG / 2))) }
-        v
+    pub fn pictures(&self) -> &[Vec<u8>] {
+        self.shots.get_or_init(|| std::thread::scope(|s| {
+            let rest: Vec<_> = self.others.iter().map(|a| s.spawn(|| jpeg(*a, LONG / 2))).collect();
+            let mut v: Vec<_> = jpeg(self.screen.area, LONG).into_iter().collect();
+            for r in rest { if let Ok(Some(p)) = r.join() && !v.is_empty() { v.push(p) } }
+            v
+        }))
     }
 
     pub fn find(&self, id: &str) -> Result<&Element> {
