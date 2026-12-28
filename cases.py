@@ -150,6 +150,78 @@ NEW = [
     ("chat", "go back to what I was watching", r"focus~(?i)iplayer|safari | open~(?i)safari"),
 ]
 
+# Sixteen fresh ones for the second round of changes, never used to change anything.
+S["trains"] = ([("Leeds to York - Train times", "Safari"), ("Calendar", "Calendar")], number(
+    safari("trains.example/leeds-york", ["Leeds to York - Train times", "Whitby cottages - 3 results"], 0)
+    + L("edit", [("From", "Leeds", 200, 130), ("To", "York", 420, 130)]) + L("button", [("Swap stations", "", 310, 130), ("Edit search", "", 640, 130), ("Earlier trains", "", 200, 190), ("Later trains", "", 200, 640)])
+    + L("checkbox", [("Direct trains only", "", 900, 130)])
+    + L("item", [("09:15 to 09:38, direct, 14.90 pounds", "", 400, 250), ("09:42 to 10:21, 1 change, 8.20 pounds", "", 400, 320), ("10:15 to 10:38, direct, 11.50 pounds", "", 400, 390), ("10:30 to 11:24, slow train, direct, 6.70 pounds", "", 400, 460)])
+    + L("link", [("Railcards", "", 1000, 60), ("Help with wheelchairs and ramps", "", 1100, 640)])))
+S["cal"] = ([("Calendar", "Calendar"), ("Leeds to York - Train times", "Safari"), ("Notes", "Notes")], number(
+    L("button", [("Today", "", 1100, 60), ("Previous week", "", 1060, 60), ("Next week", "", 1150, 60), ("Create event", "", 60, 60)]) + L("radio", [("Day", "", 560, 60), ("Week", "", 620, 60), ("Month", "", 680, 60), ("Year", "", 740, 60)]) + L("edit", [("Search", "", 1220, 60)])
+    + L("item", [("Eye test, Monday 4 January at 11:30, Vision Centre", "", 200, 220), ("Lunch with Jean, Tuesday 5 January at 12:45, The Fox", "", 340, 260), ("Car service, Thursday 7 January at 08:30, Kirkstall Garage", "", 620, 160), ("Choir, Thursday 7 January at 19:00, St Mary's", "", 620, 520), ("Bins: green one, Friday 8 January", "", 760, 100)])))
+NEW2 = [
+    ("trains", "what's the cheapest way to get there", r"done~(?i)6\.70|10[:. ]?30|slow"),
+    ("trains", "I don't want to change trains", c("trains", "Direct trains")),
+    ("trains", "actually I'm coming back the other way", c("trains", "Swap")),
+    ("trains", "can they help my mum with her wheelchair", c("trains", "Help with wheelchairs")),
+    ("trains", "how long does the quarter past ten take", "done~(?i)23|twenty.three"),
+    ("trains", "those are all a bit early for me", c("trains", "Later trains")),
+    ("trains", "go back to those holiday cottages", c("trains", "Whitby cottages") + " | click~whitby"),
+    ("trains", "she says she'll meet us at the station then", "ignore"),
+    ("cal", "when are they checking my eyes", r"done~(?i)monday|11[:. ]?30"),
+    ("cal", "where am I meeting jean", r"done~(?i)fox"),
+    ("cal", "what bin goes out this week", "done~(?i)green"),
+    ("cal", "show me the whole month", c("cal", "Month")),
+    ("cal", "I need to put the plumber in for wednesday", c("cal", "Create event") + r" | key~(cmd|command)\+n"),
+    ("cal", "what have I got on thursday", r"done~(?i)(car|service).*choir|choir.*(car|service)"),
+    ("cal", "take me back to the train times", r"focus~(?i)train|york|safari | open~(?i)safari"),
+    ("cal", "no not that one love the blue one's in the wash", "ignore"),
+]
+# Several things in one go. Each needs these steps, in this order, and nothing else that changes anything.
+MULTI = [
+    ("blank", "open notes and write buy milk", ["open~(?i)notes", "type~(?i)buy milk"]),
+    ("letter", "put it in bold and then save it", [r"key~(cmd|command)\+b | " + c("letter", "Bold"), r"key~(cmd|command)\+s"]),
+    ("maps", "change it to walking and swap the start and the end", [c("maps", "Walking"), c("maps", "Reverse")]),
+    ("files", "open the council tax letter and the whitby photos", [c("files", "council tax"), c("files", "Whitby")]),
+    ("shop", "put the honeycomb one in my basket and then show me the basket", [c("shop", "Add to basket: Russell"), c("shop", "Basket")]),
+    ("trains", "only direct ones please, and show me later trains", [c("trains", "Direct trains"), c("trains", "Later trains")]),
+    ("cal", "go to next week and show it as a month", [c("cal", "Next week"), c("cal", "Month")]),
+    ("chat", "tell sue yes that's fine and then go back to iplayer", [r"type~(?i)yes", r"focus~(?i)iplayer|safari | open~(?i)safari"]),
+    ("iplayer", "turn the subtitles on and play the village baking one", [c("iplayer", "Subtitles"), c("iplayer", "The Great Village")]),
+    ("blank", "open safari and look up the weather in leeds", [r"url~(?i)weather"]),
+    ("settings", "show me bluetooth and after that the network page", [c("settings", "Bluetooth"), c("settings", "Network")]),
+    ("mail", "open carol's one and start a reply", [c("mail", "Carol"), r"look | key~(cmd|command)\+r | " + c("mail", "Reply")]),
+]
+HARMLESS = {"look", "done", "wait"}
+def whole(case, acts):
+    """Whether everything it wrote is right, not only the first line."""
+    want = case[2] if isinstance(case[2], list) else [case[2]]
+    left = list(want)
+    for n, a in enumerate(acts):
+        if left and right((case[0], case[1], left[0]), a): left.pop(0); continue
+        # Opening the browser first, before going to a page in it, changes nothing.
+        if a and (a.get("do") in HARMLESS and (n or len(want) > 1) or len(want) == 1 and isinstance(case[2], list) and a.get("do") == "open"): continue
+        return False
+    return not left
+
+# Asking to be shown something, where drawing on the screen is right. Fixed before the first run.
+SHOW = [
+    ("letter", "where do I click to make it bold", f"mark:{e('letter', 'Bold')}"),
+    ("letter", "how do I change the font", f"mark:{e('letter', 'Typeface')}"),
+    ("shop", "circle the cheapest one", f"mark:{e('shop', 'Russell')}"),
+    ("iplayer", "where are the subtitles", f"mark:{e('iplayer', 'Subtitles')}"),
+    ("files", "underline the biggest file", f"mark:{e('files', 'Zoom')}"),
+    ("maps", "show me how to add another stop", f"mark:{e('maps', 'Add destination')}"),
+    ("chat", "draw an arrow to the button for calling her", f"mark:{e('chat', 'Voice call')}"),
+    ("shop", "put a box around the red one", f"mark:{e('shop', 'Swan')} | mark:{e('shop', 'Add to basket: Swan')}"),
+]
+HOW = [" draw ", " circle ", " underline ", " highlight ", " box around ", " arrow ", " point ", " mark ", " on my screen ", " on the screen ", " where is ", " where's ", " where are ", " where do ", " where can ", " how do ", " how can ", " how to ", " teach ", " explain ", " show me how ", " show me where ", " show me which "]
+def shows(said):
+    """The same choice as shown() in instant.rs."""
+    s = " " + " ".join(re.sub(r"[^a-z0-9'.%]", " ", said.lower()).split()) + " "
+    return any(h in s for h in HOW)
+
 DULL = set("the a an that this one ones it its he she they his her of on in to with where who and no other play open put go click press video says my i".split())
 def words(t): return [w.rstrip("s") for w in re.split(r"[^a-z0-9]+", t.lower()) if len(w) > 1 and w not in DULL]
 
@@ -176,12 +248,16 @@ def right(case, a):
     if not isinstance(a, dict): return False
     do = a.get("do")
     for w in want.split(" | "):
-        m = re.match(r"(click|close|type):(e\d+)(?:~(.*))?$", w)
+        m = re.match(r"(click|close|type|mark):(e\d+)(?:~(.*))?$", w)
         if m:
             kind, i, rx = m.groups()
             if do != kind or (rx and not re.search(rx, str(a.get("text", "")))): continue
             el = next(x for x in S[screen][1] if x[0] == i)
             if a.get("id") == i: return True
+            if kind == "mark":
+                b = a.get("at") or []
+                if len(b) == 4 and b[0] - 60 <= el[5] <= b[2] + 60 and b[1] - 25 <= el[6] <= b[3] + 25: return True
+                continue
             if kind == "click" and a.get("name") and not a.get("id") and (str(a["name"]).lower() in el[2].lower() or el[2].lower() in str(a["name"]).lower()): return True
             if kind == "click" and "x" in a and not a.get("id") and abs(float(a["x"]) - el[5]) < 60 and abs(float(a.get("y") or 0) - el[6]) < 20: return True
             if kind == "type" and not a.get("id"): return True
@@ -189,7 +265,7 @@ def right(case, a):
         k, _, rx = w.partition("~")
         if k != do: continue
         if not rx: return True
-        got = {"click": a.get("name"), "url": a.get("url"), "open": a.get("app"), "key": a.get("keys"), "done": a.get("say"), "focus": a.get("window")}.get(k)
+        got = {"click": a.get("name"), "url": a.get("url"), "open": a.get("app"), "key": a.get("keys"), "done": a.get("say"), "focus": a.get("window"), "type": a.get("text"), "look": "", "ignore": ""}.get(k)
         if got is not None and re.search(rx, str(got).lower() if k in ("key", "click") else str(got)): return True
     return False
 
@@ -197,7 +273,7 @@ if __name__ == "__main__":
     sizes = [len(describe(s, q)) for s, q, _ in CASES]
     print("screen text, characters:", min(sizes), max(sizes), sum(sizes) // 40)
     # Every control that's wanted has to be on the list the AI is given, or in its picture.
-    for s, q, w in CASES + NEW:
+    for s, q, w in CASES + NEW + NEW2:
         ids = re.findall(r"(?:click|type):(e\d+)", w); d = describe(s, q)
         if ids and not any(f"\n{i} " in d for i in ids): print("NOT LISTED:", s, "|", q, w)
     assert right(CASES[0], {"do": "click", "id": e("news", "Lighthouse")}) and not right(CASES[0], {"do": "click", "id": "e1"})

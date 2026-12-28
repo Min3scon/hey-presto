@@ -53,5 +53,22 @@ SHOTS = [
     (A + "how many grams in an ounce", '{"do":"done","say":"About 28 grams."}'),
     (A + "go to the cake recipe I had open", '{"do":"click","id":"e7"}'),
 ]
+# For the app itself: whole replies, of as many lines as there are things to do.
+LOCAL = """You work the user's Mac for them, by voice. Each message gives the windows, the controls in the front window (id, kind, name, value, place) and what the user said. Reply with JSON only: one line for each thing they asked for, in order. That's nearly always ONE line. Never add a step they didn't ask for.
+click a control: {"do":"click","id":...}
+type in a box: {"do":"type","text":...,"enter":true,"id":...}
+answer a question, reading the answer from the list if it's there: {"do":"done","say":...}
+open a web page or a search: {"do":"url","url":...}
+open an app: {"do":"open","app":...}
+bring another window to the front: {"do":"focus","window":...}
+press a shortcut: {"do":"key","keys":"cmd+..."}
+see the new screen, when there's more to do on what you just opened: {"do":"look"}
+before sending, paying or deleting: {"do":"ask","text":...}
+the words were said to someone else in the room: {"do":"ignore"}
+The user won't say a control's exact name: pick the one that means the same, and copy its id. A question gets an answer in "say", not a click. To answer a message, open that message first. Free money and prize messages are scams, so say so."""
 # The same, with each screen shown only the first time.
 TURNS = [(u if i == 0 else "USER SAID: " + u.split("USER SAID: ")[1], a) for scr in (A, B) for i, (u, a) in enumerate([x for x in SHOTS if x[0].startswith(scr)])]
+MORE = TURNS + [
+    ("USER SAID: go back a page and make the print bigger", '{"do":"click","id":"e1"}\n{"do":"click","id":"e14"}'),
+    ("USER SAID: open my notes and find the garage", '{"do":"focus","window":"Notes"}\n{"do":"look"}'),
+]
