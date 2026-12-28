@@ -48,6 +48,9 @@ Claude is the one it's built around and tested with. It stays ready in the backg
 ## Use it
 
 - **Just talk.** It listens while the bar says "Listening", and ignores conversation that isn't meant for it. If it gets that wrong, turn on **Only answer to "Presto"** in settings.
+- **Say what you want, not how.** "Show me the latest reaction video from Joe Bartolozzi" or "who's the most watched on Twitch right now?". It finds its own way around websites, and shows what it's doing on the bar.
+- **Let it show you.** "Where do I click to change the font?", "circle the search button" or "write good morning on my screen". It draws over whatever is open, and your clicks go through the drawing. Hold Esc or say "clear the drawings" to remove it.
+- **Get something back.** "Open that video back up" reopens a page you closed, without an AI if it's clear which one you mean.
 - **Every screen.** It understands what is on every monitor. On Windows, "play the video that says X in the thumbnail" clicks words inside pictures without any AI.
 - **Change your mind.** "Actually, make it blue" or "except the first one" adds to what it's doing.
 - **Stop it.** Say "stop" or press Esc.
@@ -64,7 +67,13 @@ While it's listening, it keeps a list of what's on your screen ready, on your co
 
 Talk that is plainly people chatting is dropped, and instant commands don't need an AI. **Anything else goes to the AI account you use, together with a picture of your screens**, even if you weren't talking to Hey Presto. The AI ignores it if it wasn't meant for Presto, but it has still been sent, and it uses your AI allowance.
 
-To stop this, turn on **Only answer to "Presto"** in settings. Then only sentences starting with "Presto" are used.
+Asking for someone's latest video looks that name up on YouTube. It can start while you're still talking.
+
+So it can bring a page back, it remembers the titles and addresses of up to 60 web pages you've had in view. They're kept in memory only, and gone when you quit. Private windows and addresses that look like they hold a password or sign-in code are left out. If you ask for something from earlier and it isn't clear which, up to ten of them go to your AI.
+
+Nothing you say is saved. If you put an empty file called `log.txt` beside the app, it writes down everything it hears and does there, for finding faults. Delete the file to stop it.
+
+To have it ignore everything else, turn on **Only answer to "Presto"** in settings. Then only sentences starting with "Presto" are used.
 
 Along with your words, the company gets the names of your open windows and, when it matters, the buttons and text in the front window. An AI that can't see pictures doesn't get the picture.
 
