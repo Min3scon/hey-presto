@@ -178,7 +178,7 @@ pub fn paint_all(u: &Ui, k: f32) -> Painted {
 
     // Soft edge so it reads on any background.
     let x = (w - bar_w) / 2.0;
-    let shade = |p: &mut Pen, x: f32, y: f32, w: f32, h: f32, r: f32| for i in 0..6 { let g = i as f32 * 2.0; p.round(x - g, y - g + 2.0, w + g * 2.0, h + g * 2.0, r + g, [0, 0, 0], 0.05) };
+    let shade = |p: &mut Pen, x: f32, y: f32, w: f32, h: f32, r: f32| for i in 0..14 { let g = i as f32 * 0.8; p.round(x - g, y - g + 2.0, w + g * 2.0, h + g * 2.0, r + g, [0, 0, 0], 0.022) };
     shade(&mut p, x, 10.0, bar_w, bar_h, 32.0);
     p.round(x, 10.0, bar_w, bar_h, 32.0, INK, 0.97);
 

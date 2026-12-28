@@ -1,5 +1,5 @@
 /target
-/speech
+/models
 /dist
 *.log
 .DS_Store

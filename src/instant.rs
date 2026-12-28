@@ -193,6 +193,16 @@ pub fn for_us(said: &str, recent: bool) -> bool {
     VERBS.contains(&first) || about_it || (recent && FOLLOW.contains(&first))
 }
 
+/// Could this be about something already on screen? If not, the AI needn't be told what's there.
+pub fn refers(said: &str) -> bool {
+    const SELF: &str = " open draw make write create start put play what how who when where why tell find look search show note remind turn set email message ";
+    const THERE: &str = " this that these those it its here there them they click press tap select tick choose pick page tab tabs button link menu scroll box field form reply screen window windows first second third last next previous top bottom left right close shut switch highlighted selected current another rest everything all every same again more less bigger smaller undo delete remove picture image video paste copy rename save fill sign log ";
+    let s = clean(said).1.replace(['.', '\''], " ");
+    let mut words = s.split_whitespace();
+    let first = words.next().unwrap_or("");
+    !SELF.contains(&format!(" {first} ")) || words.any(|w| THERE.contains(&format!(" {w} ")))
+}
+
 /// Does this carry on from what was just said? "...except the first one", "actually, make it blue".
 pub fn joins(said: &str) -> bool {
     let s = said.to_lowercase().replace([',', '.'], "");
@@ -219,6 +229,12 @@ mod tests {
         assert!(parse("open").is_none());
         assert!(parse("open the door").is_none());
         assert!(stop("Stop!") && !stop("stop the music from playing"));
+    }
+
+    #[test]
+    fn knows_when_the_screen_matters() {
+        for s in ["draw a house", "Can you make a shopping list in Notepad with eggs, milk and bread?", "hey presto how many people live in japan", "write a short note about my run"] { assert!(!refers(s), "{s}") }
+        for s in ["close every tab except the first one", "what's on my screen", "click sign in", "write a reply to this", "put it in the box", "blue"] { assert!(refers(s), "{s}") }
     }
 
     #[test]

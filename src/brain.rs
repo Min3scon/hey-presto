@@ -52,7 +52,7 @@ pub fn everyone() -> Vec<Account> {
         Account::key("Groq", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b"),
         Account::key("Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-flash-latest"),
         Account::key("OpenRouter", "https://openrouter.ai/api/v1", "z-ai/glm-5.3:free"),
-        Account::key("DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat"),
+        Account::key("DeepSeek", "https://api.deepseek.com/v1", "deepseek-flash"),
     ]
 }
 
@@ -246,6 +246,8 @@ fn web(a: &Account, past: &[(String, String)], ask: &str, picture: Option<&[u8]>
     let mut r = web_client(40).post(format!("{}/chat/completions", a.url.trim_end_matches('/'))).header("Authorization", format!("Bearer {}", os::secret(&a.name).unwrap_or_default())).send_json(json!({"model":a.model,"messages":messages,"stream":true}))?;
     if r.status().as_u16() >= 400 {
         let code = r.status().as_u16();
+        // Many free models can only read. The list of controls is usually enough for them.
+        if picture.is_some() && matches!(code, 400 | 404 | 413 | 415 | 422) { return web(a, past, ask, None, stop, say) }
         let v: Value = r.body_mut().read_json().unwrap_or_default();
         let why = v["error"]["message"].as_str().or(v[0]["error"]["message"].as_str()).unwrap_or("no reason given");
         bail!("{} said no ({code}{}): {why}", a.label(), if code == 429 { ", limit reached" } else { "" })
@@ -450,6 +452,31 @@ mod tests {
         assert!(e.contains("limit"), "{e}");
         let e = b.ask("USER SAID: hi", None, &AtomicBool::new(false), &mut |_| {}).unwrap_err().to_string();
         assert!(e.contains("Full: limit reached"), "{e}");
+    }
+
+    /// A service that turns down anything with a picture in it, like a text-only model.
+    #[test]
+    fn asks_again_without_the_picture() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://{}/v1", l.local_addr().unwrap());
+        std::thread::spawn(move || for s in l.incoming() {
+            let mut s = s.unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut len = 0;
+            loop {
+                let mut h = String::new();
+                r.read_line(&mut h).unwrap();
+                if let Some(n) = h.to_lowercase().strip_prefix("content-length:") { len = n.trim().parse().unwrap() }
+                if h == "\r\n" || h.is_empty() { break }
+            }
+            let mut body = vec![0; len];
+            r.read_exact(&mut body).unwrap();
+            let (status, body) = if String::from_utf8_lossy(&body).contains("image_url") { ("400 Bad Request", "{}") } else { ("200 OK", GOOD) };
+            write!(s, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let mut got = String::new();
+        web(&Account::key("Reader", &at, "m"), &[], "hi", Some(&[1, 2, 3]), &AtomicBool::new(false), &mut |t| got.push_str(t)).unwrap();
+        assert_eq!(got, "{\"do\":\"ignore\"}");
     }
 
     #[test]

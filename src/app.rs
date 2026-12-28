@@ -337,7 +337,7 @@ impl App {
         let low = format!(" {} ", j.text.to_lowercase());
         // A picture costs time, so send one only when the words point at the screen.
         let mut picture = [" this ", " that ", " here ", " see ", " screen ", " picture ", " image ", " looking at "].iter().any(|w| low.contains(w)) || view.screen.elements.len() < 4;
-        let mut ask = format!("{}\nUSER SAID: {}", view.describe(), instant::clean(&j.text).1);
+        let mut ask = format!("{}\nUSER SAID: {}", view.describe(instant::refers(&j.text)), instant::clean(&j.text).1);
         let (mut problems, mut first, mut did, mut opened) = (0, None::<Duration>, 0, false);
         // Every drawing starts by opening Paint, so do that while the AI is still thinking.
         let words = instant::clean(&j.text).1;
@@ -396,7 +396,7 @@ impl App {
                 if problems > 2 { return self.say(Mode::Problem, &e, "") }
                 view = Arc::new(View::now());
                 picture = true;
-                ask = format!("That step failed: {e}\nThe screen now:\n{}\nCarry on, or finish with done if it can't be done.", view.describe());
+                ask = format!("That step failed: {e}\nThe screen now:\n{}\nCarry on, or finish with done if it can't be done.", view.describe(true));
                 continue;
             }
             match end {
@@ -404,7 +404,7 @@ impl App {
                     view = Arc::new(settle(&j.stop, opened));
                     opened = false;
                     picture = true;
-                    ask = format!("The screen now:\n{}\nCarry on.", view.describe());
+                    ask = format!("The screen now:\n{}\nCarry on.", view.describe(true));
                 }
                 Some(Next::Ask(q)) => { *self.asking.lock().unwrap() = Some(q.clone()); return self.say(Mode::Ask, &q, "") }
                 Some(Next::Ignore) => return self.show(|u| u.mode = Mode::Idle),
