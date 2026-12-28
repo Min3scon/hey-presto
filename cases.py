@@ -103,7 +103,7 @@ CASES = [
     ("shop", "what have I got in my basket", r"done~(?i)nothing|empty|0|no items | " + c("shop", "Basket")),
     ("files", "open the letter about the council tax", c("files", "council tax")),
     ("files", "show me my holiday pictures from whitby", c("files", "Whitby")),
-    ("files", "where are my train tickets", c("files", "train tickets") + r" | done~(?i)here|york|download"),
+    ("files", "where are my train tickets", c("files", "train tickets") + f" | mark:{e('files', 'train tickets')}" + r" | done~(?i)here|york|download"),
     ("files", "what's the biggest thing in here", r"done~(?i)zoom"),
     ("letter", "make all the words bigger", r"key~(cmd|command)\+a | " + c("letter", "Font size")),
     ("letter", "print this out for me", r"key~(cmd|command)\+p"),

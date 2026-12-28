@@ -4,17 +4,50 @@ on:
     branches: [free-test]
 permissions:
   contents: read
+env:
+  BUILD: b13753
 
 jobs:
-  # The app's own tests, from the branch called free, then how long a connection to Cloudflare takes.
-  app:
-    runs-on: macos-15
-    timeout-minutes: 30
+  # The open model that free online services run, squeezed onto a plain machine. Slow, so only its answers count, not its speed.
+  online:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        what: ["line 1/4", "line 2/4", "line 3/4", "line 4/4", "line 1/2 new", "line 2/2 new", "gated 1/4", "gated 2/4", "gated 3/4", "gated 4/4", "gated 1/2 new", "gated 2/2 new", "gated 1/2 new2", "gated 2/2 new2", "gated show", "gated multi whole"]
     steps:
       - uses: actions/checkout@v4
-        with: { ref: free }
-      - run: git log --oneline -1
-      - run: cargo test --locked 2>&1 | tail -70
-        shell: bash -eo pipefail {0}
-      - if: always()
-        run: for i in 1 2 3; do cargo test --locked times_a_new -- --ignored --nocapture | grep "ms"; done
+      - name: Get llama.cpp and the model
+        run: |
+          mkdir -p llama && curl -sL "https://github.com/ggml-org/llama.cpp/releases/download/$BUILD/llama-$BUILD-bin-ubuntu-arm64.tar.gz" | tar xz --strip-components 1 -C llama
+          curl -sL -o model.gguf "https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF/resolve/main/gemma-4-26B-A4B-it-UD-Q3_K_XL.gguf"
+          ls -l model.gguf
+      - name: Its share of the requests
+        run: |
+          llama/llama-server -m model.gguf -c 8192 -np 1 -t 4 --jinja --reasoning-budget 0 --port 8080 > server.txt 2>&1 &
+          for i in $(seq 300); do curl -sf localhost:8080/health > /dev/null && break; sleep 1; done
+          python3 bench.py gemma4-26b ${{ matrix.what }} no-grammar || tail -40 server.txt
+
+  # The small model on the Mac itself, marked on everything it writes, not only the first line.
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        what: ["", "new", "new2", "multi"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get llama.cpp and the model
+        run: |
+          mkdir -p llama && curl -sL "https://github.com/ggml-org/llama.cpp/releases/download/$BUILD/llama-$BUILD-bin-macos-arm64.tar.gz" | tar xz --strip-components 1 -C llama
+          curl -sL -o model.gguf "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_0.gguf"
+          ls -l model.gguf
+      - name: The requests
+        # The virtual graphics here are slower than the processor, so they're left out.
+        run: |
+          llama/llama-server -m model.gguf --device none -c 4096 -np 1 --cache-ram 0 --jinja --reasoning-budget 0 --port 8080 > server.txt 2>&1 &
+          for i in $(seq 90); do curl -sf localhost:8080/health > /dev/null && break; sleep 1; done
+          python3 bench.py qwen3.5-4b local ${{ matrix.what }} early whole || tail -40 server.txt
+          footprint $(pgrep llama-server) | grep Footprint || true
