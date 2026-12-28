@@ -96,7 +96,7 @@ fn rect(pos: &CFType, size: &CFType) -> Rect {
     corners(CGRect::new(p, s))
 }
 
-fn corners(r: CGRect) -> Rect {
+pub(super) fn corners(r: CGRect) -> Rect {
     [r.origin.x, r.origin.y, r.origin.x + r.size.width, r.origin.y + r.size.height].map(|v| v.round() as i32)
 }
 
@@ -189,7 +189,9 @@ pub fn read_text(area: [i32; 4]) -> Vec<(String, [i32; 4])> {
         }
         Some(out)
     };
-    autoreleasepool(|_| go()).unwrap_or_default()
+    // Presto's own bar shows what was just said, so its words would always match.
+    let bar = super::mac_ui::bar_rect();
+    autoreleasepool(|_| go()).unwrap_or_default().into_iter().filter(|(_, r)| empty(overlap(*r, bar))).collect()
 }
 
 pub fn windows() -> Vec<Win> {
