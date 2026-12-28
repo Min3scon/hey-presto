@@ -1,7 +1,7 @@
 """Puts the forty requests to a model on this computer and marks the first action.
-  bench.py NAME full|short [part/parts] [no-grammar]     needs llama-server on port 8080. Adds to results/NAME.jsonl"""
+  bench.py NAME full|short|shots [part/parts] [no-grammar]     needs llama-server on port 8080. Adds to results/NAME.jsonl"""
 import json, os, statistics as st, sys, time, urllib.request
-import cases
+import cases, shots
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 URL = os.environ.get("BENCH_URL", "http://127.0.0.1:8080/v1/chat/completions")
@@ -14,24 +14,26 @@ str ::= "\"" ([^"\\\x00-\x1F] | "\\" ["\\/nt]){1,240} "\""
 '''
 
 def ask(system, text, grammar):
-    body = {"model": "m", "stream": True, "temperature": 0, "max_tokens": 160, "stop": ["\n"], "cache_prompt": True, "timings_per_token": True, "chat_template_kwargs": {"enable_thinking": False},
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": text}]}
+    body = {"model": "m", "stream": True, "temperature": 0, "max_tokens": 160, "cache_prompt": True, "timings_per_token": True, "chat_template_kwargs": {"enable_thinking": False},
+            "messages": [{"role": "system", "content": system}] + [m for u, a in (shots.SHOTS if system == shots.SYSTEM else []) for m in ({"role": "user", "content": u}, {"role": "assistant", "content": a})] + [{"role": "user", "content": text}]}
     if grammar: body["grammar"] = GRAMMAR
-    t, said, act, tm = time.time(), "", None, {}
+    t, said, act, tm, raw = time.time(), "", None, {}, []
     with urllib.request.urlopen(urllib.request.Request(URL, json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=900) as r:
         for l in r:
+            raw.append(l)
             if not l.startswith(b"data: {"): continue
             v = json.loads(l[6:]); tm = v.get("timings") or tm
             if v.get("choices"): said += v["choices"][0].get("delta", {}).get("content") or ""
-            if act is None and "}" in said: act = time.time() - t
-    try: a = json.loads(said[said.index("{"):said.rindex("}") + 1])
+            if "}" in said: act = time.time() - t; break  # the first action is all that's marked
+    if not said.strip(): print("EMPTY:", b"".join(raw[:3])[:700], "...", b"".join(raw[-3:])[-500:], flush=True)
+    try: a = json.loads(said[said.index("{"):said.index("}") + 1])
     except ValueError: a = None
     return said, a, act or time.time() - t, tm
 
 def main():
     name, which = sys.argv[1:3]; rest = sys.argv[3:]
     part, parts = map(int, next((r for r in rest if "/" in r), "1/1").split("/")); grammar = "no-grammar" not in rest
-    system = open(os.path.join(HERE, which + ".txt"), encoding="utf-8").read()
+    system = shots.SYSTEM if which == "shots" else open(os.path.join(HERE, which + ".txt"), encoding="utf-8").read()
     os.makedirs(os.path.join(HERE, "results"), exist_ok=True); out = open(os.path.join(HERE, "results", f"{name}-{which}-{part}.jsonl"), "w", encoding="utf-8")
     t = time.time(); ask(system, "Warm-up. Nothing on screen.\n\nUSER SAID: hello", grammar); print(f"{name} {which}: reading the instructions the first time took {time.time() - t:.1f} s", flush=True)
     got = []

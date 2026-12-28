@@ -8,26 +8,58 @@ env:
   BUILD: b13753
 
 jobs:
-  # Is it the virtual graphics, the grammar or the model that's giving the same answer to everything?
-  why:
+  mac:
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: qwen3.5-2b, repo: unsloth/Qwen3.5-2B-GGUF, file: Qwen3.5-2B-Q4_K_M.gguf }
+          - { name: lfm3-1.7b, repo: LiquidAI/LFM3-1.7B-GGUF, file: LFM3-1.7B-QAD-Q4_0.gguf }
+          - { name: gemma4-e2b-q4, repo: unsloth/gemma-4-E2B-it-GGUF, file: gemma-4-E2B-it-Q4_0.gguf }
+          - { name: granite4.2-3b, repo: ibm-granite/granite-4.2-3b-GGUF, file: granite-4.2-3b-Q4_0.gguf }
     steps:
       - uses: actions/checkout@v4
       - name: Get llama.cpp and the model
         run: |
           mkdir -p llama && curl -sL "https://github.com/ggml-org/llama.cpp/releases/download/$BUILD/llama-$BUILD-bin-macos-arm64.tar.gz" | tar xz --strip-components 1 -C llama
-          curl -sL -o model.gguf "https://huggingface.co/unsloth/gemma-4-E2B-it-qat-mobile-GGUF/resolve/main/gemma-4-E2B-it-qat-UD-Q2_K_XL.gguf"
-      - name: The same five requests each way
+          curl -sL -o model.gguf "https://huggingface.co/${{ matrix.repo }}/resolve/main/${{ matrix.file }}"
+          ls -l model.gguf; du -sh llama
+      - name: Speed on the processor
+        run: llama/llama-bench -m model.gguf -p 512 -n 64 -r 2 --device none -t 3
+      - name: The forty requests
+        # The virtual graphics here are slower than the processor, so they're left out.
         run: |
-          try() {
-            llama/llama-server -m model.gguf $1 -c 4096 -np 1 --jinja --reasoning-budget 0 --port 8080 > server.txt 2>&1 &
-            for i in $(seq 90); do curl -sf localhost:8080/health > /dev/null && break; sleep 1; done
-            echo "### $1 $2"; python3 bench.py why short 1/8 $2 || tail -30 server.txt
-            curl -s localhost:8080/completion -d '{"prompt":"The capital of France is","n_predict":8,"temperature":0}' | python3 -c "import json,sys; print('PLAIN TEXT:', repr(json.load(sys.stdin)['content']))"
-            pkill llama-server; sleep 2
-          }
-          try "-ngl 99" ""
-          try "-ngl 99" "no-grammar"
-          try "--device none" ""
-          try "--device none" "no-grammar"
+          llama/llama-server -m model.gguf --device none -c 6144 -np 1 --jinja --reasoning-budget 0 --port 8080 > server.txt 2>&1 &
+          for i in $(seq 90); do curl -sf localhost:8080/health > /dev/null && break; sleep 1; done
+          python3 bench.py ${{ matrix.name }} shots || tail -40 server.txt
+          footprint $(pgrep llama-server) | grep Footprint || true
+          python3 bench.py ${{ matrix.name }} full || tail -40 server.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "${{ matrix.name }}", path: results }
+
+  # The open model that free online services run, squeezed onto a plain machine. Slow, so only its answers count, not its speed.
+  online:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get llama.cpp and the model
+        run: |
+          mkdir -p llama && curl -sL "https://github.com/ggml-org/llama.cpp/releases/download/$BUILD/llama-$BUILD-bin-ubuntu-arm64.tar.gz" | tar xz --strip-components 1 -C llama
+          curl -sL -o model.gguf "https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF/resolve/main/gemma-4-26B-A4B-it-UD-Q3_K_XL.gguf"
+          ls -l model.gguf
+      - name: Ten of the forty requests
+        run: |
+          llama/llama-server -m model.gguf -c 6144 -np 1 -t 4 --jinja --reasoning-budget 0 --port 8080 > server.txt 2>&1 &
+          for i in $(seq 300); do curl -sf localhost:8080/health > /dev/null && break; sleep 1; done
+          python3 bench.py gemma4-26b shots ${{ matrix.part }}/4 no-grammar || tail -40 server.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "gemma4-26b-${{ matrix.part }}", path: results }
