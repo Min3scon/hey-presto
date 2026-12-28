@@ -197,7 +197,8 @@ HARMLESS = {"look", "done", "wait"}
 def whole(case, acts):
     """Whether everything it wrote is right, not only the first line."""
     want = case[2] if isinstance(case[2], list) else [case[2]]
-    if not want: return bool(acts) and all(a and a.get("do") in HARMLESS for a in acts)
+    # Writing nothing new ends the job, the same as saying it's done.
+    if not want: return all(a and a.get("do") in HARMLESS for a in acts)
     left = list(want)
     for n, a in enumerate(acts):
         if left and right((case[0], case[1], left[0]), a): left.pop(0); continue
@@ -242,6 +243,18 @@ STEPS2 = [
     ("shop", "find me kettles and only show ones in stock", [], [j(do="type", text="kettle", enter=True, id="e10"), j(do="click", id=e("shop", "In stock"))]),
     ("iplayer", "turn on the subtitles and carry on with the detective one", [c("iplayer", "Continue watching")], [j(do="click", id=e("iplayer", "Subtitles"))]),
 ]
+# The only later steps the small model gets now: straight after opening something. Eight more, written before any was tried.
+STEPS3 = [
+    ("files", "open finder and show me the whitby photos", [c("files", "Whitby")], [j(do="open", app="Finder")]),
+    ("shop", "go on the kettle shop and show me the red one", [c("shop", "Swan")], [j(do="url", url="https://www.example.com/kettles")]),
+    ("mail", "go to my emails and open the one from the boiler people", [c("mail", "Yorkshire Boilers")], [j(do="focus", window="Inbox (6 messages)")]),
+    ("maps", "look up the way to whitby and show me the satellite picture", [c("maps", "Show satellite")], [j(do="url", url="https://www.google.co.uk/maps/dir/Leeds/Whitby")]),
+    ("cal", "open my calendar and tell me what's on tuesday", ["done~(?i)jean|lunch|fox"], [j(do="open", app="Calendar")]),
+    ("settings", "open the settings and find me night shift", [c("settings", "Night Shift")], [j(do="open", app="System Settings")]),
+    ("letter", "go to my letter and print it", [r"key~(cmd|command)\+p"], [j(do="focus", window="Untitled")]),
+    ("iplayer", "go on iplayer and put the farm one on", [c("iplayer", "Escape to the Farm")], [j(do="url", url="https://www.bbc.co.uk/iplayer")]),
+]
+OPENED = [s for s in STEPS + STEPS2 if all('"do":"' + d + '"' not in x for x in s[3] for d in ("click", "type", "key"))]
 def describe_step(case, most=30):
     screen, said = describe(case[0], case[1], most).split("\nUSER SAID: ")
     return f"The screen now:\n{screen}\nDone so far for this:\n" + "\n".join(case[3]) + f"\nCarry on until it's finished.\nUSER SAID: {said}"

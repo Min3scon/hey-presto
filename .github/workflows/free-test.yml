@@ -27,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: [forty, rest, steps]
+        what: [steps, forty1, forty2, rest1, rest2]
     steps:
       - uses: actions/checkout@v4
         with: { ref: free, path: app }
