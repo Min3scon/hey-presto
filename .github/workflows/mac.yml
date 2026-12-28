@@ -19,6 +19,12 @@ jobs:
             target
           key: test-${{ hashFiles('Cargo.lock') }}
       - run: cargo test --locked
+      - name: ChatGPT's connector
+        run: |
+          mkdir -p "$RUNNER_TEMP/new"
+          tests=$(cargo test --locked --no-run --message-format=json | jq -r 'select(.executable != null and .profile.test) | .executable' | head -1)
+          HOME="$RUNNER_TEMP/new" "$tests" its_program --ignored --nocapture
+          PRESTO_CODEX="$RUNNER_TEMP/new/Library/Application Support/Hey Presto/chatgpt/codex-app-server" "$tests" it_answers --ignored --nocapture
       - name: The bar
         run: |
           mkdir -p shots
