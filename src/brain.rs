@@ -142,7 +142,7 @@ pub fn command(p: &Path, dir: &Path) -> Command {
 
 /// Claude Code, started once and kept ready so each request skips the start-up wait.
 /// `owed` means the last answer was complete but its closing line is still to come. `told` means it knows what was said before it started.
-struct Warm { child: Child, input: Sender<String>, lines: Receiver<String>, turns: u32, owed: u32, told: bool, model: String }
+struct Warm { child: Child, input: Sender<String>, lines: Receiver<String>, turns: u32, owed: u32, told: bool, model: String, smart: String }
 
 impl Drop for Warm { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); } }
 
@@ -162,9 +162,25 @@ pub fn reader(r: impl Read + Send + 'static) -> Receiver<String> {
 /// Only said when nothing at all came back, so asking again can't do anything twice.
 const SILENT: &str = "Claude took too long to answer";
 
-/// Sonnet gets screens right; Haiku is quicker, and just as good at a plain question.
-const SMART: &str = "claude-sonnet-5-6";
+/// Opus got all 29 test screens right and Sonnet 27, and it was as quick. It uses more of the allowance, and Pro has the smallest one.
+/// Haiku is quicker still, and just as good at a plain question.
+fn smart(plan: &str) -> &'static str { if matches!(plan, "" | "pro") { "claude-sonnet-5-6" } else { "claude-opus-5-6" } }
 const QUICK: &str = "claude-haiku-5-5";
+
+/// The Claude plan that's signed in, such as "max". Gives an error if nobody is.
+fn claude_plan(dir: &Path) -> Result<String> {
+    // Claude can say which plan it's on without being asked anything.
+    let p = find("claude").ok_or_else(|| anyhow!("not installed"))?;
+    let mut c = command(&p, dir);
+    c.args(["auth", "status"]).stdin(Stdio::null());
+    let v: Value = serde_json::from_slice(&c.output()?.stdout)?;
+    if v["loggedIn"].as_bool() != Some(true) { bail!("needs login") }
+    let plan = v["subscriptionType"].as_str().unwrap_or("").to_string();
+    *PLAN.lock().unwrap() = plan.clone();
+    Ok(plan)
+}
+/// Kept, so a Claude that has to be replaced starts sooner.
+static PLAN: Mutex<String> = Mutex::new(String::new());
 
 impl Warm {
     /// The first request on a fresh start is the slow one, so spend it now.
@@ -176,16 +192,16 @@ impl Warm {
 
     fn start(dir: &Path, a: &Account) -> Result<Self> {
         let p = find("claude").ok_or_else(|| anyhow!("Claude Code isn't installed"))?;
-        let model = if a.model.is_empty() { SMART } else { &a.model };
+        let smart = if a.model.is_empty() { smart(&{ let p = PLAN.lock().unwrap().clone(); if p.is_empty() { claude_plan(dir).unwrap_or_default() } else { p } }) } else { &a.model };
         let mut c = command(&p, dir);
         c.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--tools", "", "--strict-mcp-config",
-            "--disable-slash-commands", "--no-session-persistence", "--effort", "low", "--model", model, "--system-prompt", &system()]);
+            "--disable-slash-commands", "--no-session-persistence", "--effort", "low", "--model", smart, "--system-prompt", &system()]);
         c.stderr(Stdio::null());
         let mut child = c.spawn()?;
         os::tie(&child);
         let input = writer(child.stdin.take().unwrap());
         let lines = reader(child.stdout.take().unwrap());
-        Ok(Self { child, input, lines, turns: 0, owed: 0, told: false, model: model.into() })
+        Ok(Self { child, input, lines, turns: 0, owed: 0, told: false, model: smart.into(), smart: smart.into() })
     }
 
     fn send(&mut self, v: Value) -> Result<()> {
@@ -449,13 +465,7 @@ const SLOW: &str = "not answering";
 pub fn check(a: &Account, dir: &Path) -> Result<String> {
     if a.kind == "chatgpt" { return gpt::check() }
     if a.kind == "claude" {
-        // Claude can say which plan it's on without being asked anything.
-        let p = find("claude").ok_or_else(|| anyhow!("not installed"))?;
-        let mut c = command(&p, dir);
-        c.args(["auth", "status"]).stdin(Stdio::null());
-        let v: Value = serde_json::from_slice(&c.output()?.stdout)?;
-        if v["loggedIn"].as_bool() != Some(true) { bail!("needs login") }
-        let plan = v["subscriptionType"].as_str().unwrap_or("");
+        let plan = claude_plan(dir)?;
         return Ok(if plan.is_empty() { "Ready".into() } else { format!("{}{} plan", plan[..1].to_uppercase(), &plan[1..]) });
     }
     // Its file was checked when it came, and trying it would fill the memory for nothing.
@@ -570,8 +580,8 @@ impl Brain {
                         if w.as_mut().is_none_or(|w| w.child.try_wait().ok().flatten().is_some()) { *w = Warm::start(&self.dir, &a).ok() }
                         let Some(c) = w.as_mut() else { break };
                         let before = if std::mem::replace(&mut c.told, true) { String::new() } else { earlier(&self.past) };
-                        let model = if plain { QUICK } else { SMART };
-                        r = if a.model.is_empty() { c.switch(model) } else { Ok(()) }.and_then(|_| c.ask(&format!("{before}{text}"), pictures, stop, &mut tell));
+                        let model = if plain { QUICK.into() } else { c.smart.clone() };
+                        r = if a.model.is_empty() { c.switch(&model) } else { Ok(()) }.and_then(|_| c.ask(&format!("{before}{text}"), pictures, stop, &mut tell));
                         if r.is_err() { *w = None }
                         if !r.as_ref().is_err_and(|e| e.to_string() == SILENT) || stop.load(Ordering::Relaxed) { break }
                     }
@@ -652,6 +662,12 @@ fn plugins() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_biggest_plans_get_the_smartest_model() {
+        for p in ["max", "team", "enterprise"] { assert!(smart(p).contains("opus"), "{p}") }
+        for p in ["pro", ""] { assert!(smart(p).contains("sonnet"), "{p}") }
+    }
     use std::net::TcpListener;
 
     /// The real thing, on a Mac: gets the model, asks it things, sees it go when it's unused, and leaves it running for the caller to see it stop with this program.
