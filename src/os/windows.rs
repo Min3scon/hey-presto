@@ -53,6 +53,24 @@ fn uia() -> Result<IUIAutomation> {
     })
 }
 
+/// Runs `f` and keeps the memory it needs from being moved to the disk while the room is quiet.
+/// Windows does that to the speech model within minutes on a busy PC, and the first words afterwards then take up to three seconds.
+pub fn keep<T>(f: impl FnOnce() -> T) -> T {
+    use windows::Win32::System::{Memory::*, SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX}};
+    unsafe {
+        // A PC with 8 GB needs it for other things more than this needs a quick first word.
+        let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        if GlobalMemoryStatusEx(&mut m).is_err() || m.ullTotalPhys < 11 << 30 { return f() }
+        let me = GetCurrentProcess();
+        // Give everything back first, so that only what `f` really uses returns, not what loading left behind.
+        let _ = SetProcessWorkingSetSizeEx(me, usize::MAX, usize::MAX, SETPROCESSWORKINGSETSIZEEX_FLAGS(0));
+        let r = f();
+        // Measured: reading a phrase uses 125 MB, nearly all of it the model. The most is only a hint.
+        let _ = SetProcessWorkingSetSizeEx(me, 150 << 20, 1 << 30, QUOTA_LIMITS_HARDWS_MIN_ENABLE);
+        r
+    }
+}
+
 // ---------- windows ----------
 
 fn title(h: HWND) -> String {
@@ -398,10 +416,32 @@ fn elements(h: HWND, area: RECT) -> Result<Vec<Element>> {
         let shown = a.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &VARIANT::from(false))?;
         let tab = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_TabItemControlTypeId.0))?;
         let want = a.CreateOrCondition(&a.CreateAndCondition(&shown, &any.unwrap())?, &tab)?;
-        let found = a.ElementFromHandle(h)?.FindAllBuildCache(TreeScope_Descendants, &want, &cache)?;
-        let mut out = vec![];
-        for i in 0..found.Length()? {
-            let e = found.GetElement(i)?;
+        let find = |e: &IUIAutomationElement, scope, cond: &IUIAutomationCondition| -> Result<Vec<IUIAutomationElement>> {
+            let f = e.FindAllBuildCache(scope, cond, &cache)?;
+            Ok((0..f.Length()?).filter_map(|i| f.GetElement(i).ok()).collect())
+        };
+        let top = a.ElementFromHandle(h)?;
+        let mut class = [0u16; 32];
+        let n = GetClassNameW(h, &mut class).max(0) as usize;
+        let found = if String::from_utf16_lossy(&class[..n]).starts_with("Chrome_WidgetWin") {
+            // With a bubble open ("Restore pages?"), Chrome lists its main view inside itself, and one search of
+            // the window goes round and round. So search its parts, leaving out any that's already listed above.
+            let all = a.CreateTrueCondition()?;
+            let parts = find(&top, TreeScope_Children, &all)?;
+            let mut v = vec![];
+            for p in &parts {
+                let (again, rest): (Vec<_>, Vec<_>) = find(p, TreeScope_Children, &all).unwrap_or_default().into_iter()
+                    .partition(|k| parts.iter().any(|t| a.CompareElements(k, t).is_ok_and(|b| b.as_bool())));
+                for e in if again.is_empty() { std::slice::from_ref(p) } else { &rest[..] } {
+                    v.extend(find(e, TreeScope_Subtree, &want).unwrap_or_default());
+                }
+            }
+            v
+        } else {
+            find(&top, TreeScope_Descendants, &want)?
+        };
+        let (mut out, mut seen) = (vec![], std::collections::HashSet::new());
+        for e in found {
             let k = kind(e.CachedControlType().unwrap_or_default());
             let r = e.CachedBoundingRectangle().unwrap_or_default();
             let off = e.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
@@ -411,6 +451,7 @@ fn elements(h: HWND, area: RECT) -> Result<Vec<Element>> {
             let get = |p| e.GetCachedPropertyValue(p).ok();
             let value = if matches!(k, "edit" | "combo") { get(UIA_ValueValuePropertyId).and_then(|v| BSTR::try_from(&v).ok()).map(|s| s.to_string()).unwrap_or_default() } else { String::new() };
             if name.trim().is_empty() && !matches!(k, "edit" | "document") { continue }
+            if !seen.insert((k, name.clone(), [r.left, r.top, r.right, r.bottom])) { continue }
             let selected = k == "tab" && get(UIA_SelectionItemIsSelectedPropertyId).and_then(|v| bool::try_from(&v).ok()).unwrap_or(false);
             out.push(Element { id: String::new(), kind: k, name, value, selected, rect: [r.left, r.top, r.right, r.bottom], handle: Handle(e) });
         }
