@@ -411,8 +411,11 @@ pub fn close_tab(e: &Handle) -> Result<()> {
     let a = uia()?;
     unsafe {
         let c = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_ButtonControlTypeId.0))?;
-        if let Ok(b) = e.0.FindFirst(TreeScope_Descendants, &c) {
-            if press(&Handle(b)) { return Ok(()) }
+        // The last button is the cross. A tab that's playing sound has a mute button before it, and a narrow tab may have only that.
+        if let Ok(all) = e.0.FindAll(TreeScope_Descendants, &c) {
+            if let Ok(b) = all.GetElement(all.Length().unwrap_or(0) - 1) {
+                if !b.CurrentName().unwrap_or_default().to_string().to_lowercase().contains("mute") && press(&Handle(b)) { return Ok(()) }
+            }
         }
     }
     if !press(e) { bail!("Couldn't reach that tab") }

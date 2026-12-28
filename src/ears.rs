@@ -12,6 +12,7 @@ pub enum Heard {
     Partial(String),
     /// A short silence: probably finished. Comes with the moment the talking stopped.
     Pause(String, Instant),
+    /// Empty when it was only a noise.
     Final(String, Instant),
 }
 
@@ -37,24 +38,17 @@ impl Recogniser {
         Ok(Self { rec, stream })
     }
 
-    pub fn feed(&mut self, rate: i32, s: &[f32]) -> String {
+    /// Words so far. The model works in blocks of about a second, so the newest words are still inside it.
+    fn feed(&self, rate: i32, s: &[f32]) -> String {
         self.stream.accept_waveform(rate, s);
         while self.rec.is_ready(&self.stream) { self.rec.decode(&self.stream) }
-        self.text()
-    }
-
-    fn text(&self) -> String {
         self.rec.get_result(&self.stream).map(|r| r.text.trim().to_lowercase()).unwrap_or_default()
     }
 
-    pub fn finish(&mut self, rate: i32) -> String {
-        self.feed(rate, &vec![0.0; rate as usize / 2]);
-        self.stream.input_finished();
-        while self.rec.is_ready(&self.stream) { self.rec.decode(&self.stream) }
-        let t = self.text();
-        self.stream = self.rec.create_stream();
-        t
-    }
+    /// Every word so far. Silence pushes the last ones out: one second can fall short of filling a block, two never does.
+    fn finish(&self, rate: i32) -> String { self.feed(rate, &vec![0.0; rate as usize * 2]) }
+
+    fn reset(&mut self) { self.stream = self.rec.create_stream() }
 }
 
 /// Decides when somebody is talking, so the recogniser only runs then.
@@ -78,7 +72,7 @@ fn work(audio: Receiver<Vec<f32>>, rate: i32, mut rec: Recogniser, quick: impl F
     let mut buf: Vec<f32> = vec![];
     let mut before: VecDeque<f32> = VecDeque::new();
     let mut gate = Gate { floor: 0.01, loud: 0, quiet: 0, open: false };
-    let mut last = String::new();
+    let (mut last, mut phrase, mut said) = (String::new(), Vec::<f32>::new(), None::<String>);
     while let Ok(chunk) = audio.recv() {
         buf.extend(chunk);
         while buf.len() >= n {
@@ -93,21 +87,29 @@ fn work(audio: Receiver<Vec<f32>>, rate: i32, mut rec: Recogniser, quick: impl F
             }
             if !was {
                 out(Heard::Start);
-                rec.feed(rate, before.make_contiguous());
-                before.clear();
+                phrase.extend(before.drain(..));
+                rec.feed(rate, &phrase);
             }
-            let text = rec.feed(rate, &frame);
-            out(Heard::Level((rms * 12.0).min(1.0)));
-            if text != last && !text.is_empty() { last = text.clone(); out(Heard::Partial(text.clone())) }
-            let quiet = gate.quiet as f32 * FRAME;
-            let ended = || Instant::now() - Duration::from_secs_f32(quiet);
-            if gate.quiet == 12 && !text.is_empty() { out(Heard::Pause(text.clone(), ended())) }
-            // A complete command ends after a short pause. Anything else gets time for a breath.
-            if quiet >= 0.7 || (quiet >= 0.26 && quick(&text)) {
+            phrase.extend(&frame);
+            // They hadn't finished after all, so start again without the silence that was added.
+            if gate.quiet == 0 && said.take().is_some() { rec.reset(); rec.feed(rate, &phrase[..phrase.len() - n]); }
+            let text = if said.is_none() { rec.feed(rate, &frame) } else { String::new() };
+            if gate.quiet == 0 { out(Heard::Level((rms * 12.0).min(1.0))) }
+            if text != last && !text.is_empty() { last = text.clone(); out(Heard::Partial(text)) }
+            let ended = Instant::now() - Duration::from_secs_f32(gate.quiet as f32 * FRAME);
+            let mut over = gate.quiet >= 35 || phrase.len() > rate as usize * 40;
+            if gate.quiet == 10 || (over && said.is_none()) {
                 let t = rec.finish(rate);
+                // A complete command needs no more waiting. Anything else gets time for a breath.
+                if quick(&t) { over = true } else if !over && !t.is_empty() { out(Heard::Pause(t.clone(), ended)) }
+                said = Some(t);
+            }
+            if over {
+                out(Heard::Final(said.take().unwrap_or_default(), ended));
                 gate = Gate { floor: gate.floor, loud: 0, quiet: 0, open: false };
                 last.clear();
-                if !t.is_empty() { out(Heard::Final(t, ended())) }
+                phrase.clear();
+                rec.reset();
             }
         }
     }
@@ -159,7 +161,8 @@ pub fn replay(wav: &Path, model: &Path, quick: impl Fn(&str) -> bool + Send + 's
     let mut s = vec![0.0005; rate as usize / 2];
     s.extend_from_slice(w.samples());
     s.extend(vec![0.0005; rate as usize]);
-    for c in s.chunks(rate as usize / 100) { tx.send(c.to_vec())?; std::thread::sleep(Duration::from_millis(10)) }
+    let begun = Instant::now();
+    for (i, c) in s.chunks(rate as usize / 100).enumerate() { tx.send(c.to_vec())?; std::thread::sleep(Duration::from_millis(i as u64 * 10).saturating_sub(begun.elapsed())) }
     drop(tx);
     t.join().map_err(|_| anyhow!("The recogniser crashed"))
 }

@@ -1,6 +1,6 @@
 //! Joins it together: words come in, get sorted, and turn into actions.
 use crate::{
-    act::{Action, Doer, Next, View, asked_for, read},
+    act::{Action, Doer, Next, View, asked_for, said_send, read},
     brain::{Account, Brain, everyone},
     ears::{self, Heard},
     instant, os,
@@ -50,11 +50,15 @@ pub struct App {
     /// The request waiting for a yes or no.
     asking: Mutex<Option<String>>,
     last: Mutex<Instant>,
+    /// Somebody has started talking again, and it may be the rest of the request.
+    more: AtomicBool,
     view: Mutex<Option<(Instant, Arc<View>)>>,
     mic: Mutex<Option<Sender<()>>>,
     turn: AtomicU64,
     /// Prints what happens, for testing from a terminal.
     pub talk: bool,
+    /// Says what it would do without doing it, also for testing.
+    dry: bool,
 }
 
 fn seconds(d: Duration) -> String { format!("{:.1} s", d.as_secs_f32().max(0.1)) }
@@ -71,7 +75,7 @@ impl App {
         let (tx, rx) = channel();
         let ui = Ui { on: false, loading: false, mode: Mode::Idle, text: String::new(), note: String::new(), level: 0.0, panel: false, rows: vec![], size: cfg.size, name_only: cfg.name_only, mic: cfg.mic.clone() };
         let long_ago = Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now);
-        let a = Arc::new(Self { cfg: Mutex::new(cfg), ui: Mutex::new(ui), brain: Mutex::new(brain), jobs: tx, now: Mutex::new(None), asking: Mutex::new(None), last: Mutex::new(long_ago), view: Mutex::new(None), mic: Mutex::new(None), turn: AtomicU64::new(0), talk });
+        let a = Arc::new(Self { cfg: Mutex::new(cfg), ui: Mutex::new(ui), brain: Mutex::new(brain), jobs: tx, now: Mutex::new(None), asking: Mutex::new(None), last: Mutex::new(long_ago), more: AtomicBool::new(false), view: Mutex::new(None), mic: Mutex::new(None), turn: AtomicU64::new(0), talk, dry: talk && std::env::var_os("PRESTO_DRY").is_some() });
         let b = a.clone();
         thread::Builder::new().name("hands".into()).spawn(move || b.work(rx))?;
         thread::spawn(os::load_apps);
@@ -86,7 +90,7 @@ impl App {
     }
 
     fn say(self: &Arc<Self>, mode: Mode, text: &str, note: &str) {
-        if self.talk { println!("[{mode:?}] {text} {note}") }
+        if self.talk { println!("{:>6} ms  [{mode:?}] {text} {note}", self.now.lock().unwrap().as_ref().map_or(0, |j| j.ended.elapsed().as_millis())) }
         self.show(|u| { u.mode = mode; u.text = text.into(); u.note = note.into() });
         if matches!(mode, Mode::Done | Mode::Problem) {
             // Clear it once there's been time to read it, unless something newer is showing.
@@ -202,13 +206,14 @@ impl App {
     fn for_us(&self, t: &str) -> bool {
         let named = instant::clean(t).0;
         if self.cfg.lock().unwrap().name_only && !named { return false }
-        let recent = self.last.lock().unwrap().elapsed() < Duration::from_secs(12);
+        let recent = self.now.lock().unwrap().is_some() || self.last.lock().unwrap().elapsed() < Duration::from_secs(12);
         named || instant::for_us(t, recent)
     }
 
     pub fn heard(self: &Arc<Self>, h: Heard) {
         match h {
             Heard::Start => {
+                self.more.store(true, Relaxed);
                 // Look at the screen and wake the AI while the user is still talking.
                 let me = self.clone();
                 thread::spawn(move || {
@@ -218,15 +223,18 @@ impl App {
             }
             Heard::Level(l) => { let show = { let mut u = self.ui.lock().unwrap(); u.level = l; u.mode == Mode::Hearing }; if show { os::repaint() } }
             // Other people's words are never shown, only what looks meant for the computer.
-            Heard::Partial(t) => if self.for_us(&t) || instant::parse(&t).is_some() { self.show(|u| if !matches!(u.mode, Mode::Working | Mode::Ask) { u.mode = Mode::Hearing; u.text = sentence(&instant::clean(&t).1); u.note.clear() }) },
+            Heard::Partial(t) => { if !instant::joins(&t) { self.more.store(false, Relaxed) } if self.for_us(&t) || instant::parse(&t).is_some() { self.show(|u| if !matches!(u.mode, Mode::Working | Mode::Ask) { u.mode = Mode::Hearing; u.text = sentence(&instant::clean(&t).1); u.note.clear() }) } }
             Heard::Pause(t, ended) => if instant::parse(&t).is_none() && self.for_us(&t) && self.now.lock().unwrap().is_none() { self.begin(&t, None, ended, false) },
-            Heard::Final(t, ended) => self.said(&t, ended),
+            Heard::Final(t, ended) => { if !t.is_empty() { self.said(&t, ended) } self.more.store(false, Relaxed) }
         }
     }
 
     /// The user has finished a phrase.
     pub fn said(self: &Arc<Self>, t: &str, ended: Instant) {
         if self.talk { println!("heard: {t}") }
+        // "Close every tab" ... "except this one" is one request with a breath in it.
+        let before = self.now.lock().unwrap().as_ref().filter(|j| j.settled.load(Relaxed) && j.plan.is_none() && !j.yes).map(|j| j.text.clone());
+        if let Some(b) = before.filter(|_| instant::joins(t) && !instant::stop(t)) { return self.begin(&format!("{}, {}", b.trim_end_matches(['.', '?', ',']), instant::clean(t).1), None, ended, true) }
         // Already working on exactly this from the pause a moment ago: let it act.
         if let Some(j) = self.now.lock().unwrap().as_ref().filter(|j| j.text == t && !j.settled.load(Relaxed)) { j.settled.store(true, Relaxed); return }
         if let Some(j) = self.now.lock().unwrap().as_ref().filter(|j| !j.settled.load(Relaxed)) { j.stop.store(true, Relaxed) }
@@ -288,7 +296,7 @@ impl App {
         let mut end = String::new();
         for a in j.plan.as_ref().unwrap() {
             self.say(Mode::Working, &label(a, None, false), "");
-            match d.run(a) { Ok(Next::Done(s)) => end = s, Ok(_) => end = if d.playing.is_empty() { label(a, None, true) } else { std::mem::take(&mut d.playing) }, Err(e) => return self.say(Mode::Problem, &e.to_string(), "") }
+            match if self.dry { Ok(Next::Go) } else { d.run(a) } { Ok(Next::Done(s)) => end = s, Ok(_) => end = if d.playing.is_empty() { label(a, None, true) } else { std::mem::take(&mut d.playing) }, Err(e) => return self.say(Mode::Problem, &e.to_string(), "") }
         }
         self.say(Mode::Done, &end, &seconds(j.ended.elapsed()));
     }
@@ -303,7 +311,7 @@ impl App {
         let (mut problems, mut first, mut did, mut opened) = (0, None::<Duration>, 0, false);
         // Every drawing starts by opening Paint, so do that while the AI is still thinking.
         let words = instant::clean(&j.text).1;
-        if cfg!(windows) && ["draw ", "sketch "].iter().any(|w| words.starts_with(w)) && words.split(' ').count() < 9
+        if cfg!(windows) && !self.dry && ["draw ", "sketch "].iter().any(|w| words.starts_with(w)) && words.split(' ').count() < 9
             && !words.split(' ').any(|w| matches!(w, "it" | "that" | "this" | "next" | "above" | "below" | "beside" | "another" | "in" | "on" | "around" | "over" | "under")) {
             ask += "\n(A blank page in Paint is open, in front and ready. Start drawing.)";
             let (me, j) = (self.clone(), j.clone());
@@ -321,7 +329,8 @@ impl App {
                 let mut line = |l: &str| {
                     if end.is_some() || failed.is_some() || j.stop.load(Relaxed) { return }
                     let Some(a) = read(l) else { return };
-                    while !j.settled.load(Relaxed) && !j.stop.load(Relaxed) { thread::sleep(Duration::from_millis(5)) }
+                    let more = || did == 0 && self.more.load(Relaxed) && j.ended.elapsed() < Duration::from_secs(5);
+                    while (!j.settled.load(Relaxed) || more()) && !j.stop.load(Relaxed) { thread::sleep(Duration::from_millis(5)) }
                     if j.stop.load(Relaxed) { return }
                     if self.talk { println!("{:>6} ms  {}", j.ended.elapsed().as_millis(), l.trim()) }
                     let name = match &a { Action::Click { id: Some(i), .. } | Action::Close { id: Some(i), .. } => view.screen.elements.iter().find(|e| e.id == *i).map(|e| e.name.clone()), _ => None };
@@ -331,8 +340,8 @@ impl App {
                         opened |= matches!(a, Action::Url { .. });
                         self.say(Mode::Working, &label(&a, name.as_deref(), false), "");
                     }
-                    d.allowed = j.yes || name.as_deref().is_some_and(|n| asked_for(&j.text, n));
-                    match d.run(&a) {
+                    d.allowed = j.yes || match name.as_deref() { Some(n) => asked_for(&j.text, n), None => matches!(a, Action::Type { .. } | Action::Key { .. }) && said_send(&j.text) };
+                    match if self.dry && !matches!(a, Action::Done { .. } | Action::Ask { .. } | Action::Ignore) { Ok(Next::Go) } else { d.run(&a) } {
                         Ok(Next::Go) => {}
                         // Say it's finished now; the AI's own sign-off can take another second.
                         Ok(Next::Done(s)) => { self.say(Mode::Done, if s.is_empty() { "Done" } else { &s }, &seconds(first.filter(|_| did == 1).unwrap_or(j.ended.elapsed()))); end = Some(Next::Done(s)) }
@@ -376,6 +385,8 @@ impl App {
         self.say(Mode::Problem, "That took too many steps, so I stopped", "")
     }
 
+    pub fn warm(&self) { let b = self.brain.lock().unwrap(); b.warm_up(); thread::sleep(Duration::from_millis(100)); b.wait_until_warm() }
+
     pub fn wait(&self) { while self.now.lock().unwrap().is_some() { thread::sleep(Duration::from_millis(20)) } }
 
     /// Runs one typed request and waits for it, for testing.
@@ -383,9 +394,7 @@ impl App {
         thread::sleep(Duration::from_millis(500));
         let v = View::now();
         *self.view.lock().unwrap() = Some((Instant::now(), Arc::new(v)));
-        self.brain.lock().unwrap().warm_up();
-        thread::sleep(Duration::from_millis(100));
-        self.brain.lock().unwrap().wait_until_warm();
+        self.warm();
         let t = Instant::now();
         self.said(text, t);
         self.wait();
@@ -432,7 +441,11 @@ fn label(a: &Action, name: Option<&str>, past: bool) -> String {
         Action::Draw { .. } => p("Drawing", "Drew it"),
         Action::Drag { .. } => p("Dragging", "Dragged it"),
         Action::Scroll { .. } => p("Scrolling", "Scrolled"),
-        Action::Close { window, .. } => format!("{} {}", p("Closing", "Closed"), short(name.or(window.as_deref()).unwrap_or("it"))),
+        Action::Close { window, .. } => {
+            // "(3) A video - YouTube - Memory usage" is just "A video" to a person.
+            let n = name.or(window.as_deref()).unwrap_or("it").split(" - ").next().unwrap_or("it");
+            format!("{} {}", p("Closing", "Closed"), short(n.strip_prefix('(').and_then(|r| r.split_once(") ")).map_or(n, |r| r.1)))
+        }
         Action::Window { how } => sentence(how),
         Action::Volume { .. } => "Volume".into(),
         _ => p("Working", "Done"),

@@ -170,7 +170,7 @@ pub fn yes_no(said: &str) -> Option<bool> {
 }
 
 const VERBS: &str = " open close draw find search look put play pause make write type click press go show send delete remove move turn set start stop scroll read summarise summarize reply create add change edit fix book order buy check copy paste save download print switch bring pull tell give explain translate rename tidy organise organize sort fill select highlight zoom skip watch message email text call remind schedule paint sketch colour color rub undo redo google launch load log sign join leave mute quit clear pick choose get take use compare calculate work plan finish carry continue follow like subscribe comment post share upload drag drop resize minimise maximise record count convert ";
-const FOLLOW: &str = " no not actually wait instead also another more bigger smaller again the other that it and but what how where when who why is are does ";
+const FOLLOW: &str = " except only just without with apart no not actually wait instead also another more bigger smaller again the other that it and but what how where when who why is are does ";
 
 /// Words that only make sense about a computer. With a question or "in ..." in front, they settle it.
 const THINGS: &str = " screen tab tabs window windows app apps browser page website desktop file files folder document email emails inbox download downloads chrome youtube google paint notepad word excel spreadsheet powerpoint spotify discord video volume wifi bluetooth cursor mouse keyboard clipboard ";
@@ -191,6 +191,12 @@ pub fn for_us(said: &str, recent: bool) -> bool {
     if chat.iter().any(|c| s.starts_with(c)) { return false }
     let about_it = ASKING.contains(&first) && s.split(' ').skip(1).any(|w| THINGS.contains(&format!(" {w} ")));
     VERBS.contains(&first) || about_it || (recent && FOLLOW.contains(&first))
+}
+
+/// Does this carry on from what was just said? "...except the first one", "actually, make it blue".
+pub fn joins(said: &str) -> bool {
+    let s = clean(said).1;
+    [" except ", " but ", " and ", " also ", " apart ", " not ", " without ", " only ", " just the ", " with ", " actually ", " no ", " wait ", " instead ", " then ", " or "].iter().any(|w| format!(" {s} ").starts_with(w))
 }
 
 #[cfg(test)]
@@ -219,6 +225,7 @@ mod tests {
     fn knows_who_is_being_spoken_to() {
         for s in ["draw a house", "close every tab except the crazy uncle one", "can you make a shopping list", "hey presto what's the weather", "in paint draw a cat", "what's on my screen", "which tab is playing music"] { assert!(for_us(s, false), "{s}") }
         for s in ["yeah i think we should have pasta for dinner tonight", "what time are you back", "look i told you already", "go on then", "stop", "no not that one", "i'll open it later", "what are you doing", "in a minute", "did you see that video", "on your left"] { assert!(!for_us(s, false), "{s}") }
+        assert!(joins("Except the crazy uncle one.") && joins("actually make it blue") && !joins("open chrome"));
         assert!(for_us("no make it red", true));
         assert!(!for_us("yeah i think we should have pasta", true));
     }

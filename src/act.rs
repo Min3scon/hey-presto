@@ -54,8 +54,11 @@ impl View {
         let mut t = format!("SCREEN {}x{}\nWINDOWS (* is in front):\n", WIDE, ((a[3] - a[1]) as f64 / self.scale) as i32);
         for w in self.screen.windows.iter().take(14) { t += &format!("{}\"{}\" ({})\n", if w.front { "*" } else { "" }, short(&w.title, 90), w.app) }
         t += "CONTROLS in the front window:\n";
+        let mut tab = [0; 4];
         for e in &self.screen.elements {
             let r = e.rect;
+            // A tab's own close and mute buttons say nothing the tab doesn't.
+            if e.kind == "tab" { tab = r } else if e.kind == "button" && r[0] >= tab[0] && r[1] >= tab[1] && r[2] <= tab[2] && r[3] <= tab[3] { continue }
             let c = [(((r[0] + r[2]) / 2 - a[0]) as f64 / self.scale) as i32, (((r[1] + r[3]) / 2 - a[1]) as f64 / self.scale) as i32];
             t += &format!("{} {} \"{}\"", e.id, e.kind, short(&e.name, 80));
             if !e.value.is_empty() { t += &format!(" value \"{}\"", short(&e.value, 60)) }
@@ -111,6 +114,17 @@ pub fn asked_for(said: &str, name: &str) -> bool {
     RISKY.iter().any(|r| n.contains(r) && said.split(|c: char| !c.is_alphanumeric()).any(|w| w == *r)) && !["pay", "buy", "purchase", "order", "transfer", "checkout", "donate", "book"].iter().any(|m| n.contains(m))
 }
 
+/// Is this somewhere that pressing Enter sends a message to people?
+fn messaging(title: &str, app: &str) -> bool {
+    let t = format!("{} {}", title, app).to_lowercase();
+    ["whatsapp", "discord", "messenger", "telegram", "slack", "teams", "signal", "imessage", "messages", "instagram", "gmail", "outlook", "snapchat"].iter().any(|n| t.split(|c: char| !c.is_alphanumeric()).any(|w| w == *n))
+}
+
+/// Did the user plainly say to send something?
+pub fn said_send(said: &str) -> bool {
+    said.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| ["send", "message", "text", "tell", "reply", "post", "email"].contains(&w))
+}
+
 impl Doer<'_> {
     fn stopped(&self) -> bool { self.stop.load(Ordering::Relaxed) }
 
@@ -125,6 +139,12 @@ impl Doer<'_> {
 
     pub fn run(&mut self, a: &Action) -> Result<Next> {
         if self.stopped() { bail!("Stopped") }
+        // In a chat or an email, Enter can send something that can't be taken back.
+        let enter = match a { Action::Type { enter, .. } => *enter, Action::Key { keys } => keys.to_lowercase().ends_with("enter"), _ => false };
+        if enter && !self.allowed && os::windows().iter().any(|w| w.front && messaging(&w.title, &w.app)) {
+            if let Action::Type { text, id, .. } = a { self.run(&Action::Type { text: text.clone(), id: id.clone(), enter: false })?; }
+            return Ok(Next::Ask("Send it?".into()));
+        }
         match a {
             Action::Open { app } => { self.canvas = None; os::open_app(app)? }
             Action::Url { url } => {
@@ -183,7 +203,7 @@ impl Doer<'_> {
             Action::Close { id: Some(id), .. } => {
                 let e = self.view.find(id)?;
                 (self.point)([(e.rect[0] + e.rect[2]) / 2, (e.rect[1] + e.rect[3]) / 2]);
-                os::close_tab(&e.handle)?
+                if e.kind == "tab" { os::close_tab(&e.handle)? } else if !os::press(&e.handle) { os::click([(e.rect[0] + e.rect[2]) / 2, (e.rect[1] + e.rect[3]) / 2], 1, false) }
             }
             Action::Close { window, .. } => os::close_window(window.as_deref())?,
             Action::Window { how } => os::show(how)?,
@@ -238,6 +258,12 @@ mod tests {
         for n in ["Send", "Send (Ctrl+Enter)", "Delete", "Place your order", "Buy now", "Post"] { assert!(risky(n), "{n}") }
         for n in ["Blog post about trains and how they work in the snow", "Close", "Address and search bar", "Search"] { assert!(!risky(n), "{n}") }
         assert!(asked_for("send it to sam", "Send") && !asked_for("write to sam", "Send") && !asked_for("buy it", "Buy now"));
+    }
+
+    #[test]
+    fn knows_where_enter_sends() {
+        assert!(messaging("Sam - WhatsApp", "chrome") && messaging("general", "Discord") && !messaging("Untitled - Notepad", "notepad"));
+        assert!(said_send("tell sam I'm on my way") && !said_send("write a note to sam"));
     }
 
     #[test]

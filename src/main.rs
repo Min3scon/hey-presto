@@ -20,6 +20,7 @@ fn main() -> anyhow::Result<()> {
         }
         Some("play") => {
             let p = app::App::new(true)?;
+            p.warm();
             let wav = a[1].clone();
             show(&p, move |p| {
                 let (q, h) = (p.clone(), p.clone());
@@ -27,6 +28,14 @@ fn main() -> anyhow::Result<()> {
                 p.wait();
             })?;
         }
+        // Only prints what it hears, and does nothing about it.
+        Some("hear") => std::thread::scope(|s| for f in &a[1..] {
+            s.spawn(move || {
+                let name = f.clone();
+                let r = ears::replay(f.as_ref(), &app::model_dir(), |t| instant::parse(t).is_some(), move |x| if let ears::Heard::Final(t, at) = x { println!("{:>4} ms  {}  {t}  (for us: {})", at.elapsed().as_millis(), name.rsplit(['/', '\\']).next().unwrap_or(""), instant::for_us(&t, false)) });
+                if let Err(e) = r { println!("{e}") }
+            });
+        }),
         Some("see") => {
             let v = act::View::now();
             print!("{}", v.describe());
