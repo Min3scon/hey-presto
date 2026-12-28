@@ -534,9 +534,17 @@ impl Doer<'_> {
             Action::Volume { to, by } => { os::volume(*to, *by)?; }
             Action::Wait { r#for: Some(text), ms } => {
                 let t = text.to_lowercase();
+                let mut read = Instant::now();
                 self.wait(ms.unwrap_or(4000).min(15_000), || {
                     let s = os::look();
-                    s.windows.iter().any(|w| w.front && w.title.to_lowercase().contains(&t)) || s.elements.iter().any(|e| e.name.to_lowercase().contains(&t))
+                    let front = s.windows.iter().find(|w| w.front);
+                    if front.is_some_and(|w| w.title.to_lowercase().contains(&t)) || s.elements.iter().any(|e| e.name.to_lowercase().contains(&t)) { return true }
+                    // A price or a heading isn't a control, so every so often read the words off the picture too.
+                    if read.elapsed() < Duration::from_millis(600) { return false }
+                    let r = front.map_or(s.area, |w| w.rect);
+                    let words = os::read_text([r[0].max(s.area[0]), r[1].max(s.area[1]), r[2].min(s.area[2]), r[3].min(s.area[3])]);
+                    read = Instant::now();
+                    words.iter().map(|w| w.0.as_str()).collect::<Vec<_>>().join(" ").to_lowercase().contains(&t)
                 });
             }
             Action::Wait { ms, .. } => if !self.loading { self.wait(ms.unwrap_or(300).min(1000), || false); },
