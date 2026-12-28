@@ -163,6 +163,12 @@ pub fn in_front() -> (String, bool) {
     front().map(|w| { let d = display(w.rect).1; (w.title, w.rect == d) }).unwrap_or_default()
 }
 
+/// Frozen apps are dealt with by the time limit on every call.
+pub fn answering() -> bool { true }
+
+/// A Mac app always starts at the usual priority.
+pub fn full_speed() {}
+
 /// Lets everything else on the computer go before this thread.
 pub fn give_way() {
     unsafe extern "C" { fn pthread_set_qos_class_self_np(class: u32, priority: i32) -> i32; }

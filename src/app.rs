@@ -123,6 +123,7 @@ pub fn model_dir() -> PathBuf {
 
 impl App {
     pub fn new(talk: bool) -> Result<Arc<Self>> {
+        os::full_speed();
         let cfg = Config::load();
         let brain = Brain::new(&os::data_dir(), cfg.accounts.clone())?;
         let (tx, rx) = channel();

@@ -479,6 +479,7 @@ impl Doer<'_> {
 
     fn act(&mut self, a: &Action) -> Result<Next> {
         if self.stopped() { bail!("Stopped") }
+        if matches!(a, Action::Type { .. } | Action::Key { .. } | Action::Click { .. }) && !self.wait(3000, os::answering) { bail!("The window in front isn't answering") }
         // In a chat or an email, Enter can send something that can't be taken back.
         let enter = match a { Action::Type { enter, .. } => *enter, Action::Key { keys } => enters(keys), _ => false };
         let chat = (enter || matches!(a, Action::Type { text, .. } if text.contains('\n'))) && os::windows().iter().any(|w| w.front && messaging(&w.title, &w.app));

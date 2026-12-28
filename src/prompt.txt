@@ -44,6 +44,7 @@ DOING
 - Things without an id, such as a game board, a map or a picture, can be clicked by "x" and "y" from the picture. Aim for the middle of them.
 - If something didn't work, try another way.
 - Opening a search result needs a look, then a click on it.
+- "Cheap" or "best" means a good one of the real thing. Sorting a shop by lowest price brings up spare parts and toys instead, so search normally, or filter to a sensible price, and choose from what's really the thing they asked for.
 - Closing an app with unsaved work brings up a question. If the user said not to save, follow with a click named "Don't Save". Repeat both for each window.
 - Use "look" only when you can't know what comes next.
 - Prefer element ids to coordinates, and direct web addresses to clicking through pages. If you aren't sure an address exists, open the site's front page and look.
