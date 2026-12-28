@@ -9,7 +9,7 @@ use objc2_core_audio::{AudioObjectGetPropertyData, AudioObjectPropertyAddress, A
 use objc2_core_foundation::{CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize, ConcreteType};
 use objc2_core_graphics::*;
 use objc2_foundation::{MainThreadMarker, NSPoint, NSString, NSURL};
-use std::{collections::VecDeque, path::{Path, PathBuf}, ptr::{NonNull, null}, sync::Mutex, thread::sleep, time::{Duration, Instant}};
+use std::{collections::VecDeque, path::{Path, PathBuf}, ptr::{NonNull, null}, sync::{Mutex, atomic::{AtomicBool, Ordering::Relaxed}}, thread::sleep, time::{Duration, Instant}};
 
 pub const MOD: &str = "cmd";
 type Rect = [i32; 4];
@@ -292,13 +292,15 @@ fn page(e: &AXUIElement) -> Option<Vec<Ax>> {
     (!v.is_empty()).then_some(v)
 }
 
+const BROWSERS: [&str; 7] = ["Safari", "Firefox", "Chrome", "Edge", "Brave", "Opera", "Vivaldi"];
+
 /// Chrome, and apps built from it, only describe what's inside them once asked to. It takes Chrome two seconds, and asking again starts that over.
 fn wake(w: &W) {
     static AWAKE: Mutex<Vec<i32>> = Mutex::new(vec![]);
     let mut awake = AWAKE.lock().unwrap();
     if awake.contains(&w.pid) || hands().is_err() { return }
     awake.push(w.pid);
-    let chrome = ["Chrome", "Edge", "Brave", "Opera", "Vivaldi"].iter().any(|n| w.app.contains(n));
+    let chrome = BROWSERS[2..].iter().any(|n| w.app.contains(n));
     // They act on this even when they answer with an error.
     set(&app(w.pid), if chrome { "AXEnhancedUserInterface" } else { "AXManualAccessibility" }, CFBoolean::new(true));
 }
@@ -403,9 +405,14 @@ pub fn canvas() -> Option<[i32; 4]> {
     let w = front()?;
     let all = scan(&w);
     let r = match all.iter().find(|e| e.kind == "document") {
-        Some(page) => blank(overlap(page.rect, w.rect))?,
+        Some(page) => {
+            let r = blank(overlap(page.rect, w.rect))?;
+            sleep(Duration::from_millis(300)); // it shows a little before it's ready
+            FRESH.store(true, Relaxed);
+            r
+        }
         // This browser hasn't described its page yet, so the caller tries again.
-        None if all.iter().any(|e| e.kind == "tab") => return None,
+        None if BROWSERS.iter().any(|b| w.app.contains(b)) => return None,
         None => {
             let (ww, wh) = (w.rect[2] - w.rect[0], w.rect[3] - w.rect[1]);
             [w.rect[0] + ww / 5, w.rect[1] + wh / 4, w.rect[2] - ww / 5, w.rect[3] - wh / 8]
@@ -413,6 +420,9 @@ pub fn canvas() -> Option<[i32; 4]> {
     };
     Some(overlap(overlap(r, w.rect), display(w.rect).1)).filter(|r| !empty(*r))
 }
+
+/// Set when a picture is found, until something is drawn on it.
+static FRESH: AtomicBool = AtomicBool::new(false);
 
 /// The white picture in jspaint, found by its colour because browsers don't describe it. None while the page loads.
 /// shortcut: looks where jspaint puts it. Other drawing sites need their own spot.
@@ -510,10 +520,11 @@ pub fn stroke(points: &[Pt], mut each: impl FnMut(Pt) -> bool) -> Result<()> {
     mouse(CGEventType::MouseMoved, points[0], 0);
     sleep(gap);
     mouse(CGEventType::LeftMouseDown, points[0], 1);
+    // A page that has only just opened is busy for a moment after the first press, and misses the pen moving.
+    if FRESH.swap(false, Relaxed) { sleep(Duration::from_millis(300)) }
     let mut go_on = true;
     let mut last = points[0];
-    let way = |a: Pt, b: Pt| ((b[1] - a[1]) as f32).atan2((b[0] - a[0]) as f32);
-    for (i, p) in points.iter().enumerate() {
+    for p in points {
         // Move in short steps so apps draw a solid line, not a few dots.
         let n = (p[0] - last[0]).abs().max((p[1] - last[1]).abs()) / 24 + 1;
         for i in 1..=n {
@@ -522,11 +533,10 @@ pub fn stroke(points: &[Pt], mut each: impl FnMut(Pt) -> bool) -> Result<()> {
             go_on = each(q);
             sleep(gap);
         }
-        let corner = points.get(i + 1).is_none_or(|n| (way(last, *p) - way(*p, *n)).cos() < 0.9);
         last = *p;
         if !go_on { break }
-        // A browser only looks where the pointer is each time it draws the page, so rest at each point, longest on corners, or they get cut off.
-        sleep(Duration::from_millis(if corner { 50 } else { 17 }));
+        // A browser only looks where the pointer is each time it draws the page, so rest on every point or it gets cut off.
+        sleep(Duration::from_millis(20));
     }
     mouse(CGEventType::LeftMouseUp, last, 1);
     sleep(gap);
@@ -788,56 +798,39 @@ mod tests {
             let place = |s: &Screen| s.elements.iter().filter(|e| e.kind == "link").map(|e| (e.name.clone(), e.rect)).collect::<Vec<_>>();
             assert!(place(&s) != place(&look()), "{b}: didn't scroll");
 
+            let tabs = |s: &Screen| s.elements.iter().filter(|e| e.kind == "tab").map(|e| (e.name.clone(), e.selected)).collect::<Vec<_>>();
             go("https://jspaint.app");
             let mut found = None;
             let ready = until(20_000, || { found = canvas(); found.is_some() });
             println!("{b}: canvas {found:?}");
-            if let Some(c) = found {
-                // Which corners of the first zigzag on a fresh page survive, by the wait before pressing and the pause after.
-                for (row, (settle, down)) in [(1000, 0), (0, 250), (0, 0), (1000, 0), (0, 250), (0, 0), (400, 0), (0, 0)].into_iter().enumerate() {
-                    if row > 0 {
+            if let Some(mut c) = found {
+                // The first stroke on a fresh page is the one that used to lose corners. The last two go without the pause, to show what it's for.
+                for page in 0..6 {
+                    if page > 0 {
+                        let n = tabs(&look()).len();
                         go("https://jspaint.app");
-                        sleep(Duration::from_millis(700)); // the page before it has a picture in the same place
-                        until(20_000, || windows().iter().any(|w| w.front && w.title.starts_with("JS Paint")));
-                        if !until(20_000, || canvas().is_some()) { println!("no picture"); continue }
+                        assert!(until(20_000, || tabs(&look()).len() > n), "{b}: no new tab");
+                        assert!(until(20_000, || { found = canvas(); found.is_some() }), "{b}: no picture on page {page}");
+                        c = found.unwrap();
                     }
-                    sleep(Duration::from_millis(settle));
+                    if page > 3 { FRESH.store(false, Relaxed) }
                     let zig: Vec<Pt> = (0..13).map(|i| [c[0] + 30 + i * 50, c[1] + 150 + i % 2 * 30]).collect();
-                    mouse(CGEventType::MouseMoved, zig[0], 0);
-                    sleep(Duration::from_millis(3));
-                    mouse(CGEventType::LeftMouseDown, zig[0], 1);
-                    sleep(Duration::from_millis(down));
-                    for i in 1..13 {
-                        for s in 1..=3 {
-                            mouse(CGEventType::LeftMouseDragged, [zig[i - 1][0] + 50 * s / 3, zig[i - 1][1] + (zig[i][1] - zig[i - 1][1]) * s / 3], 1);
-                            sleep(Duration::from_micros(2500));
-                        }
-                        sleep(Duration::from_millis(20));
-                    }
-                    mouse(CGEventType::LeftMouseUp, zig[12], 1);
+                    stroke(&zig, |_| true).unwrap();
                     sleep(Duration::from_millis(600));
                     let (w, _, px) = pixels(c, c[2] - c[0]).unwrap();
-                    let kept: String = zig.iter().map(|p| if (-2..3).any(|a| (-2..3).any(|b| px[(((p[1] - c[1] + a) * w + p[0] - c[0] + b) * 4) as usize] < 128)) { '#' } else { '.' }).collect();
-                    println!("{b}: settle {settle} pause {down}: {kept} {:?}", front().map(|w| w.title));
+                    let inked = |p: &Pt| (-2..3).any(|y| (-2..3).any(|x| px[(((p[1] - c[1] + y) * w + p[0] - c[0] + x) * 4) as usize] < 128));
+                    let kept: String = zig.iter().map(|p| if inked(p) { '#' } else { '.' }).collect();
+                    println!("{b}: page {page}, {} the pause: {kept}", if page > 3 { "without" } else { "with" });
+                    let _ = std::process::Command::new("/usr/sbin/screencapture").args(["-x", &format!("shots/{b} drawing {page}.png")]).status();
+                    assert!(page > 3 || !kept.contains('.'), "{b}: corners cut off");
+                    assert_eq!(canvas(), Some(c), "{b}: lost the picture once it was drawn on");
                 }
-                keys("cmd+z").unwrap();
-                sleep(Duration::from_millis(500));
-                stroke(&[[c[0] + 40, c[1] + 40], [c[2] - 40, c[3] - 40], [c[2] - 40, c[1] + 40]], |_| true).unwrap();
-                sleep(Duration::from_millis(500));
-                assert_eq!(canvas(), Some(c), "{b}: lost the picture once it was drawn on");
-                let _ = std::process::Command::new("/usr/sbin/screencapture").args(["-x", &format!("shots/{b} drawing.png")]).status();
-                let (w, h, px) = pixels(c, c[2] - c[0]).unwrap();
-                let ink = px.chunks_exact(4).filter(|p| p[0] < 128).count();
-                assert!(ink > 400, "{b}: only {ink} dots where it drew");
-                let there = |x: i32, y: i32| (-3..4).any(|n| px[((y * w + x + n) * 4) as usize] < 128);
-                println!("{b}: drew {ink} dots. {}", if there(w / 2, h / 2) { "The corner is sharp" } else { "FAULT: this slow machine cut the corner off" });
             }
             if !ready { let _ = std::process::Command::new("/usr/sbin/screencapture").args(["-x", &format!("shots/{b}.png")]).status(); }
             let s = look();
             if !ready { println!("NOT CHECKED: drawing in {b}, because jspaint.app itself stops with an error there") }
             assert!(ready || b == "Safari" && s.elements.iter().any(|e| e.name == "Details"), "{b}: nowhere to draw");
 
-            let tabs = |s: &Screen| s.elements.iter().filter(|e| e.kind == "tab").map(|e| (e.name.clone(), e.selected)).collect::<Vec<_>>();
             println!("{b}: tabs {:?}", tabs(&s));
             close_tab(&s.elements.iter().find(|e| e.kind == "tab" && e.name.contains("Train")).unwrap().handle).unwrap();
             sleep(Duration::from_secs(1));
