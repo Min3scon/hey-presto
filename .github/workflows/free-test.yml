@@ -9,21 +9,20 @@ env:
   LLAMA_ARG_DEVICE: none
 
 jobs:
-
-  # The same with the model on the Mac added, and the real thing downloaded and used by the app's own code.
+  # The app's own tests, on the branch called free, then the real thing downloaded and used by the app's own code.
   local:
     runs-on: macos-15
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        what: [forty1]
+        what: [few]
     steps:
       - uses: actions/checkout@v4
         with: { ref: free, path: app }
       - uses: actions/checkout@v4
         with: { path: tests }
-      - run: cd app && git apply --index ../tests/part2.patch && git diff --cached --stat
+      - run: cd app && git log --oneline -3
       - run: cd app && cargo test --locked 2>&1 | tail -80
         shell: bash -eo pipefail {0}
       - name: The real thing
