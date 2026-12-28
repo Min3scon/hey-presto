@@ -12,7 +12,8 @@ use objc2_quartz_core::{CALayer, CATransaction};
 use std::{cell::{Cell, OnceCell, RefCell}, ffi::c_void, ptr::null_mut, sync::atomic::{AtomicBool, Ordering::Relaxed}, time::Duration};
 
 pub struct Hooks {
-    pub paint: Box<dyn Fn(f32) -> Painted>,
+    /// Given the scale and the height of the screen.
+    pub paint: Box<dyn Fn(f32, f32) -> Painted>,
     pub click: Box<dyn Fn(Hit)>,
     /// Middle and top of the bar, kept between runs.
     pub place: Box<dyn Fn(Option<Pt>) -> Option<Pt>>,
@@ -79,17 +80,15 @@ fn show(face: &CALayer, pix: &tiny_skia::Pixmap) {
 
 fn redraw(s: &State) {
     let [x, y] = s.at.get();
-    let mut screens = 0;
-    unsafe { CGGetDisplaysWithPoint(CGPoint::new(x, y + 10.0), 0, null_mut(), &mut screens) };
-    if screens == 0 { s.at.set(home()) } // its screen was unplugged
-    let [x, y] = s.at.get();
+    // The screen it's on without the menu bar and Dock, or the main one if that screen was unplugged.
+    let r = room([x as i32, y as i32 + 10, x as i32, y as i32 + 10]).map(f64::from);
     let k = s.bar.backingScaleFactor();
-    let p = (s.hooks.paint)(k as f32);
+    let p = (s.hooks.paint)(k as f32, ((r[3] - r[1]) * k) as f32);
     let (w, h) = (p.pix.width() as f64 / k, p.pix.height() as f64 / k);
     // Size and picture change together, without the Mac's usual fade.
     CATransaction::begin();
     CATransaction::setDisableActions(true);
-    s.bar.setFrame_display(frame(x - w / 2.0, y, w, h), false);
+    s.bar.setFrame_display(frame((x - w / 2.0).min(r[2] - w).max(r[0]), y.min(r[3] - h).max(r[1]), w, h), false);
     show(&s.face, &p.pix);
     CATransaction::commit();
     s.hits.replace(p.hits);
@@ -111,7 +110,13 @@ define_class!(
                 let (p, k) = (e.locationInWindow(), s.bar.backingScaleFactor());
                 let (x, y) = ((p.x * k) as f32, ((self.bounds().size.height - p.y) * k) as f32);
                 let hit = s.hits.borrow().iter().rev().find(|(r, _)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]).map(|h| h.1);
-                match hit { Some(h) => (s.hooks.click)(h), None => { let (at, c) = (s.at.get(), spot(e)); s.held.set(Some([at[0] - c.x, at[1] - c.y])) } }
+                match hit {
+                    Some(h) => (s.hooks.click)(h),
+                    None => {
+                        let (z, c) = (s.bar.frame(), spot(e));
+                        s.held.set(Some([z.origin.x + z.size.width / 2.0 - c.x, frame(0.0, z.origin.y, 0.0, z.size.height).origin.y - c.y]))
+                    }
+                }
             })
         }
 
