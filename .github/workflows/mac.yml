@@ -63,12 +63,20 @@ jobs:
           app="dist/Hey Presto.app/Contents"
           du -sh "$app" dist/Hey-Presto-Mac.zip
           mkdir -p shots; sips -s format png "$app/Resources/icon.icns" --out shots/icon.png
-          for f in "$app/MacOS/"* "$app/Frameworks/"*; do echo "$f"; vtool -show-build "$f" | grep -E "architecture|minos|version"; done
           lipo -info "$app/MacOS/Hey Presto" "$app"/Frameworks/*
           otool -L "$app/MacOS/Hey Presto" "$app"/Frameworks/libsherpa* | grep -v "/System\|/usr/lib"
           otool -l "$app/MacOS/Hey Presto" | grep -A2 LC_RPATH
           for f in "$app/MacOS/Hey Presto" "$app"/Frameworks/*; do vtool -show-build "$f" | grep -E "architecture|minos"; done
           codesign -dv --entitlements - "dist/Hey Presto.app"
+
+      - name: Hear
+        # Before the app opens. With its microphone question on the screen, this got stuck.
+        run: |
+          app="dist/Hey Presto.app/Contents/MacOS/Hey Presto"
+          say -o said.wav --file-format=WAVE --data-format=LEI16@16000 "open text edit"
+          "$app" hear said.wav | tee heard.txt
+          grep -qi "open text" heard.txt
+          perl -e 'alarm 40; exec @ARGV' "$app" hear || echo "NOT CHECKED: the microphone didn't open on this machine"
 
       - name: Still open after 15 seconds
         run: |
@@ -89,13 +97,6 @@ jobs:
           "$app" do "open TextEdit"
           "$app" see
           screencapture -x shots/textedit.png
-      - name: Hear
-        run: |
-          app="dist/Hey Presto.app/Contents/MacOS/Hey Presto"
-          say -o said.wav --file-format=WAVE --data-format=LEI16@16000 "open text edit"
-          "$app" hear said.wav | tee heard.txt
-          grep -qi "open text" heard.txt
-          "$app" hear || echo "no microphone on this machine"
       - if: always()
         uses: actions/upload-artifact@v4
         with: { name: screenshots, path: shots }

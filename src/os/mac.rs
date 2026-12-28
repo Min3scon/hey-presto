@@ -800,7 +800,7 @@ mod tests {
             }
             if !ready { let _ = std::process::Command::new("/usr/sbin/screencapture").args(["-x", &format!("shots/{b}.png")]).status(); }
             let s = look();
-            // The page itself says "Internal application error" in the runner's Safari.
+            if !ready { println!("NOT CHECKED: drawing in {b}, because jspaint.app itself stops with an error there") }
             assert!(ready || b == "Safari" && s.elements.iter().any(|e| e.name == "Details"), "{b}: nowhere to draw");
 
             let tabs = |s: &Screen| s.elements.iter().filter(|e| e.kind == "tab").map(|e| (e.name.clone(), e.selected)).collect::<Vec<_>>();
