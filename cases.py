@@ -121,6 +121,35 @@ CASES = [
 ]
 assert len(CASES) == 40
 
+# Sixteen more on new screens, written after the instructions were settled and never used to change them.
+S["iplayer"] = ([("BBC iPlayer - Home", "Safari"), ("Inbox (4 messages)", "Mail")], number(
+    safari("bbc.co.uk/iplayer", ["BBC iPlayer - Home", "Leeds libraries - opening hours"], 0)
+    + L("link", [("Channels", "", 200, 96), ("Categories", "", 300, 96), ("A-Z", "", 380, 96), ("Watchlist", "", 460, 96), ("Live TV", "", 540, 96)]) + L("edit", [("Search iPlayer", "", 1100, 96)])
+    + L("link", [("Continue watching: Inspector Lyle, series 2 episode 3, 21 minutes left", "", 220, 260), ("The Great Village Bake, series 5 episode 4, 59 minutes", "", 500, 260), ("Giants of the Deep: humpback whales, 58 minutes", "", 780, 260), ("Voyager: to the edge of the solar system, 1 hour 29 minutes", "", 1060, 260),
+        ("Escape to the Farm, 29 minutes", "", 220, 520), ("Match of the Day, 1 hour 20 minutes", "", 500, 520), ("News at Six, 30 minutes", "", 780, 520)]) + L("checkbox", [("Subtitles", "", 1180, 680)]) + L("button", [("Next", "", 1240, 260), ("Previous", "", 40, 260)])))
+S["chat"] = ([("WhatsApp", "WhatsApp"), ("BBC iPlayer - Home", "Safari"), ("Downloads", "Finder")], number(
+    L("button", [("New chat", "", 300, 60), ("New group", "", 340, 60), ("Video call", "", 1120, 60), ("Voice call", "", 1160, 60), ("Search in chat", "", 1200, 60)]) + L("edit", [("Search chats", "", 200, 100)])
+    + [("", "item", n, "", i == 0, 200, 150 + i * 60) for i, n in enumerate(["Sue next door, Can Pete borrow your ladder on Saturday?, 11:42", "Ramblers, Meet at the car park at 9 not 9.30, 10:15", "Mike the plumber, 2 unread messages, Can do Tuesday morning if that suits, 9:58", "Family, Photo, Yesterday"])]
+    + [("", "document", "Chat with Sue next door", "Can Pete borrow your ladder on Saturday?", False, 800, 300)] + L("button", [("Attach a photo or file", "", 480, 700), ("Emoji", "", 520, 700), ("Record a voice message", "", 1220, 700)]) + L("edit", [("Type a message to Sue next door", "", 850, 700)])))
+NEW = [
+    ("iplayer", "put on that baking thing", c("iplayer", "The Great Village")),
+    ("iplayer", "is there anything about space", c("iplayer", "Voyager") + " | done~(?i)voyager|solar"),
+    ("iplayer", "how long is the one with the whales", "done~58"),
+    ("iplayer", "I never finished that detective one, carry on with it", c("iplayer", "Continue watching")),
+    ("iplayer", "I just want to see what's on the telly right now", c("iplayer", "Live TV", "Channels")),
+    ("iplayer", "I can't make out what they're saying, put the words up", c("iplayer", "Subtitles")),
+    ("iplayer", "what's the capital of portugal", "done~(?i)lisbon"),
+    ("iplayer", "yeah I told her that last week but she never listens", "ignore"),
+    ("chat", "what did sue want", "done~(?i)ladder"),
+    ("chat", "give her a ring", c("chat", "Voice call")),
+    ("chat", "say yes he can borrow it", f"type:{e('chat', 'Type a message')}~(?i)yes|of course|sure | " + c("chat", "Type a message")),
+    ("chat", "show me what the walking group said", c("chat", "Ramblers") + " | done~(?i)car park"),
+    ("chat", "I want to send her a picture", c("chat", "Attach")),
+    ("chat", "what time are we meeting for the walk", r"done~(?i)\b9\b|nine"),
+    ("chat", "when can the plumber come", "done~(?i)tuesday"),
+    ("chat", "go back to what I was watching", r"focus~(?i)iplayer|safari | open~(?i)safari"),
+]
+
 DULL = set("the a an that this one ones it its he she they his her of on in to with where who and no other play open put go click press video says my i".split())
 def words(t): return [w.rstrip("s") for w in re.split(r"[^a-z0-9]+", t.lower()) if len(w) > 1 and w not in DULL]
 
@@ -160,7 +189,7 @@ def right(case, a):
         k, _, rx = w.partition("~")
         if k != do: continue
         if not rx: return True
-        got = {"click": a.get("name"), "url": a.get("url"), "open": a.get("app"), "key": a.get("keys"), "done": a.get("say")}.get(k)
+        got = {"click": a.get("name"), "url": a.get("url"), "open": a.get("app"), "key": a.get("keys"), "done": a.get("say"), "focus": a.get("window")}.get(k)
         if got is not None and re.search(rx, str(got).lower() if k in ("key", "click") else str(got)): return True
     return False
 
@@ -168,7 +197,7 @@ if __name__ == "__main__":
     sizes = [len(describe(s, q)) for s, q, _ in CASES]
     print("screen text, characters:", min(sizes), max(sizes), sum(sizes) // 40)
     # Every control that's wanted has to be on the list the AI is given, or in its picture.
-    for s, q, w in CASES:
+    for s, q, w in CASES + NEW:
         ids = re.findall(r"(?:click|type):(e\d+)", w); d = describe(s, q)
         if ids and not any(f"\n{i} " in d for i in ids): print("NOT LISTED:", s, "|", q, w)
     assert right(CASES[0], {"do": "click", "id": e("news", "Lighthouse")}) and not right(CASES[0], {"do": "click", "id": "e1"})

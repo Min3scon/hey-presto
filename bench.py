@@ -1,5 +1,5 @@
 """Puts the forty requests to a model on this computer and marks the first action.
-  bench.py NAME full|short|shots [part/parts] [no-grammar]     needs llama-server on port 8080. Adds to results/NAME.jsonl"""
+  bench.py NAME full|short|shots|plus [part/parts] [no-grammar] [new]     needs llama-server on port 8080. Adds to results/NAME.jsonl"""
 import json, os, statistics as st, sys, time, urllib.request
 import cases, shots
 
@@ -33,17 +33,19 @@ def ask(system, text, grammar):
 def main():
     name, which = sys.argv[1:3]; rest = sys.argv[3:]
     part, parts = map(int, next((r for r in rest if "/" in r), "1/1").split("/")); grammar = "no-grammar" not in rest
-    system = shots.SYSTEM if which == "shots" else open(os.path.join(HERE, which + ".txt"), encoding="utf-8").read()
-    os.makedirs(os.path.join(HERE, "results"), exist_ok=True); out = open(os.path.join(HERE, "results", f"{name}-{which}-{part}.jsonl"), "w", encoding="utf-8")
-    t = time.time(); ask(system, "Warm-up. Nothing on screen.\n\nUSER SAID: hello", grammar); print(f"{name} {which}: reading the instructions the first time took {time.time() - t:.1f} s", flush=True)
+    read = lambda n: open(os.path.join(HERE, n + ".txt"), encoding="utf-8").read()
+    system = shots.SYSTEM if which == "shots" else read("full") + "\n" + read("extra") if which == "plus" else read(which)
+    todo = cases.NEW if "new" in rest else cases.CASES
+    os.makedirs(os.path.join(HERE, "results"), exist_ok=True); out = open(os.path.join(HERE, "results", f"{name}-{which}{'-new' if 'new' in rest else ''}-{part}.jsonl"), "w", encoding="utf-8")
+    t = time.time(); *_, w = ask(system, "Warm-up. Nothing on screen.\n\nUSER SAID: hello", grammar); print(f"{name} {which}: reading the instructions the first time took {time.time() - t:.1f} s, {w.get('prompt_n')} tokens", flush=True)
     got = []
-    for i, case in enumerate(cases.CASES):
+    for i, case in enumerate(todo):
         if i % parts != part - 1: continue
         said, a, act, tm = ask(system, cases.describe(case[0], case[1]), grammar)
         r = dict(name=name, prompt=which, case=i, screen=case[0], ask=case[1], said=said, right=cases.right(case, a), act=round(act, 2), read=tm.get("prompt_n"), read_speed=round(tm.get("prompt_per_second") or 0, 1), write_speed=round(tm.get("predicted_per_second") or 0, 1), wrote=tm.get("predicted_n"))
         got.append(r); out.write(json.dumps(r) + "\n"); out.flush()
         print(f"{'ok   ' if r['right'] else 'WRONG'} {r['act']:6.2f}s read {r['read']} at {r['read_speed']}/s wrote {r['wrote']} at {r['write_speed']}/s | {case[1]} -> {said[:150]}", flush=True)
     a = [r["act"] for r in got]
-    print(f"TOTAL {name} {which}: right {sum(r['right'] for r in got)}/{len(got)}  first action median {st.median(a):.2f} s, slowest {max(a):.2f} s  new tokens read, median {st.median(r['read'] or 0 for r in got)}", flush=True)
+    print(f"TOTAL {name} {which} {'unseen' if 'new' in rest else ''}: right {sum(r['right'] for r in got)}/{len(got)}  first action median {st.median(a):.2f} s, slowest {max(a):.2f} s  new tokens read, median {st.median(r['read'] or 0 for r in got)}", flush=True)
 
 if __name__ == "__main__": main()

@@ -15,27 +15,25 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: qwen3.5-2b, repo: unsloth/Qwen3.5-2B-GGUF, file: Qwen3.5-2B-Q4_K_M.gguf }
-          - { name: lfm3-1.7b, repo: LiquidAI/LFM3-1.7B-GGUF, file: LFM3-1.7B-QAD-Q4_0.gguf }
           - { name: gemma4-e2b-q4, repo: unsloth/gemma-4-E2B-it-GGUF, file: gemma-4-E2B-it-Q4_0.gguf }
-          - { name: granite4.2-3b, repo: ibm-granite/granite-4.2-3b-GGUF, file: granite-4.2-3b-Q4_0.gguf }
+          - { name: gemma4-e2b-small, repo: unsloth/gemma-4-E2B-it-qat-mobile-GGUF, file: gemma-4-E2B-it-qat-UD-Q2_K_XL.gguf }
     steps:
       - uses: actions/checkout@v4
       - name: Get llama.cpp and the model
         run: |
           mkdir -p llama && curl -sL "https://github.com/ggml-org/llama.cpp/releases/download/$BUILD/llama-$BUILD-bin-macos-arm64.tar.gz" | tar xz --strip-components 1 -C llama
           curl -sL -o model.gguf "https://huggingface.co/${{ matrix.repo }}/resolve/main/${{ matrix.file }}"
-          ls -l model.gguf; du -sh llama
-      - name: Speed on the processor
-        run: llama/llama-bench -m model.gguf -p 512 -n 64 -r 2 --device none -t 3
-      - name: The forty requests
+          ls -l model.gguf; du -sh llama; ls -lL llama/llama-server llama/*.dylib | awk '{s+=$5} END {print s/1e6, "MB of programs"}'
+      - name: The requests
         # The virtual graphics here are slower than the processor, so they're left out.
         run: |
           llama/llama-server -m model.gguf --device none -c 6144 -np 1 --jinja --reasoning-budget 0 --port 8080 > server.txt 2>&1 &
           for i in $(seq 90); do curl -sf localhost:8080/health > /dev/null && break; sleep 1; done
+          python3 bench.py ${{ matrix.name }} shots new || tail -40 server.txt
           python3 bench.py ${{ matrix.name }} shots || tail -40 server.txt
           footprint $(pgrep llama-server) | grep Footprint || true
-          python3 bench.py ${{ matrix.name }} full || tail -40 server.txt
+          python3 bench.py ${{ matrix.name }} plus new || tail -40 server.txt
+          python3 bench.py ${{ matrix.name }} plus || tail -40 server.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: "${{ matrix.name }}", path: results }
@@ -47,7 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4]
+        part: ["1/4", "2/4", "3/4", "4/4", "1/2 new", "2/2 new"]
     steps:
       - uses: actions/checkout@v4
       - name: Get llama.cpp and the model
@@ -55,11 +53,8 @@ jobs:
           mkdir -p llama && curl -sL "https://github.com/ggml-org/llama.cpp/releases/download/$BUILD/llama-$BUILD-bin-ubuntu-arm64.tar.gz" | tar xz --strip-components 1 -C llama
           curl -sL -o model.gguf "https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF/resolve/main/gemma-4-26B-A4B-it-UD-Q3_K_XL.gguf"
           ls -l model.gguf
-      - name: Ten of the forty requests
+      - name: Its share of the requests
         run: |
           llama/llama-server -m model.gguf -c 6144 -np 1 -t 4 --jinja --reasoning-budget 0 --port 8080 > server.txt 2>&1 &
           for i in $(seq 300); do curl -sf localhost:8080/health > /dev/null && break; sleep 1; done
-          python3 bench.py gemma4-26b shots ${{ matrix.part }}/4 no-grammar || tail -40 server.txt
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: { name: "gemma4-26b-${{ matrix.part }}", path: results }
+          python3 bench.py gemma4-26b plus ${{ matrix.part }} no-grammar || tail -40 server.txt
