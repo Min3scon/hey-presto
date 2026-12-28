@@ -4,6 +4,7 @@ mod app;
 mod brain;
 mod ears;
 mod instant;
+mod marks;
 mod names;
 mod os;
 mod pack;
@@ -61,6 +62,26 @@ fn main() -> anyhow::Result<()> {
                 println!("{l}\n    at once: {now:?}\n    AI: {}", if rest.is_empty() || !instant::maybe(l, false) { "-" } else { &rest });
             }
         }
+        // Draws one of each mark for a few seconds.
+        Some("mark") => show(&app::App::new(true)?, |_| {
+            let s = os::screens()[0];
+            let (x, y) = (s[0] + (s[2] - s[0]) / 4, s[1] + (s[3] - s[1]) / 3);
+            marks::draw("circle", [x, y, x + 260, y + 50], &[], "A circle", "", s);
+            marks::draw("arrow", [x + 500, y, x + 640, y + 40], &[], "An arrow", "blue", s);
+            marks::draw("", [x, y + 260, x + 640, y + 400], &[], "Hello from Presto", "green", s);
+            std::thread::sleep(std::time::Duration::from_secs(8));
+        })?,
+        // How long each part of looking takes, over and over. Only looks.
+        Some("slow") => for i in 0..a.get(1).and_then(|n| n.parse().ok()).unwrap_or(20) {
+            let t = std::time::Instant::now();
+            let w = os::windows();
+            let t1 = t.elapsed().as_millis();
+            let n = os::look().elements.len();
+            let t2 = t.elapsed().as_millis();
+            let _ = os::screens().iter().filter_map(|s| os::pixels(*s, 1280)).count();
+            println!("{i}: windows {t1} ms, {n} controls in {} ms, pictures {} ms, in front: {}", t2 - t1, t.elapsed().as_millis() - t2, w.iter().find(|w| w.front).map_or("", |w| w.title.as_str()));
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        },
         Some("see") => {
             let v = act::View::now();
             print!("{}", v.describe(true, ""));

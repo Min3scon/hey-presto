@@ -291,6 +291,7 @@ fn one(said: &str) -> Option<Vec<Action>> {
     let s = other_words(&s);
     let s = s.as_str();
     let mac = cfg!(target_os = "macos");
+    if crate::marks::any() && wipes(s) { return Some(vec![Action::Unmark]) }
     match s {
         "new tab" | "open a new tab" | "open new tab" => return key("ctrl+t"),
         "close tab" | "close this tab" | "close the tab" => return key("ctrl+w"),
@@ -478,6 +479,22 @@ fn slips(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
+/// "Circle the search bar": how to mark it, and what.
+pub fn marks(s: &str) -> Option<(&'static str, &str)> {
+    const HOW: [(&str, &str); 16] = [("circle ", "circle"), ("draw a circle around ", "circle"), ("draw a circle round ", "circle"), ("put a circle around ", "circle"), ("draw a ring around ", "circle"), ("draw a box around ", "box"), ("put a box around ", "box"), ("highlight ", "box"),
+        ("underline ", "underline"), ("draw a line under ", "underline"), ("point to ", "arrow"), ("point at ", "arrow"), ("draw an arrow to ", "arrow"), ("draw an arrow pointing to ", "arrow"), ("draw an arrow pointing at ", "arrow"), ("put an arrow on ", "arrow")];
+    let (what, shape) = HOW.iter().find_map(|(p, h)| Some((s.strip_prefix(p)?, *h)))?;
+    let what = [" on my screen", " on the screen", " on screen", " for me"].iter().find_map(|e| what.strip_suffix(e)).unwrap_or(what);
+    (!what.is_empty()).then_some((shape, what))
+}
+
+/// Asks for the drawings on the screen to go. Only means that while there are some.
+fn wipes(s: &str) -> bool {
+    let verb = ["clear", "remove", "erase", "wipe", "delete", "hide", "get rid of", "rub", "take away"].iter().find_map(|v| s.strip_prefix(v));
+    let what = verb.map(|r| r.trim_start().trim_end_matches(" please").trim_end_matches(" off").trim_end_matches(" out"));
+    what.is_some_and(|w| matches!(w, "" | "it" | "that" | "this" | "them" | "those" | "it all" | "everything" | "the screen" | "my screen") || w.split(' ').count() <= 5 && w.split(' ').any(|w| matches!(w, "drawing" | "drawings" | "mark" | "marks" | "annotations" | "writing" | "circle" | "circles" | "arrow" | "arrows" | "scribbles" | "doodles")))
+}
+
 /// "Click settings" means the one on screen, even if there's an app with that name.
 pub fn points(said: &str) -> bool { let s = clean(said).1; ["click ", "press ", "tap ", "select ", "hit ", "choose "].iter().any(|p| s.starts_with(p)) }
 
@@ -515,7 +532,7 @@ pub fn for_us(said: &str, recent: bool) -> bool {
 /// Could this be about something already on screen? If not, the AI needn't be told what's there.
 pub fn refers(said: &str) -> bool {
     const SELF: &str = " open draw make write create start put play search note remind turn set email message ";
-    const THERE: &str = " this that these those it its here there them they click press tap select tick choose pick page tab tabs button link menu scroll box field form reply screen window windows first second third last next previous top bottom left right close shut switch highlighted selected current another rest everything all every same again more less bigger smaller undo delete remove picture image paste copy rename save fill sign log one ones who whose where which guy man woman person girl boy thumbnail ";
+    const THERE: &str = " this that these those it its here there them they click press tap select tick choose pick page tab tabs button link menu scroll box field form reply screen window windows first second third last next previous top bottom left right close shut switch highlighted selected current another rest everything all every same again more less bigger smaller undo delete remove picture image paste copy rename save fill sign log one ones who whose where which guy man woman person girl boy thumbnail around arrow circle ring highlight underline label point ";
     let s = clean(said).1.replace(['.', '\''], " ");
     let mut words = s.split_whitespace();
     let first = words.next().unwrap_or("");
@@ -602,6 +619,16 @@ mod tests {
         }
         for s in ["google it", "google him then", "search for your keys", "type of thing", "put the kettle on", "put your shoes on", "turn the oven down", "bring your coat up"] { assert!(one(s).is_none(), "{s}: {:?}", one(s)) }
         assert!(format!("{:?}", one("Type I'll be there at 5.")).contains("I'll be there at 5."));
+    }
+
+    #[test]
+    fn knows_when_to_draw_on_the_screen() {
+        assert_eq!(marks("circle the search bar"), Some(("circle", "the search bar")));
+        assert_eq!(marks("draw an arrow pointing to the like button on my screen"), Some(("arrow", "the like button")));
+        assert_eq!(marks("draw a house"), None);
+        for s in ["clear the drawings", "get rid of the circle", "rub that out", "clear my screen", "remove it", "wipe the screen", "clear all the marks please"] { assert!(wipes(s), "{s}") }
+        for s in ["clear my inbox", "remove the first video", "delete this file", "hide the taskbar", "clear up the mess in here"] { assert!(!wipes(s), "{s}") }
+        for s in ["draw a circle around the search button", "write hello on my screen", "where do i click to change the font", "underline the price"] { assert!(refers(s) && maybe(s, false), "{s}") }
     }
 
     #[test]
