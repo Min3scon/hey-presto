@@ -34,6 +34,7 @@ model=sherpa-onnx-nemo-parakeet_tdt_transducer_110m-en-36000-int8
 # The model again with its weights in files of their own, so macOS reads them as needed and the app stays small in memory.
 DYLD_LIBRARY_PATH="$arm:$intel" "target/$(uname -m | sed s/arm64/aarch64/)-apple-darwin/release/hey-presto" pack "target/$model" "$in/Resources/speech"
 cp LICENSE CREDITS.md "$in/Resources/"
+cp assets/bpe.vocab "$in/Resources/speech/"
 
 mkdir -p target/icon.iconset
 for s in 16 32 128 256 512; do

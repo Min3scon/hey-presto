@@ -19,6 +19,7 @@ Copy-Item "$Target\release\sherpa-onnx-c-api.dll", "$Target\release\onnxruntime.
 & "$out\Hey Presto.exe" pack $Model "$out\speech" | Out-Host # without the pipe it wouldn't wait
 if ($LASTEXITCODE) { throw "Packing the speech model failed" }
 Copy-Item "$root\LICENSE", "$root\CREDITS.md" $out
+Copy-Item "$root\assets\bpe.vocab" "$out\speech"
 Compress-Archive $out "$root\dist\Hey-Presto-Windows.zip"
 Get-ChildItem $out -Recurse -File | Measure-Object Length -Sum | ForEach-Object { "app {0:N0} MB" -f ($_.Sum / 1MB) }
 "zip {0:N0} MB" -f ((Get-Item "$root\dist\Hey-Presto-Windows.zip").Length / 1MB)
