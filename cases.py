@@ -111,7 +111,7 @@ CASES = [
     ("maps", "what about on the train", c("maps", "Public transport")),
     ("maps", "now show me the way back", c("maps", "Reverse")),
     ("unsaved", "no I don't need it, bin it", c("unsaved", "Delete") + " | click~delete"),
-    ("settings", "I can't hear anything, where do I change that", c("settings", "Sound")),
+    ("settings", "I can't hear anything, where do I change that", c("settings", "Sound") + f" | mark:{e('settings', 'Sound')}"),
     ("settings", "stop the screen looking so yellow at night", c("settings", "Night Shift", "True Tone")),
     ("blank", "what's fifteen percent of sixty two pounds", r"done~(?i)9\.30?\b|nine pounds (and )?thirty"),
     ("blank", "will it rain in leeds tomorrow", r"url~(?i)leeds|weather | open~(?i)weather|safari"),
@@ -231,8 +231,19 @@ STEPS = [
     ("news", "go on the bbc news and open the lighthouse story", [c("news", "Lighthouse")], [j(do="url", url="https://www.bbc.co.uk/news")]),
     ("chat", "tell sue yes he can borrow it", [], [j(do="type", text="Yes, he can borrow it.", enter=True, id=e("chat", "Type a message"))]),
 ]
-def describe_step(case):
-    screen, said = describe(case[0], case[1]).split("\nUSER SAID: ")
+# Eight more, written before the instructions said anything about carrying on had been tried.
+STEPS2 = [
+    ("cal", "go to the calendar and make a new event", [c("cal", "Create event") + r" | key~(cmd|command)\+n"], [j(do="focus", window="Calendar")]),
+    ("trains", "swap the stations and show me later trains", [c("trains", "Later trains")], [j(do="click", id=e("trains", "Swap"))]),
+    ("tube", "go on youtube and play the garden shed one", [c("tube", "Model railway")], [j(do="url", url="https://www.youtube.com")]),
+    ("mail", "open my email and tell me when the dentist is", ["done~(?i)14|thursday"], [j(do="open", app="Mail")]),
+    ("letter", "write see you on sunday and make it bold", [r"key~(cmd|command)\+a", r"key~(cmd|command)\+b | " + c("letter", "Bold")], [j(do="type", text="See you on Sunday", id="e10")]),
+    ("chat", "send sue a message saying the ladder is in the garage", [], [j(do="type", text="The ladder is in the garage.", enter=True, id=e("chat", "Type a message"))]),
+    ("shop", "find me kettles and only show ones in stock", [], [j(do="type", text="kettle", enter=True, id="e10"), j(do="click", id=e("shop", "In stock"))]),
+    ("iplayer", "turn on the subtitles and carry on with the detective one", [c("iplayer", "Continue watching")], [j(do="click", id=e("iplayer", "Subtitles"))]),
+]
+def describe_step(case, most=30):
+    screen, said = describe(case[0], case[1], most).split("\nUSER SAID: ")
     return f"The screen now:\n{screen}\nDone so far for this:\n" + "\n".join(case[3]) + f"\nCarry on until it's finished.\nUSER SAID: {said}"
 HOW = [" draw ", " circle ", " underline ", " highlight ", " box around ", " arrow ", " point ", " mark ", " on my screen ", " on the screen ", " where is ", " where's ", " where are ", " where do ", " where can ", " how do ", " how can ", " how to ", " teach ", " explain ", " show me how ", " show me where ", " show me which "]
 def shows(said):

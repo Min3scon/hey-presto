@@ -5,29 +5,60 @@ on:
 permissions:
   contents: read
 env:
-  BUILD: b13753
+  # The virtual graphics here are slower than the processor, so they're left out except in the last job.
+  LLAMA_ARG_DEVICE: none
 
 jobs:
-  # The small model on the Mac itself, marked on everything it writes, not only the first line.
-  mac:
+  # The app's own tests, on the branch called free as it is.
+  app:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: free }
+      - run: git log --oneline -1
+      - run: cargo test --locked 2>&1 | tail -80
+        shell: bash -eo pipefail {0}
+
+  # The same with the model on the Mac added, and the real thing downloaded and used by the app's own code.
+  local:
     runs-on: macos-15
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        what: ["steps", "slots"]
+        what: [forty, rest, steps]
     steps:
       - uses: actions/checkout@v4
-      - name: Get llama.cpp and the model
+        with: { ref: free, path: app }
+      - uses: actions/checkout@v4
+        with: { path: tests }
+      - run: cd app && git apply --index ../tests/part2.patch && git diff --cached --stat
+      - run: cd app && cargo test --locked 2>&1 | tail -80
+        shell: bash -eo pipefail {0}
+      - name: The real thing
+        run: cd app && df -h / && PRESTO_ASKS=../tests/asks-${{ matrix.what }}.json cargo test --locked runs_on_the_mac -- --ignored --nocapture
+      - name: Gone once the app has quit
+        run: sleep 2; if pgrep -lx llama-server; then exit 1; else echo "gone after quitting"; fi
+      - name: Gone once the app has crashed
         run: |
-          mkdir -p llama && curl -sL "https://github.com/ggml-org/llama.cpp/releases/download/$BUILD/llama-$BUILD-bin-macos-arm64.tar.gz" | tar xz --strip-components 1 -C llama
-          curl -sL -o model.gguf "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_0.gguf"
-          ls -l model.gguf
-      - name: The requests
-        # The virtual graphics here are slower than the processor, so they're left out.
-        run: |
-          if [ "${{ matrix.what }}" = slots ]; then python3 slots.py; grep -i "checkpoint" server.txt | tail -12; exit; fi
-          llama/llama-server -m model.gguf --device none -c 4096 -np 1 --cache-ram 0 --jinja --reasoning-budget 0 --port 8080 > server.txt 2>&1 &
-          for i in $(seq 90); do curl -sf localhost:8080/health > /dev/null && break; sleep 1; done
-          python3 bench.py qwen3.5-4b local ${{ matrix.what }} early whole || tail -40 server.txt
-          footprint $(pgrep llama-server) | grep Footprint || true
+          cd app && echo '["SCREEN 1280x720\nUSER SAID: what is the capital of portugal"]' > one.json
+          PRESTO_STAY=1 PRESTO_ASKS=one.json cargo test --locked runs_on_the_mac -- --ignored --nocapture > stay.txt 2>&1 &
+          for i in $(seq 300); do grep -q staying app/stay.txt 2>/dev/null && break; sleep 1; done
+          tail -12 app/stay.txt; pgrep -lx llama-server
+          footprint $(pgrep -x llama-server) | grep Footprint || true
+          pkill -9 -f runs_on_the_mac; sleep 2
+          if pgrep -lx llama-server; then exit 1; else echo "gone after a crash"; fi
+          du -sh "$HOME/Library/Application Support/Hey Presto/local"
+
+  # Whether it also works on the graphics part of the chip, as it will on a real Mac.
+  graphics:
+    runs-on: macos-15
+    timeout-minutes: 40
+    env: { LLAMA_ARG_DEVICE: "" }
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: free, path: app }
+      - uses: actions/checkout@v4
+        with: { path: tests }
+      - run: unset LLAMA_ARG_DEVICE; cd app && git apply --index ../tests/part2.patch && PRESTO_ASKS=../tests/asks-few.json cargo test --locked runs_on_the_mac -- --ignored --nocapture

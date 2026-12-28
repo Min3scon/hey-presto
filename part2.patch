@@ -1,0 +1,740 @@
+diff --git a/src/app.rs b/src/app.rs
+index cf71f67..3506906 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -41,7 +41,8 @@ impl Config {
+                 Some(x) => (x.url, x.model) = (a.url, a.model),
+                 None if brain::retired().contains(&a) => {}
+                 // New ones go above the other web services, and below the apps somebody already has.
+-                None => { let i = self.accounts.iter().rposition(|x| x.kind != "key").map_or(0, |i| i + 1); self.accounts.insert(i, a) }
++                None if a.kind == "here" => self.accounts.push(a),
++                None => { let i = self.accounts.iter().rposition(|x| !matches!(x.kind.as_str(), "key" | "here")).map_or(0, |i| i + 1); self.accounts.insert(i, a) }
+             }
+         }
+     }
+@@ -186,7 +187,9 @@ impl App {
+                 let key = a.kind == "key";
+                 let known = me.known.lock().unwrap().iter().find(|k| k.0 == a.label()).map(|k| k.1.clone());
+                 let state = match rest.or(known) { Some(r) => sentence(&r), None if ready && !a.on => "Off".into(), None if ready => "Checking".into(), None if key => sentence(a.wants().unwrap_or("no key yet")), None => "Not installed".into() };
+-                let button = if key { "Paste key" } else if !ready { "Get it" } else if state == "Needs signing in" { "Sign in" } else { "" };
++                let here = a.kind == "here";
++                let state = if here && state == "Not installed" { "By Alibaba, packed by Unsloth".into() } else { state };
++                let button = if here { if ready { "Remove" } else { "Get 2.6 GB" } } else if key { "Paste key" } else if !ready { "Get it" } else if state == "Needs signing in" { "Sign in" } else { "" };
+                 Row { name: a.label().into(), state, on: a.on, ready, button }
+             }).collect();
+             me.show(|u| u.rows = rows);
+@@ -235,6 +238,26 @@ impl App {
+         self.check_accounts(false);
+     }
+ 
++    /// Downloads the model that runs on the Mac, or takes it off again.
++    fn model(self: &Arc<Self>) {
++        if local::ready() {
++            let r = local::remove();
++            self.forget_rest();
++            return match r { Ok(()) => self.say(Mode::Done, "Removed, and 2.6 GB is free again", ""), Err(e) => self.say(Mode::Problem, &e.to_string(), "") }
++        }
++        let state = |s: Option<String>| {
++            { let mut k = self.known.lock().unwrap(); k.retain(|k| k.0 != local::NAME); k.extend(s.map(|s| (local::NAME.into(), s))) }
++            if self.ui.lock().unwrap().panel { self.rows() }
++        };
++        self.say(Mode::Done, "Downloading in the background. You can carry on", "");
++        let so_far = std::cell::Cell::new(u64::MAX);
++        let r = local::get(&|n| if so_far.replace(n) != n { state(Some(format!("Downloading {n}%"))) });
++        // A second press while it's downloading changes nothing.
++        if r.as_ref().is_err_and(|e| e.to_string().contains("already")) { return self.say(Mode::Done, "It's still downloading", "") }
++        state(None);
++        match r { Ok(()) => { self.forget_rest(); self.say(Mode::Done, "The AI on this Mac is ready", "") } Err(e) => self.say(Mode::Problem, &e.to_string(), "") }
++    }
++
+     pub fn click(self: &Arc<Self>, h: Hit) {
+         match h {
+             Hit::Power => if self.ui.lock().unwrap().on { self.off() } else { self.on() },
+@@ -259,6 +282,7 @@ impl App {
+             Hit::First(i) => self.change(|c| if i < c.accounts.len() { let a = c.accounts.remove(i); c.accounts.insert(0, a) }),
+             Hit::Connect(i) => {
+                 let Some(a) = self.cfg.lock().unwrap().accounts.get(i).cloned() else { return };
++                if a.kind == "here" { let me = self.clone(); thread::spawn(move || me.model()); return }
+                 if a.kind == "key" {
+                     match os::clipboard().map(|k| k.trim().to_string()).filter(|k| a.fits(k)) {
+                         // Trying it goes over the web, so not on the drawing thread.
+@@ -554,6 +578,7 @@ impl App {
+                 *self.hold.lock().unwrap() = Instant::now() + Duration::from_millis(if instant::joins(&t) { 1500 } else { 0 });
+                 if self.unnamed(&t) { return }
+                 if let Ok(b) = self.brain.try_lock() { b.warm_up() }
++                if instant::for_us(&t, self.recent()) && self.now.lock().unwrap().is_none() && let (Ok(b), Some(v)) = (self.brain.try_lock(), self.seen()) { b.early(|| v.1.describe(true, "")) }
+                 self.read(&t);
+                 if let Some(w) = instant::newest(&t).filter(|w| w.contains(' ') && instant::for_us(&t, false)) { self.fetch(&w) }
+                 // Always show what was heard, so it's never a mystery whether it's listening.
+diff --git a/src/brain.rs b/src/brain.rs
+index f2e167e..7a402eb 100644
+--- a/src/brain.rs
++++ b/src/brain.rs
+@@ -1,5 +1,5 @@
+ //! Talks to whichever AI account is working, and moves to the next one when a limit is reached.
+-use crate::{instant, marks, os};
++use crate::{instant, local, marks, os};
+ use anyhow::{Result, anyhow, bail};
+ use serde::{Deserialize, Serialize};
+ use serde_json::{Value, json};
+@@ -17,7 +17,7 @@ const EXTRA: &str = include_str!("extra.txt");
+ 
+ #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+ pub struct Account {
+-    /// claude, chatgpt, grok, qwen, kimi, or key for a service reached with an API key.
++    /// claude, chatgpt, grok, qwen, kimi, key for a service reached with an API key, or here for the model on the Mac itself.
+     pub kind: String,
+     #[serde(default)]
+     pub name: String,
+@@ -44,6 +44,7 @@ impl Account {
+         Some(match self.kind.as_str() { "claude" => "claude auth login", "chatgpt" => "codex login", "grok" => "grok login", "qwen" => "qwen auth", "kimi" => "kimi login", _ => return None })
+     }
+     pub fn ready(&self) -> bool {
++        if self.kind == "here" { return local::ready() }
+         match self.program() { Some(p) => find(p).is_some(), None => self.wants().is_none() }
+     }
+     /// The account ID and key somebody pasted. Only Cloudflare needs the ID, and the two are kept together as "ID key".
+@@ -99,12 +100,15 @@ fn own_id(accounts: &str, token: &str) -> Option<String> {
+ }
+ 
+ pub fn everyone() -> Vec<Account> {
+-    vec![
++    let mut all = vec![
+         Account::cli("claude"), Account::cli("chatgpt"), Account::cli("grok"), Account::cli("kimi"), Account::cli("qwen"),
+         Account::key("Cloudflare", "https://api.cloudflare.com/client/v4/accounts/{id}/ai/v1", "@cf/google/gemma-4-26b-a4b-it"),
+         Account::key("OpenRouter", "https://openrouter.ai/api/v1", "google/gemma-4-26b-a4b-it:free"),
+         Account::key("DeepSeek", "https://api.deepseek.com/v1", "deepseek-flash"),
+-    ]
++    ];
++    // Last, for when none of the others can answer.
++    if local::offered() { all.push(Account { name: local::NAME.into(), ..Account::cli("here") }) }
++    all
+ }
+ 
+ /// No longer offered: their terms rule out consumers, or free use in the UK. A key saved earlier still works.
+@@ -353,7 +357,10 @@ fn client() -> &'static ureq::Agent {
+ 
+ /// Any service that speaks the common chat format: Cloudflare, OpenRouter, DeepSeek, or a model on this computer.
+ fn web(a: &Account, past: &[(String, String)], ask: &str, pictures: &[Vec<u8>], stop: &AtomicBool, say: &mut dyn FnMut(&str)) -> Result<()> {
+-    let mut messages = vec![json!({"role":"system","content":told(said(ask))})];
++    let here = a.kind == "here";
++    let mut messages = if here { local::messages() } else { vec![json!({"role":"system","content":told(said(ask))})] };
++    let short = if here { local::trim(ask) } else { String::new() };
++    let (ask, pictures, past) = if here { (short.as_str(), &[][..], &[][..]) } else { (ask, pictures, past) };
+     for (u, r) in past { messages.push(json!({"role":"user","content":u})); messages.push(json!({"role":"assistant","content":r})) }
+     messages.push(if pictures.is_empty() { json!({"role":"user","content":ask}) } else {
+         let mut c = vec![json!({"type":"text","text":ask})];
+@@ -368,6 +375,7 @@ fn web(a: &Account, past: &[(String, String)], ask: &str, pictures: &[Vec<u8>],
+         "OpenRouter" => body["reasoning"] = json!({"effort":"none"}),
+         // It doesn't say how short an answer is cut if nobody asks for a length, and a drawing is long.
+         "Cloudflare" => { body["chat_template_kwargs"] = json!({"enable_thinking":false}); body["max_completion_tokens"] = json!(4000); body["temperature"] = json!(0) }
++        local::NAME => { body["chat_template_kwargs"] = json!({"enable_thinking":false}); body["max_tokens"] = json!(500); body["temperature"] = json!(0); body["grammar"] = json!(local::GRAMMAR) }
+         _ => {}
+     }
+     // Nothing can interrupt a wait for the network, so it happens on its own thread, and "stop" just walks away from it.
+@@ -392,8 +400,8 @@ fn web(a: &Account, past: &[(String, String)], ask: &str, pictures: &[Vec<u8>],
+ 
+ /// Sends a request and hands over the answer line by line, for as long as `line` wants more.
+ fn fetch(a: &Account, mut body: Value, line: impl Fn(String) -> bool) -> Result<()> {
+-    let (id, key) = a.saved();
+-    let at = format!("{}/chat/completions", a.url.trim_end_matches('/').replace("{id}", &id));
++    let (id, key) = if a.kind == "here" { local::up()? } else { a.saved() };
++    let at = format!("{}/chat/completions", if a.kind == "here" { id + "/v1" } else { a.url.trim_end_matches('/').replace("{id}", &id) });
+     let send = |b: &Value| client().post(&at).header("Authorization", format!("Bearer {key}")).send_json(b);
+     loop {
+         // The service may have closed the connection that was kept. No answer has begun, so asking once more is safe.
+@@ -443,6 +451,8 @@ pub fn check(a: &Account, dir: &Path) -> Result<String> {
+         let plan = v["subscriptionType"].as_str().unwrap_or("");
+         return Ok(if plan.is_empty() { "Ready".into() } else { format!("{}{} plan", plan[..1].to_uppercase(), &plan[1..]) });
+     }
++    // Its file was checked when it came, and trying it would fill the memory for nothing.
++    if a.kind == "here" { return Ok("Ready".into()) }
+     let (ask, go) = ("Test. Reply only {\"do\":\"ignore\"}", AtomicBool::new(false));
+     if a.kind == "key" { web(a, &[], ask, &[], &go, &mut |_| {})? } else { once(a, dir, ask, &[], &go, &mut |_| {})? }
+     Ok("Ready".into())
+@@ -519,7 +529,12 @@ impl Brain {
+ 
+     pub fn wait_until_warm(&self) { drop(self.warm.lock()) }
+ 
+-    pub fn cool_down(&self) { if let Ok(mut w) = self.warm.try_lock() { *w = None } }
++    /// Lets the model on the Mac read the screen before it's asked, if it's the one that will be.
++    pub fn early(&self, screen: impl FnOnce() -> String) { if self.usable().next().is_some_and(|a| a.kind == "here") { local::early(screen()) } }
++
++    pub fn cool_down(&self) {
++        if local::offered() { local::stop() }
++        if let Ok(mut w) = self.warm.try_lock() { *w = None } }
+ 
+     /// Sends one request and passes back the reply as it arrives. Tries each account in turn.
+     /// Whether the AI that's next in line can see pictures.
+@@ -558,7 +573,7 @@ impl Brain {
+                     }
+                     r
+                 }
+-                "key" => web(&a, &self.past[self.past.len().saturating_sub(6)..], text, pictures, stop, &mut tell),
++                "key" | "here" => web(&a, &self.past[self.past.len().saturating_sub(6)..], text, pictures, stop, &mut tell),
+                 _ => {
+                     let before = self.past.last().map(|p| format!("(Last request: {} You did: {})\n", said(&p.0), p.1.replace('\n', " "))).unwrap_or_default();
+                     once(&a, &self.dir, &format!("{before}{text}"), pictures, stop, &mut tell)
+@@ -610,6 +625,50 @@ mod tests {
+     use super::*;
+     use std::net::TcpListener;
+ 
++    /// The real thing, on a Mac: gets the model, asks it things, sees it go when it's unused, and leaves it running for the caller to see it stop with this program.
++    #[cfg(target_os = "macos")]
++    #[test]
++    #[ignore = "downloads 2.6 GB"]
++    fn runs_on_the_mac_itself() {
++        let a = Account { name: local::NAME.into(), ..Account::cli("here") };
++        let running = || Command::new("pgrep").args(["-x", "llama-server"]).output().unwrap().status.success();
++        let secs = |t: Instant| t.elapsed().as_secs_f32();
++        let t = Instant::now();
++        if !a.ready() { local::get(&|_| {}).unwrap(); println!("downloaded and checked in {:.0} s", secs(t)) }
++        assert!(a.ready() && !running());
++        let t = Instant::now();
++        local::up().unwrap();
++        println!("qwen3.5-4b app: reading the instructions the first time took {:.1} s", secs(t));
++        let ask = |ask: &str| {
++            let (screen, said) = ask.rsplit_once("\nUSER SAID: ").unwrap();
++            let t = Instant::now();
++            local::early(screen.into());
++            while *local::READ.lock().unwrap() != screen { assert!(secs(t) < 120.0); std::thread::sleep(Duration::from_millis(20)) }
++            let (early, t, mut first, mut got) = (secs(t), Instant::now(), None, String::new());
++            web(&a, &[], ask, &[], &AtomicBool::new(false), &mut |s| { got += s; if got.contains('}') { first.get_or_insert(secs(t)); } }).unwrap();
++            println!("ok     {:.2}s read - at -/s wrote - at -/s | {said} -> {got:?}\n   screen read beforehand in {early:.1} s, all of it in {:.1} s", first.unwrap(), secs(t));
++        };
++        let all: Vec<String> = serde_json::from_str(&std::fs::read_to_string(std::env::var("PRESTO_ASKS").unwrap()).unwrap()).unwrap();
++        for a in &all { ask(a) }
++        // Stop has to free it straight away, even in the middle of reading.
++        let (stop, t) = (Arc::new(AtomicBool::new(false)), Instant::now());
++        let s = stop.clone();
++        std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(300)); s.store(true, Ordering::Relaxed) });
++        web(&a, &[], &all[0].replace("SCREEN", "SCREEN NOW"), &[], &stop, &mut |_| {}).unwrap();
++        println!("stopped in {:.2} s", secs(t) - 0.3);
++        assert!(secs(t) < 0.45);
++        local::REST.store(1, Ordering::Relaxed);
++        let t = Instant::now();
++        while running() { assert!(secs(t) < 40.0); std::thread::sleep(Duration::from_millis(200)) }
++        println!("unloaded");
++        local::REST.store(600, Ordering::Relaxed);
++        let t = Instant::now();
++        ask(&all[0]);
++        println!("and back in {:.1} s", secs(t));
++        assert!(running());
++        if std::env::var_os("PRESTO_STAY").is_some() { println!("staying"); std::thread::sleep(Duration::from_secs(600)) }
++    }
++
+     #[test]
+     fn only_hears_about_marking_when_it_is_wanted() {
+         for s in ["circle the cheapest one", "where do I click to change the font", "write hello on my screen", "how do I print this"] { let t = told(s); assert!(t.contains(r#"{"do":"mark""#) && t.contains(r#"{"do":"unmark""#), "{s}") }
+diff --git a/src/local.rs b/src/local.rs
+new file mode 100644
+index 0000000..1c4d06f
+--- /dev/null
++++ b/src/local.rs
+@@ -0,0 +1,320 @@
++//! A small AI on the Mac itself, for when the online ones are used up or there's no internet. What it's asked never leaves the computer.
++//! The model is Qwen 3.5 4B, made by Alibaba and packed small by Unsloth. llama.cpp runs it.
++
++use crate::{brain::web_client, os};
++use anyhow::{Result, anyhow, bail};
++use serde_json::{Value, json};
++use std::{
++    fs,
++    hash::{DefaultHasher, Hash, Hasher},
++    io::{Read, Seek, SeekFrom, Write},
++    net::TcpListener,
++    path::{Path, PathBuf},
++    process::{Child, Command, Stdio},
++    sync::{
++        Mutex,
++        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
++    },
++    time::{Duration, Instant},
++};
++
++pub const NAME: &str = "On this Mac";
++
++struct File { name: &'static str, url: &'static str, size: u64, sha: &'static str }
++
++/// Each is one fixed version, checked against its SHA-256 before it's used.
++const ENGINE: File = File {
++    name: "llama.tar.gz",
++    url: "https://github.com/ggml-org/llama.cpp/releases/download/b13753/llama-b13753-bin-macos-arm64.tar.gz",
++    size: 17_926_802,
++    sha: "5e08aa00d5271ac2382b47a6da26da26665672712fa42141ba4cf475a6e723b1",
++};
++const MODEL: File = File {
++    name: "model.gguf",
++    url: "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_0.gguf",
++    size: 2_583_221_408,
++    sha: "298fcb5fe7a77ccc79745ae24751560c5ac56874caff4bb39b1f2055bd72b8bb",
++};
++/// A Mac with less room than this needs it for other things.
++const ROOM: u64 = 8_000_000_000;
++/// It takes 3 GB of memory, so it goes after this many seconds unused.
++pub static REST: AtomicU64 = AtomicU64::new(600);
++
++/// Its own short instructions, then worked examples, each a request and its answer.
++const TOLD: &str = include_str!("local.txt");
++
++/// It can only write actions the app knows, up to six of them.
++pub const GRAMMAR: &str = r#"root ::= line ("\n" line){0,5}
++line ::= "{\"do\":" act "}"
++act ::= "\"open\",\"app\":" str | "\"url\",\"url\":" str | "\"play\"," ("\"search\":" | "\"channel\":") str | "\"focus\",\"window\":" str | "\"click\",\"id\":" id | "\"click\",\"name\":" str | "\"click\",\"x\":" num ",\"y\":" num | "\"type\",\"text\":" str (",\"enter\":true")? (",\"id\":" id)? | "\"key\",\"keys\":" str | "\"scroll\",\"by\":" "-"? num | "\"close\",\"id\":" id | "\"close\",\"window\":" str | "\"volume\",\"to\":" num | "\"look\"" | "\"ask\",\"text\":" str | "\"done\",\"say\":" str | "\"ignore\""
++id ::= "\"e" [0-9]{1,3} "\""
++num ::= [0-9]{1,4}
++str ::= "\"" ([^"\\\x00-\x1F] | "\\" ["\\/nt]){1,240} "\""
++"#;
++
++/// Only the Macs with Apple's own chips are quick enough.
++pub fn offered() -> bool { cfg!(all(target_os = "macos", target_arch = "aarch64")) }
++fn home() -> PathBuf { os::data_dir().join("local") }
++fn engine() -> PathBuf { home().join("llama/llama-server") }
++pub fn ready() -> bool { offered() && engine().exists() && home().join(MODEL.name).exists() }
++
++// ---------- getting it ----------
++
++/// Downloads everything, telling how far it is out of a hundred. A download that was cut short goes on from where it stopped.
++pub fn get(tell: &dyn Fn(u64)) -> Result<()> {
++    static BUSY: AtomicBool = AtomicBool::new(false);
++    if BUSY.swap(true, Relaxed) { bail!("It's already downloading") }
++    let r = (|| {
++        let dir = home();
++        fs::create_dir_all(&dir)?;
++        let part = fs::metadata(part(&dir, &MODEL)).map_or(0, |m| m.len());
++        let free = room(&dir)?;
++        if free + part < ROOM { bail!("It needs 8 GB free on this Mac, and there's {:.1} GB", free as f64 / 1e9) }
++        if !engine().exists() {
++            let (packed, new) = (fetch(&dir, &ENGINE, &|_| {})?, dir.join("llama.new"));
++            let _ = fs::remove_dir_all(&new);
++            fs::create_dir_all(&new)?;
++            if !Command::new("/usr/bin/tar").arg("-xzf").arg(&packed).arg("-C").arg(&new).args(["--strip-components", "1"]).status()?.success() { bail!("Couldn't unpack it") }
++            // Better to find out before the big download.
++            if !Command::new(new.join("llama-server")).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()) { bail!("It needs a newer version of macOS") }
++            fs::rename(&new, dir.join("llama"))?;
++            fs::remove_file(packed)?;
++        }
++        let model = fetch(&dir, &MODEL, &|n| tell(n * 100 / MODEL.size))?;
++        Ok(fs::rename(model, dir.join(MODEL.name))?)
++    })();
++    BUSY.store(false, Relaxed);
++    r
++}
++
++/// Takes it off the Mac again.
++pub fn remove() -> Result<()> {
++    *SERVER.lock().unwrap() = None;
++    Ok(fs::remove_dir_all(home())?)
++}
++
++fn part(dir: &Path, f: &File) -> PathBuf { dir.join(format!("{}.part", f.name)) }
++
++/// Bytes free on the disk this folder is on.
++fn room(dir: &Path) -> Result<u64> {
++    let o = Command::new("/bin/df").arg("-Pk").arg(dir).output()?;
++    let t = String::from_utf8_lossy(&o.stdout).into_owned();
++    t.lines().nth(1).and_then(|l| l.split_whitespace().nth(3)?.parse::<u64>().ok()).map(|k| k * 1024).ok_or_else(|| anyhow!("Couldn't tell how much room there is"))
++}
++
++fn sha(p: &Path) -> Result<String> {
++    let o = Command::new("/usr/bin/shasum").args(["-a", "256"]).arg(p).output()?;
++    Ok(String::from_utf8_lossy(&o.stdout).split_whitespace().next().unwrap_or_default().into())
++}
++
++/// Fetches one file, and only keeps it if it's exactly the one expected.
++fn fetch(dir: &Path, f: &File, tell: &dyn Fn(u64)) -> Result<PathBuf> {
++    let at = part(dir, f);
++    let mut to = fs::OpenOptions::new().create(true).write(true).truncate(false).open(&at)?;
++    let mut have = to.seek(SeekFrom::End(0))?;
++    let mut tries = 0;
++    while have < f.size {
++        let before = have;
++        let r = more(f, &mut to, &mut have, tell);
++        // A few tries in a row that bring nothing mean the internet is really gone.
++        tries = if have > before { 0 } else { tries + 1 };
++        if tries > 4 { return Err(r.err().unwrap_or_else(|| anyhow!("The download stopped"))) }
++        if have < f.size { std::thread::sleep(Duration::from_secs(tries)) }
++    }
++    drop(to);
++    if have != f.size || sha(&at)? != f.sha {
++        fs::remove_file(&at)?;
++        bail!("The download was damaged, so it was thrown away. Try again")
++    }
++    Ok(at)
++}
++
++/// Adds what's still missing to the end of the file, for as long as the connection lasts.
++fn more(f: &File, to: &mut fs::File, have: &mut u64, tell: &dyn Fn(u64)) -> Result<()> {
++    let mut r = web_client(40).get(f.url).config().https_only(f.url.starts_with("https:")).build().header("Range", format!("bytes={have}-")).call()?;
++    match r.status().as_u16() {
++        206 => {}
++        200 => { to.set_len(0)?; to.rewind()?; *have = 0 }
++        n => bail!("The download page said no ({n})"),
++    }
++    let (mut from, mut b) = (r.body_mut().as_reader(), vec![0; 1 << 18]);
++    while *have <= f.size {
++        let n = from.read(&mut b)?;
++        if n == 0 { break }
++        to.write_all(&b[..n])?;
++        *have += n as u64;
++        tell(*have);
++    }
++    Ok(())
++}
++
++// ---------- running it ----------
++
++struct Server { child: Child, url: String, key: String, used: Instant }
++
++/// Closing its input is what stops it, so it also stops if this app crashes.
++impl Drop for Server { fn drop(&mut self) { drop(self.child.stdin.take()); let _ = self.child.wait(); } }
++
++static SERVER: Mutex<Option<Server>> = Mutex::new(None);
++/// The screen it has read already, ahead of being asked.
++pub static READ: Mutex<String> = Mutex::new(String::new());
++
++/// Its address and key, once it's running. Nothing else on the Mac can use it without the key.
++pub fn up() -> Result<(String, String)> {
++    let mut s = SERVER.lock().unwrap();
++    if s.as_mut().is_some_and(|s| s.child.try_wait().ok().flatten().is_some()) { *s = None }
++    if s.is_none() {
++        *s = Some(start()?);
++        std::thread::spawn(|| loop {
++            std::thread::sleep(Duration::from_secs(20));
++            let mut s = SERVER.lock().unwrap();
++            if s.as_ref().is_some_and(|s| s.used.elapsed().as_secs() >= REST.load(Relaxed)) { *s = None }
++            if s.is_none() { return }
++        });
++    }
++    let s = s.as_mut().unwrap();
++    s.used = Instant::now();
++    READ.lock().unwrap().clear();
++    Ok((s.url.clone(), s.key.clone()))
++}
++
++/// Gives its memory back. It may still be starting, so this doesn't wait.
++pub fn stop() { std::thread::spawn(|| *SERVER.lock().unwrap() = None); }
++
++fn start() -> Result<Server> {
++    let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
++    let mut b = [0; 16];
++    fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
++    let key: String = b.iter().map(|b| format!("{b:02x}")).collect();
++    let kept = home().join("read");
++    fs::create_dir_all(&kept)?;
++    let mut c = Command::new("/bin/sh");
++    // The shell waits for the model, and stops it once our end of the pipe closes, however that happens.
++    c.args(["-c", r#"exec 3<&0; "$@" < /dev/null & p=$!; { cat > /dev/null; kill -9 $p; } <&3 & wait $p"#, "sh"]).arg(engine()).arg("-m").arg(home().join(MODEL.name));
++    c.args(["-c", "6144", "-np", "1", "--cache-ram", "0", "--jinja", "--reasoning-budget", "0", "--host", "127.0.0.1", "--port", &port.to_string()]).arg("--slot-save-path").arg(&kept);
++    c.env("LLAMA_API_KEY", &key).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
++    let mut s = Server { child: c.spawn()?, url: format!("http://127.0.0.1:{port}"), key, used: Instant::now() };
++    let web = web_client(2);
++    while !web.get(format!("{}/health", s.url)).call().is_ok_and(|r| r.status() == 200) {
++        if s.used.elapsed() > Duration::from_secs(120) || s.child.try_wait()?.is_some() { bail!("The AI on this Mac didn't start") }
++        std::thread::sleep(Duration::from_millis(50));
++    }
++    // Its instructions take it 10 seconds to read, so what it made of them is kept on disk for next time, under a name that changes when they do.
++    let name = { let mut h = DefaultHasher::new(); TOLD.hash(&mut h); format!("{:x}", h.finish()) };
++    let there = kept.join(&name).exists();
++    let slot = |how: &str| post(&s.url, &s.key, &format!("/slots/0?action={how}"), json!({"filename":name}));
++    if there { let _ = slot("restore"); }
++    read(&s.url, &s.key, "")?;
++    if !there { fs::remove_dir_all(&kept)?; fs::create_dir_all(&kept)?; let _ = slot("save"); }
++    Ok(s)
++}
++
++fn post(url: &str, key: &str, to: &str, b: Value) -> Result<Value> {
++    Ok(web_client(120).post(format!("{url}{to}")).header("Authorization", format!("Bearer {key}")).send_json(b)?.body_mut().read_json()?)
++}
++
++/// Has it read everything that comes before the user's words, and write nothing.
++fn read(url: &str, key: &str, screen: &str) -> Result<()> {
++    let mut m = messages();
++    m.push(json!({"role":"user","content":format!("{screen}@@")}));
++    let p = post(url, key, "/apply-template", json!({"messages":m,"chat_template_kwargs":{"enable_thinking":false}}))?;
++    let p = p["prompt"].as_str().and_then(|p| p.rsplit_once("@@")).ok_or_else(|| anyhow!("The AI on this Mac gave no answer"))?.0;
++    post(url, key, "/completion", json!({"prompt":p,"n_predict":0,"cache_prompt":true}))?;
++    Ok(())
++}
++
++/// It reads slowly, so give it the screen while the user is still talking.
++pub fn early(screen: String) {
++    static BUSY: AtomicBool = AtomicBool::new(false);
++    if *READ.lock().unwrap() == screen || BUSY.swap(true, Relaxed) { return }
++    std::thread::spawn(move || {
++        if let Ok((url, key)) = up() && read(&url, &key, trim(&format!("{screen}\nUSER SAID: ")).trim_end()).is_ok() { *READ.lock().unwrap() = screen }
++        BUSY.store(false, Relaxed);
++    });
++}
++
++/// What it's told before each request.
++pub fn messages() -> Vec<Value> {
++    TOLD.trim_end().split("\n---\n").enumerate().map(|(i, t)| json!({"role":match i { 0 => "system", i if i % 2 == 1 => "user", _ => "assistant" },"content":t})).collect()
++}
++
++/// A step that's already been done. A model this small may start a job again from the top, and nobody wants a message sent twice.
++pub fn again(ask: &str, line: &str) -> bool {
++    ask.split_once("Done so far for this:\n").is_some_and(|(_, d)| d.lines().take_while(|l| l.starts_with('{')).any(|l| line.trim().starts_with(l)))
++}
++
++/// The first controls on the screen, then any further down that share a word with what was said. More than that takes it too long to read.
++pub fn trim(ask: &str) -> String {
++    let Some((screen, said)) = ask.rsplit_once("USER SAID: ") else { return ask.into() };
++    let words = |t: &str| -> Vec<String> { t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 2 && !matches!(*w, "the" | "and" | "for" | "this" | "that" | "one" | "open" | "you")).map(|w| w.trim_end_matches('s').to_string()).collect() };
++    let want = words(said);
++    let control = |l: &str| l.strip_prefix('e').is_some_and(|l| l.starts_with(|c: char| c.is_ascii_digit()));
++    let (mut seen, mut keep, mut also) = (0, String::new(), vec![]);
++    for l in screen.lines() {
++        seen += control(l) as usize;
++        if !control(l) || seen <= 30 { keep += l; keep.push('\n') } else if words(l).iter().any(|w| want.contains(w)) { also.push(l) }
++    }
++    if !also.is_empty() { keep += "FURTHER DOWN:\n"; for l in also.iter().take(10) { keep += l; keep.push('\n') } }
++    format!("{keep}USER SAID: {said}")
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn its_examples_are_ones_the_app_can_do() {
++        let m = messages();
++        assert_eq!(m[0]["role"], "system");
++        assert_eq!(m.last().unwrap()["role"], "assistant");
++        for m in m.iter().filter(|m| m["role"] == "assistant") { for l in m["content"].as_str().unwrap().lines() { assert!(crate::act::read(l).is_some(), "{l}") } }
++    }
++
++    #[test]
++    fn reads_the_top_of_the_screen_and_what_was_named() {
++        let list: String = (1..60).map(|i| format!("e{i} link \"Story {i}{}\" @5,{i}\n", if i == 50 { " Lighthouses" } else { "" })).collect();
++        let t = trim(&format!("SCREEN 1x1\nCONTROLS in the front window:\n{list}\nUSER SAID: open the lighthouse one"));
++        assert!(t.contains("e30 link") && !t.contains("e31 link") && !t.contains("e59 link"));
++        assert!(t.ends_with("FURTHER DOWN:\ne50 link \"Story 50 Lighthouses\" @5,50\nUSER SAID: open the lighthouse one"), "{t}");
++        // What it reads early is how the real request begins.
++        let early = trim(&format!("SCREEN 1x1\nCONTROLS in the front window:\n{list}\nUSER SAID: "));
++        assert!(t.starts_with(early.trim_end().trim_end_matches("USER SAID:").trim_end()));
++        assert_eq!(trim("SCREEN 1x1\n\nUSER SAID: hi"), "SCREEN 1x1\n\nUSER SAID: hi");
++    }
++
++    #[test]
++    fn never_does_a_step_twice() {
++        let ask = "CONTROLS in the front window:\nDone so far for this:\n{\"do\":\"click\",\"id\":\"e1\"}\nCarry on until it's finished.\nUSER SAID: x";
++        assert!(again(ask, "{\"do\":\"click\",\"id\":\"e1\"}\n") && !again(ask, "{\"do\":\"click\",\"id\":\"e12\"}") && !again("USER SAID: x", "{\"do\":\"click\",\"id\":\"e1\"}"));
++    }
++
++    /// A download page that sends at most `cut` bytes at a time.
++    #[cfg(target_os = "macos")]
++    fn page(all: &'static [u8], cut: usize) -> &'static str {
++        use std::io::{BufRead, BufReader};
++        let l = TcpListener::bind("127.0.0.1:0").unwrap();
++        let at = format!("http://{}/f", l.local_addr().unwrap());
++        std::thread::spawn(move || for s in l.incoming() {
++            let mut s = s.unwrap();
++            let from = BufReader::new(s.try_clone().unwrap()).lines().map(|l| l.unwrap()).take_while(|l| !l.is_empty()).filter_map(|l| l.to_lowercase().strip_prefix("range: bytes=").and_then(|r| r.trim_end_matches('-').parse::<usize>().ok())).last().unwrap();
++            let rest = &all[from..];
++            let _ = write!(s, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\n\r\n", rest.len());
++            let _ = s.write_all(&rest[..rest.len().min(cut)]);
++        });
++        Box::leak(at.into_boxed_str())
++    }
++
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn a_download_goes_on_after_a_cut_and_a_wrong_one_is_thrown_away() {
++        let dir = std::env::temp_dir().join(format!("presto-get-{}", std::process::id()));
++        fs::create_dir_all(&dir).unwrap();
++        let mut f = File { name: "abc", url: page(b"abc", 1), size: 3, sha: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" };
++        assert_eq!(fs::read(fetch(&dir, &f, &|_| {}).unwrap()).unwrap(), b"abc");
++        fs::remove_file(part(&dir, &f)).unwrap();
++        f.sha = "0";
++        assert!(fetch(&dir, &f, &|_| {}).unwrap_err().to_string().contains("damaged") && !part(&dir, &f).exists());
++        assert!(room(&dir).unwrap() > 1_000_000);
++        fs::remove_dir_all(dir).unwrap();
++    }
++}
+diff --git a/src/local.txt b/src/local.txt
+new file mode 100644
+index 0000000..83ba1d4
+--- /dev/null
++++ b/src/local.txt
+@@ -0,0 +1,152 @@
++You work the user's Mac for them, by voice. Each message gives the windows, the controls in the front window (id, kind, name, value, place) and what the user said. Reply with JSON only: one line for each thing they asked for, in order. That's nearly always ONE line. Never add a step they didn't ask for.
++click a control: {"do":"click","id":...}
++type in a box: {"do":"type","text":...,"enter":true,"id":...}
++answer a question, reading the answer from the list if it's there: {"do":"done","say":...}
++open a web page or a search: {"do":"url","url":...}
++open an app: {"do":"open","app":...}
++bring another window to the front: {"do":"focus","window":...}
++press a shortcut: {"do":"key","keys":"cmd+..."}
++see the new screen, when there's more to do on what you just opened: {"do":"look"}
++before sending, paying or deleting: {"do":"ask","text":...}
++the words were said to someone else in the room: {"do":"ignore"}
++When the message says "Done so far", those steps are finished. Never write them again: only what's left, or {"do":"done","say":...} if nothing is.
++The user won't say a control's exact name: pick the one that means the same, and copy its id. A question gets an answer in "say", not a click. To answer a message, open that message first. Free money and prize messages are scams, so say so.
++---
++SCREEN 1280x720
++WINDOWS (* is in front, then the most recently used first):
++*"What's on - Regal Cinema" (Safari)
++"Notes" (Notes)
++The user's mouse is at 500,300
++CONTROLS in the front window:
++e1 button "Go back" @140,52
++e4 edit "smart search field" value "regal.example/whats-on" @640,52
++e6 tab "What's on - Regal Cinema" selected
++e7 tab "Recipes - Lemon drizzle"
++e9 link "Paddington Returns, U, 1 hr 40 min, 14:15 and 17:00" @300,200
++e10 link "The Last Harbour, 15, 2 hr 20 min, 19:30" @300,260
++e11 link "Dinosaur Island, PG, 1 hr 55 min, 16:10" @300,320
++e14 button "Large print" @1100,96
++e15 menu "Date: Today" @1000,140
++
++USER SAID: I fancy the film with the bear
++---
++{"do":"click","id":"e9"}
++---
++USER SAID: what time's the dinosaur one
++---
++{"do":"done","say":"It is on at 16:10."}
++---
++USER SAID: is the garden centre open on sunday
++---
++{"do":"url","url":"https://www.google.com/search?q=garden+centre+sunday+opening+times"}
++---
++USER SAID: how many grams in an ounce
++---
++{"do":"done","say":"About 28 grams."}
++---
++USER SAID: go to the cake recipe I had open
++---
++{"do":"click","id":"e7"}
++---
++SCREEN 1280x720
++WINDOWS (* is in front, then the most recently used first):
++*"Notes" (Notes)
++"What's on - Regal Cinema" (Safari)
++The user's mouse is at 210,410
++CONTROLS in the front window:
++e2 button "New Note" @400,52
++e3 button "Delete" @440,52
++e5 edit "Search" @1180,52
++e8 item "Gas bill, 84 pounds, due 3 May" @200,150
++e12 item "Birthday ideas for Tom, telescope, walking boots" @200,210
++e13 item "Garage, MOT booked Tuesday 9am, ask about brakes" selected @200,270
++e16 document "Note" value "MOT booked Tuesday 9am, ask about brakes" @800,400
++
++USER SAID: what was I going to get tom
++---
++{"do":"done","say":"A telescope or walking boots."}
++---
++USER SAID: bring up the one with what I owe for gas
++---
++{"do":"click","id":"e8"}
++---
++USER SAID: hang on Dave I'm just coming down
++---
++{"do":"ignore"}
++---
++USER SAID: put that back how it was
++---
++{"do":"key","keys":"cmd+z"}
++---
++USER SAID: go back a page and make the print bigger
++---
++{"do":"click","id":"e1"}
++{"do":"click","id":"e14"}
++---
++USER SAID: open my notes and find the garage
++---
++{"do":"focus","window":"Notes"}
++{"do":"look"}
++---
++The screen now:
++SCREEN 1280x720
++WINDOWS (* is in front, then the most recently used first):
++*"Notes" (Notes)
++"What's on - Regal Cinema" (Safari)
++The user's mouse is at 210,410
++CONTROLS in the front window:
++e2 button "New Note" @400,52
++e3 button "Delete" @440,52
++e5 edit "Search" @1180,52
++e8 item "Gas bill, 84 pounds, due 3 May" @200,150
++e12 item "Birthday ideas for Tom, telescope, walking boots" @200,210
++e13 item "Garage, MOT booked Tuesday 9am, ask about brakes" selected @200,270
++e16 document "Note" value "MOT booked Tuesday 9am, ask about brakes" @800,400
++
++Done so far for this:
++{"do":"focus","window":"Notes"}
++Carry on until it's finished.
++USER SAID: open my notes and find the garage
++---
++{"do":"click","id":"e13"}
++---
++The screen now:
++SCREEN 1280x720
++WINDOWS (* is in front, then the most recently used first):
++*"Notes" (Notes)
++The user's mouse is at 400,52
++CONTROLS in the front window:
++e2 button "New Note" @400,52
++e16 document "Note" value "Milk and eggs" @800,400
++
++Done so far for this:
++{"do":"click","id":"e2"}
++{"do":"type","text":"Milk and eggs","id":"e16"}
++Carry on until it's finished.
++USER SAID: make a new note saying milk and eggs
++---
++{"do":"done","say":"I have written it down."}
++---
++The screen now:
++SCREEN 1280x720
++WINDOWS (* is in front, then the most recently used first):
++*"What's on - Regal Cinema" (Safari)
++"Notes" (Notes)
++The user's mouse is at 500,300
++CONTROLS in the front window:
++e1 button "Go back" @140,52
++e4 edit "smart search field" value "regal.example/whats-on" @640,52
++e6 tab "What's on - Regal Cinema" selected
++e7 tab "Recipes - Lemon drizzle"
++e9 link "Paddington Returns, U, 1 hr 40 min, 14:15 and 17:00" @300,200
++e10 link "The Last Harbour, 15, 2 hr 20 min, 19:30" @300,260
++e11 link "Dinosaur Island, PG, 1 hr 55 min, 16:10" @300,320
++e14 button "Large print" @1100,96
++e15 menu "Date: Today" @1000,140
++
++Done so far for this:
++{"do":"click","id":"e14"}
++Carry on until it's finished.
++USER SAID: make the print bigger and open the dinosaur one
++---
++{"do":"click","id":"e11"}
+diff --git a/src/main.rs b/src/main.rs
+index e683d5b..0205c42 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -4,6 +4,7 @@ mod app;
+ mod brain;
+ mod ears;
+ mod instant;
++mod local;
+ mod marks;
+ mod names;
+ mod os;
+diff --git a/src/ui.rs b/src/ui.rs
+index 9c11d37..816f4a4 100644
+--- a/src/ui.rs
++++ b/src/ui.rs
+@@ -297,7 +297,10 @@ mod tests {
+ 
+     #[test]
+     fn what_a_key_still_needs_fits_beside_its_button() {
+-        for s in ["Still needs the account ID", "Used up for today"] { assert!(132.0 + width(s, 17.0, false) + 12.0 < PANEL - 56.0 - 62.0 - width("Paste key", 16.0, true) - 24.0, "{s}") }
++        let fits = |s: &str, button: &str| assert!(132.0 + width(s, 17.0, false) + 12.0 < PANEL - 56.0 - 62.0 - width(button, 16.0, true) - 24.0, "{s}");
++        for s in ["Still needs the account ID", "Used up for today"] { fits(s, "Paste key") }
++        fits("By Alibaba, packed by Unsloth", "Get 2.6 GB");
++        assert!(width("On this Mac", 20.0, true) + 12.0 < 132.0);
+     }
+ 
+     /// Run with PRESTO_ICON set to a folder to save the app's icon.

@@ -65,10 +65,24 @@ press a shortcut: {"do":"key","keys":"cmd+..."}
 see the new screen, when there's more to do on what you just opened: {"do":"look"}
 before sending, paying or deleting: {"do":"ask","text":...}
 the words were said to someone else in the room: {"do":"ignore"}
+When the message says "Done so far", those steps are finished. Never write them again: only what's left, or {"do":"done","say":...} if nothing is.
 The user won't say a control's exact name: pick the one that means the same, and copy its id. A question gets an answer in "say", not a click. To answer a message, open that message first. Free money and prize messages are scams, so say so."""
 # The same, with each screen shown only the first time.
 TURNS = [(u if i == 0 else "USER SAID: " + u.split("USER SAID: ")[1], a) for scr in (A, B) for i, (u, a) in enumerate([x for x in SHOTS if x[0].startswith(scr)])]
+def step(screen, done, said): return "The screen now:\n" + screen.split("\nUSER SAID: ")[0] + "\nDone so far for this:\n" + "\n".join(done) + "\nCarry on until it's finished.\nUSER SAID: " + said
+C = """SCREEN 1280x720
+WINDOWS (* is in front, then the most recently used first):
+*"Notes" (Notes)
+The user's mouse is at 400,52
+CONTROLS in the front window:
+e2 button "New Note" @400,52
+e16 document "Note" value "Milk and eggs" @800,400
+
+USER SAID: """
 MORE = TURNS + [
     ("USER SAID: go back a page and make the print bigger", '{"do":"click","id":"e1"}\n{"do":"click","id":"e14"}'),
     ("USER SAID: open my notes and find the garage", '{"do":"focus","window":"Notes"}\n{"do":"look"}'),
+    (step(B, ['{"do":"focus","window":"Notes"}'], "open my notes and find the garage"), '{"do":"click","id":"e13"}'),
+    (step(C, ['{"do":"click","id":"e2"}', '{"do":"type","text":"Milk and eggs","id":"e16"}'], "make a new note saying milk and eggs"), '{"do":"done","say":"I have written it down."}'),
+    (step(A, ['{"do":"click","id":"e14"}'], "make the print bigger and open the dinosaur one"), '{"do":"click","id":"e11"}'),
 ]
