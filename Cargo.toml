@@ -9,7 +9,7 @@ description = "Talk to your computer. It does it."
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-cpal = "0.16"
+cpal = "0.17"
 sherpa-onnx = { version = "2.0.4", default-features = false, features = ["shared"] }
 tiny-skia = "0.11"
 ab_glyph = "0.2"

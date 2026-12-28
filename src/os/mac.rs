@@ -229,6 +229,7 @@ pub fn load_apps() {
     for d in ["/Applications", "/System/Applications", "/System/Cryptexes/App/System/Applications"] { add(Path::new(d), true, &mut v) }
     add(&home().join("Applications"), true, &mut v);
     *APPS.lock().unwrap() = v;
+    list().iter().for_each(wake);
 }
 
 pub fn app_names() -> Vec<String> {
@@ -248,6 +249,7 @@ pub fn open_app(name: &str) -> Result<()> {
     let mut found = None;
     until(10_000, || { found = list().into_iter().find(ours); found.is_some() });
     let w = found.ok_or_else(|| anyhow!("{label} didn't open a window"))?;
+    wake(&w);
     if !until(500, || front().is_some_and(|f| ours(&f))) { raise(&w)? }
     // Answering a question means it has finished starting and will take clicks and keys.
     if hands().is_ok() { until(2000, || ax::<AXUIElement>(&app(w.pid), "AXFocusedWindow").is_some()); }
@@ -286,14 +288,25 @@ fn page(e: &AXUIElement) -> Option<Vec<Ax>> {
     (!v.is_empty()).then_some(v)
 }
 
+/// Chrome, and apps built from it, only describe what's inside them once asked to. It takes them a moment, so this is also done early.
+fn wake(w: &W) {
+    let chrome = ["Chrome", "Edge", "Brave", "Opera", "Vivaldi"].iter().any(|n| w.app.contains(n));
+    set(&app(w.pid), if chrome { "AXEnhancedUserInterface" } else { "AXManualAccessibility" }, CFBoolean::new(true));
+}
+
+/// Several facts about a control in one question.
+fn many(e: &AXUIElement, want: &CFArray<CFString>) -> Option<Vec<CFRetained<CFType>>> {
+    let mut v = null::<CFArray>();
+    unsafe { e.copy_multiple_attribute_values(want.as_opaque(), AXCopyMultipleAttributeOptions(0), NonNull::from(&mut v)) };
+    Some(unsafe { CFRetained::cast_unchecked::<CFArray<CFType>>(CFRetained::from_raw(NonNull::new(v.cast_mut())?)) }.to_vec())
+}
+
 /// The controls in a window, nearest the top first. Stops at 200 or a quarter of a second, whichever is sooner.
 fn scan(w: &W) -> Vec<Element> {
     let end = Instant::now() + Duration::from_millis(250);
     let want = strings(&["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXPosition", "AXSize", "AXSelected", "AXChildren"]);
     let a = app(w.pid);
-    // Chrome, and apps built from it, only describe what's inside them once they've been asked.
-    ax::<CFString>(&a, "AXRole");
-    set(&a, "AXManualAccessibility", CFBoolean::new(true));
+    wake(w);
     let mut out: Vec<Element> = vec![];
     // Each with the area it can be seen through, whether it is in a web page or a tab bar, and the control still waiting for a name.
     let mut todo: VecDeque<(Ax, Rect, bool, bool, Option<usize>)> = VecDeque::new();
@@ -301,10 +314,7 @@ fn scan(w: &W) -> Vec<Element> {
     if let Some(c) = ax(&a, "AXMenuBar") { todo.push_back((c, display(w.rect).1, false, false, None)) }
     while let Some((e, clip, web, tabs, owner)) = todo.pop_front() {
         if out.len() >= 200 || Instant::now() > end { break }
-        let mut v = null::<CFArray>();
-        unsafe { e.copy_multiple_attribute_values(want.as_opaque(), AXCopyMultipleAttributeOptions(0), NonNull::from(&mut v)) };
-        let Some(v) = NonNull::new(v.cast_mut()) else { continue };
-        let v = unsafe { CFRetained::cast_unchecked::<CFArray<CFType>>(CFRetained::from_raw(v)) }.to_vec();
+        let Some(v) = many(&e, &want) else { continue };
         let (role, sub) = (text(&v[0]), text(&v[1]));
         let (role, sub, r, on) = (role.as_str(), sub.as_str(), rect(&v[5], &v[6]), yes(&v[7]));
         let kind = match role {
@@ -377,7 +387,7 @@ pub fn pixels(area: [i32; 4], w: i32) -> Option<(i32, i32, Vec<u8>)> {
 pub fn canvas() -> Option<[i32; 4]> {
     let w = front()?;
     let all = scan(&w);
-    let r = if all.iter().any(|e| e.kind == "document") {
+    let r = if all.iter().any(|e| matches!(e.kind, "document" | "tab")) {
         // None while the page is still loading, so the caller tries again.
         all.iter().filter(|e| e.kind == "image").map(|e| e.rect).max_by_key(|r| (r[2] - r[0]) * (r[3] - r[1]))?
     } else {
@@ -677,7 +687,7 @@ mod tests {
     /// Needs the internet as well.
     #[test]
     #[ignore]
-    fn uses_a_browser() {
+    fn works_in_a_browser() {
         init();
         load_apps();
         for b in ["Safari", "Google Chrome"] {
@@ -686,7 +696,7 @@ mod tests {
                 std::process::Command::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome").args(["--no-first-run", "--no-default-browser-check", u]).stderr(std::process::Stdio::null()).spawn().unwrap();
             };
             go("https://en.wikipedia.org/wiki/Train");
-            open_app(b).unwrap();
+            if b == "Safari" { open_app(b).unwrap() }
             until(20_000, || windows().iter().any(|w| w.front && w.title.contains("Train")));
             sleep(Duration::from_secs(3));
             let t = Instant::now();
@@ -708,10 +718,11 @@ mod tests {
 
     fn tree(e: &Ax, deep: usize, n: &mut usize) {
         *n += 1;
-        if deep > 22 || *n > 260 { return }
+        if deep > 9 || *n > 70 { return }
         let s = |k| ax::<CFString>(e, k).map(|s| s.to_string().chars().take(40).collect::<String>()).unwrap_or_default();
         let kids = list_of(e, "AXChildren");
-        println!("{}{} {} t{:?} d{:?} v{:?} {} kids", " ".repeat(deep), s("AXRole"), s("AXSubrole"), s("AXTitle"), s("AXDescription"), s("AXValue"), kids.len());
+        let m = many(e, &strings(&["AXRole", "AXPosition", "AXSize", "AXChildren"]));
+        println!("{}{} {} t{:?} d{:?} v{:?} {} kids, many {:?}", " ".repeat(deep), s("AXRole"), s("AXSubrole"), s("AXTitle"), s("AXDescription"), s("AXValue"), kids.len(), m.map(|m| (text(&m[0]), rect(&m[1], &m[2]), m[3].clone().downcast().map(each).map(|k| k.len()))));
         for k in kids.iter().take(12) { tree(k, deep + 1, n) }
     }
 }
