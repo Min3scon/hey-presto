@@ -52,6 +52,15 @@ fn main() -> anyhow::Result<()> {
                 println!("{l}\n    at once: {now:?}\n    AI: {}", if rest.is_empty() || !instant::maybe(l, false) { "-" } else { &rest });
             }
         }
+        // Draws one of each mark for a few seconds.
+        Some("mark") => show(&app::App::new(true)?, |_| {
+            let s = os::screens()[0];
+            let (x, y) = (s[0] + (s[2] - s[0]) / 4, s[1] + (s[3] - s[1]) / 3);
+            marks::draw("circle", [x, y, x + 260, y + 50], &[], "A circle", "", s);
+            marks::draw("arrow", [x + 500, y, x + 640, y + 40], &[], "An arrow", "blue", s);
+            marks::draw("", [x, y + 260, x + 640, y + 400], &[], "Hello from Presto", "green", s);
+            std::thread::sleep(std::time::Duration::from_secs(8));
+        })?,
         // How long each part of looking takes, over and over. Only looks.
         Some("slow") => for i in 0..a.get(1).and_then(|n| n.parse().ok()).unwrap_or(20) {
             let t = std::time::Instant::now();
