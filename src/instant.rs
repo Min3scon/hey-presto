@@ -187,6 +187,12 @@ pub fn parse(said: &str) -> Option<Vec<Action>> {
     (rest.is_empty() && !a.is_empty()).then_some(a)
 }
 
+/// The address of a site known by name.
+pub fn site(name: &str) -> Option<&'static str> {
+    let n = name.to_lowercase().replace(' ', "");
+    SITES.iter().find(|s| s.0.replace(' ', "") == n).map(|s| s.1)
+}
+
 /// One step on its own.
 /// Everyday ways of saying things, turned into the one the rules below know.
 fn other_words(s: &str) -> String {
@@ -303,11 +309,11 @@ fn one(said: &str) -> Option<Vec<Action>> {
         let x = x.strip_prefix("the ").or_else(|| x.strip_prefix("my ")).or_else(|| x.strip_prefix("up ")).unwrap_or(x);
         let x = x.strip_suffix(" app").or_else(|| x.strip_suffix(" website")).unwrap_or(x);
         let names = os::app_names();
-        let site = SITES.iter().find(|y| y.0.replace(' ', "") == x.replace(' ', ""));
+        let site = site(x);
         if let Some(i) = os::best_match(x, &names.iter().map(String::as_str).collect::<Vec<_>>()) {
             if site.is_none() || names[i].to_lowercase() == x { return Some(vec![Action::Open { app: names[i].clone() }]) }
         }
-        if let Some((_, u)) = site { return url(*u) }
+        if let Some(u) = site { return url(u) }
         // A name of more than three words is more likely to be several steps run together.
         if x.split(" dot ").next().unwrap_or("").split(' ').count() > 3 { continue }
         let host = x.replace(" dot ", ".").replace(' ', "");

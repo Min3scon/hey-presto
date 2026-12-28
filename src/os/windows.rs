@@ -247,7 +247,9 @@ pub fn load_apps() {
                 let Some(it) = one[0].take() else { break };
                 let text = |kind| it.GetDisplayName(kind).ok().and_then(|p| { let s = p.to_string().ok(); CoTaskMemFree(Some(p.0 as _)); s });
                 if let (Some(name), Some(id)) = (text(SIGDN_NORMALDISPLAY), text(SIGDN_PARENTRELATIVEPARSING)) {
-                    if !name.to_lowercase().contains("uninstall") { v.push(App { name, id }) }
+                    // Chrome's own shortcut to a site is slower than the site's address, and opens a tab instead of a window.
+                    let shortcut = id.contains("_crx_") && crate::instant::site(&name).is_some();
+                    if !shortcut && !name.to_lowercase().contains("uninstall") { v.push(App { name, id }) }
                 }
             }
         }
@@ -296,14 +298,16 @@ fn open(name: &str, another: bool) -> Result<()> {
     };
     if let Some(h) = of_app(&label).filter(|_| !another) { return raise(h) }
     let id = id.ok_or_else(|| anyhow!("{name} isn't installed on this PC"))?;
-    let before = list();
+    let (before, was) = (list(), unsafe { GetForegroundWindow() });
     unsafe {
         SendInput(&[INPUT { r#type: INPUT_MOUSE, ..Default::default() }], size_of::<INPUT>() as i32);
         let r = ShellExecuteW(None, w!("open"), &HSTRING::from(format!("shell:AppsFolder\\{id}")), None, None, SW_SHOWNORMAL);
         if r.0 as isize <= 32 { bail!("Windows couldn't start {label}") }
     }
     let mut new = None;
-    until(10_000, || { new = of_app(&label).filter(|h| !before.contains(h)).or_else(|| list().into_iter().find(|h| !before.contains(h))); new.is_some() });
+    until(10_000, || { new = of_app(&label).filter(|h| !before.contains(h)).or_else(|| list().into_iter().find(|h| !before.contains(h)))
+        // Some come back in a window they already had.
+        .or_else(|| Some(unsafe { GetForegroundWindow() }).filter(|h| *h != was && real_window(*h))); new.is_some() });
     let h = new.ok_or_else(|| anyhow!("{label} didn't open a window"))?;
     unsafe { WaitForInputIdleOf(h) };
     if unsafe { GetForegroundWindow() } != h { let _ = raise(h); }
