@@ -110,7 +110,12 @@ fn room(by: Rect, w: i32, h: i32, gap: i32, area: Rect) -> Rect {
 /// Marks what's at `on`, or draws `line`, and writes `text` beside it. With no shape, the text is written in `on` itself.
 pub fn draw(shape: &str, on: Rect, line: &[Pt], text: &str, color: &str, area: Rect) {
     if TAKEN.lock().unwrap().len() >= MOST { return }
-    if !any() { watch() }
+    let first = !any();
+    put(shape, on, line, text, color, area);
+    if first && any() { watch() }
+}
+
+fn put(shape: &str, on: Rect, line: &[Pt], text: &str, color: &str, area: Rect) {
     let c = colour(color);
     let size = ((area[2] - area[0]).min(area[3] - area[1]) as f32 / 27.0).clamp(24.0, 80.0);
     let w = size / 8.0;

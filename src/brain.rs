@@ -145,14 +145,16 @@ impl Warm {
         let mut spoke = false;
         // Claude Code takes most of a second to close each answer, and there's no need to wait for that.
         let mut owed = std::mem::take(&mut self.owed);
-        let (mut last, mut again) = (Instant::now(), false);
+        let (mut last, mut again, mut cut) = (Instant::now(), false, false);
+        // The first answer of all has Claude Code itself to wait for.
+        let quiet = Duration::from_secs(if self.turns == 1 { 10 } else { 3 });
         loop {
             if stop.load(Ordering::Relaxed) && stopped.is_none() {
                 stopped = Some(Instant::now());
                 self.send(json!({"type":"control_request","request_id":format!("stop{}", self.turns),"request":{"subtype":"interrupt"}}))?;
             }
             if stopped.is_some_and(|t| t.elapsed() > Duration::from_secs(3)) { bail!("Claude didn't stop in time") }
-            if stopped.is_none() && last.elapsed() > Duration::from_secs(3) && !again {
+            if stopped.is_none() && last.elapsed() > quiet && (!again || spoke) {
                 // It has gone quiet. Cut it off, then carry on from what it did or ask once more.
                 self.send(json!({"type":"control_request","request_id":format!("quiet{}", self.turns),"request":{"subtype":"interrupt"}}))?;
                 owed += 1;
@@ -168,10 +170,16 @@ impl Warm {
             };
             let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
             match v["type"].as_str() {
-                Some("result") if owed > 0 => { owed -= 1; last = Instant::now() }
+                Some("result") if owed > 0 => { owed -= 1; last = Instant::now(); if stopped.is_some() { stopped = Some(last) } }
                 _ if owed > 0 => {}
+                // A stop sent while the last answer was still closing missed this one, so send it again now that it has begun.
+                Some("stream_event") if stopped.is_some() && !cut => {
+                    cut = true;
+                    self.send(json!({"type":"control_request","request_id":format!("cut{}", self.turns),"request":{"subtype":"interrupt"}}))?;
+                }
                 Some("stream_event") if spoke && stopped.is_none() && v["event"]["type"] == "message_stop" => { self.owed = 1; return Ok(()) }
-                Some("stream_event") => { last = Instant::now(); if let Some(t) = v["event"]["delta"]["text"].as_str() { spoke = true; if stopped.is_none() { say(t) } } }
+                // The step it asked for is carried out inside `say`, which may take a while, so the quiet starts after it.
+                Some("stream_event") => { if let Some(t) = v["event"]["delta"]["text"].as_str() { spoke = true; if stopped.is_none() { say(t) } } last = Instant::now() }
                 Some("result") => {
                     if stopped.is_some() { return Ok(()) }
                     if v["is_error"].as_bool() == Some(true) { bail!("{}", v["result"].as_str().or(v["errors"][0].as_str()).unwrap_or("Claude had a problem")) }
@@ -210,6 +218,9 @@ fn once(a: &Account, dir: &Path, ask: &str, pictures: &[Vec<u8>], stop: &AtomicB
     let mut c = command(&p, dir);
     if a.kind == "grok" && grok_lapsed() { bail!("Grok needs login") }
     let shot = dir.join("screen.jpg");
+    struct Gone<'a>(&'a Path);
+    impl Drop for Gone<'_> { fn drop(&mut self) { let _ = std::fs::remove_file(self.0); } }
+    let _gone = Gone(&shot);
     if let Some(p) = pictures.first() { std::fs::write(&shot, p)? }
     let full = format!("{}\n\n{ask}", system());
     let mut stdin = Some(full.clone());
@@ -349,10 +360,13 @@ impl Brain {
         if self.accounts != a { self.accounts = a; self.resting.clear(); *self.warm.lock().unwrap() = None }
     }
 
-    fn order(&self) -> Vec<Account> {
+    /// Whether an account is ready takes a look at the disk, so it's only asked of as many as are needed.
+    fn usable(&self) -> impl Iterator<Item = &Account> {
         let now = Instant::now();
-        self.accounts.iter().filter(|a| a.on && a.ready() && !self.resting.iter().any(|r| r.0 == a.label() && r.1 > now)).cloned().collect()
+        self.accounts.iter().filter(move |a| a.on && !self.resting.iter().any(|r| r.0 == a.label() && r.1 > now) && a.ready())
     }
+
+    fn order(&self) -> Vec<Account> { self.usable().cloned().collect() }
 
     /// Leave this account alone for a while, so later requests don't wait for it to fail again.
     pub fn rest(&mut self, label: &str, why: &str) -> &'static str {
@@ -368,7 +382,7 @@ impl Brain {
 
     /// Start Claude in the background if it's next in line, so it's ready by the time the user finishes speaking.
     pub fn warm_up(&self) {
-        let Some(a) = self.order().first().filter(|a| a.kind == "claude").cloned() else { return };
+        let Some(a) = self.usable().next().filter(|a| a.kind == "claude").cloned() else { return };
         let (w, dir) = (self.warm.clone(), self.dir.clone());
         std::thread::spawn(move || {
             let mut w = w.lock().unwrap();
@@ -383,7 +397,7 @@ impl Brain {
 
     /// Sends one request and passes back the reply as it arrives. Tries each account in turn.
     /// Whether the AI that's next in line can see pictures.
-    pub fn sees(&self) -> bool { self.order().first().is_some_and(|a| a.kind == "claude") }
+    pub fn sees(&self) -> bool { self.usable().next().is_some_and(|a| a.kind == "claude") }
 
     /// `plain` is for a question that has nothing to do with the screen.
     pub fn ask(&mut self, text: &str, pictures: &[Vec<u8>], plain: bool, stop: &AtomicBool, say: &mut dyn FnMut(&str)) -> Result<()> {
@@ -431,8 +445,8 @@ impl Brain {
                     if self.past.len() > 20 { self.past.remove(0); }
                     return Ok(());
                 }
-                // Part of the job may already be done, so another AI must not start it again.
-                Err(e) if !got.is_empty() => return Err(e),
+                // Part of the job may already be done, so another AI must not start it again. Nor may one that was told to stop.
+                Err(e) if !got.is_empty() || stop.load(Ordering::Relaxed) => return Err(e),
                 Err(e) => {
                     why = e.to_string();
                     self.rest(a.label(), &why);

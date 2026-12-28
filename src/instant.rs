@@ -46,6 +46,7 @@ const SITES: &[(&str, &str)] = &[
     ("twitter", "https://x.com"), ("x", "https://x.com"), ("tiktok", "https://www.tiktok.com"), ("chatgpt", "https://chatgpt.com"),
     ("chat gpt", "https://chatgpt.com"), ("claude", "https://claude.ai"), ("grok", "https://grok.com"), ("wikipedia", "https://en.wikipedia.org"),
     ("strava", "https://www.strava.com"), ("linkedin", "https://www.linkedin.com"), ("whatsapp", "https://web.whatsapp.com"),
+    ("guardian", "https://www.theguardian.com"), ("imdb", "https://www.imdb.com"), ("etsy", "https://www.etsy.com"), ("national rail", "https://www.nationalrail.co.uk"),
 ];
 
 fn number(s: &str) -> Option<i32> {

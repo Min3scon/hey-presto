@@ -217,8 +217,8 @@ fn by_title(name: &str) -> Option<HWND> {
     // A window that's waiting on its own question box can't take part.
     let all: Vec<HWND> = list().into_iter().filter(|h| unsafe { IsWindowEnabled(*h).as_bool() }).collect();
     all.iter().copied().find(|h| title(*h).to_lowercase() == n)
-        .or_else(|| all.iter().copied().find(|h| title(*h).to_lowercase().contains(&n)))
-        .or_else(|| of_app(name))
+        .or_else(|| of_app(name).filter(|h| all.contains(h)))
+        .or_else(|| all.iter().copied().find(|h| super::has_words(&title(*h), name)))
 }
 
 pub fn focus(name: &str) -> Result<()> {
@@ -490,6 +490,9 @@ pub fn canvas() -> Option<[i32; 4]> {
 }
 
 // ---------- doing ----------
+
+/// The name of the box that typing goes into.
+pub fn focused_name() -> String { uia().and_then(|a| unsafe { Ok(a.GetFocusedElement()?.CurrentName()?.to_string()) }).unwrap_or_default() }
 
 pub fn password_focused() -> bool {
     uia().and_then(|a| unsafe { Ok(a.GetFocusedElement()?.CurrentIsPassword()?.as_bool()) }).unwrap_or(false)
