@@ -8,7 +8,9 @@ pub use self::{windows::*, windows_ui::{Hooks, only_one, point, quit, repaint, r
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
-pub use self::mac::*;
+mod mac_ui;
+#[cfg(target_os = "macos")]
+pub use self::{mac::*, mac_ui::{Hooks, only_one, point, quit, repaint, run}};
 
 pub type Pt = [i32; 2];
 
