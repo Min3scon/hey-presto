@@ -404,7 +404,10 @@ fn web(a: &Account, past: &[(String, String)], ask: &str, pictures: &[Vec<u8>], 
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         };
-        if let Some(Ok(v)) = l.strip_prefix("data:").map(|d| serde_json::from_str::<Value>(d.trim())) && let Some(t) = v["choices"][0]["delta"]["content"].as_str() {
+        let v = l.strip_prefix("data:").and_then(|d| serde_json::from_str::<Value>(d.trim()).ok()).unwrap_or_default();
+        // Some say they've reached a limit in the middle of an answer that began well.
+        if let Some(e) = v["error"]["message"].as_str() { bail!("{} {e}", v["error"]["code"]) }
+        if let Some(t) = v["choices"][0]["delta"]["content"].as_str() {
             if here { let new = steps.more(t); if !new.is_empty() { say(&new) } } else { say(t) }
         }
         // The step it asked for is carried out inside `say`, which may take a while, so the quiet starts after it.
@@ -584,6 +587,9 @@ impl Brain {
     /// Whether the AI that's next in line can see pictures.
     pub fn sees(&self) -> bool { self.usable().next().is_some_and(|a| matches!(a.kind.as_str(), "claude" | "chatgpt")) }
 
+    /// Whether asking again as more is heard is free. With Claude it is, near enough, but it would use up a small daily allowance.
+    pub fn eager(&self) -> bool { self.usable().next().is_some_and(|a| a.kind == "claude") }
+
     /// `plain` is for a question that has nothing to do with the screen.
     pub fn ask(&mut self, text: &str, pictures: &[Vec<u8>], plain: bool, stop: &AtomicBool, say: &mut dyn FnMut(&str)) -> Result<()> {
         let mut why = String::new();
@@ -648,6 +654,8 @@ impl Brain {
                 Ok(()) => {
                     self.used = a.label().into();
                     if a.kind == "key" { *self.reached.lock().unwrap() = Some((self.used.clone(), Instant::now())) }
+                    // One that was stopped part way, because more was said, has nothing to remember.
+                    if stop.load(Ordering::Relaxed) { return Ok(()) }
                     self.past.push((format!("USER SAID: {}", said(text)), got));
                     if self.past.len() > 20 { self.past.remove(0); }
                     return Ok(());

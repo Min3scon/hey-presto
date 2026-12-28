@@ -151,6 +151,9 @@ impl View {
         found
     }
 
+    /// The button at this place on the picture, if it can do something that can't be undone.
+    pub fn risk(&self, x: f64, y: f64) -> Option<String> { let p = self.real(x, y); self.screen.elements.iter().find(|e| careful(e) && holds(e.rect, p)).map(|e| e.name.clone()) }
+
     fn real(&self, x: f64, y: f64) -> Pt {
         [self.screen.area[0] + (x * self.scale) as i32, self.screen.area[1] + (y * self.scale) as i32]
     }
@@ -254,6 +257,8 @@ pub struct Doer<'a> {
     pub tell: &'a dyn Fn(&str),
     /// The user has said yes to the risky step, or asked for it in plain words.
     pub allowed: bool,
+    /// The question they said yes to, or nothing.
+    pub asked: &'a str,
     /// May a command be run in a terminal?
     pub run: bool,
     pub canvas: Option<[i32; 4]>,
@@ -331,17 +336,21 @@ fn named(want: &str, all: Vec<Element>) -> Option<Element> {
     all.into_iter().filter_map(|e| Some((fit(want, &e.name)?, e))).min_by_key(|x| x.0).map(|x| x.1)
 }
 
-/// Money, deleting for good, and letting somebody or something in. A yes to anything else doesn't cover these.
-const SERIOUS: &[&str] = &["pay", "buy", "purchase", "order", "transfer", "checkout", "donate", "book", "delete", "erase", "format", "allow", "grant", "authorise", "authorize", "permission", "permissions", "access", "payment"];
+/// Money and deleting for good.
+const SERIOUS: &[&str] = &["pay", "pays", "paying", "payment", "buy", "buying", "purchase", "order", "transfer", "checkout", "donate", "book", "money", "invoice", "spend", "refund", "delete", "deleting", "erase", "format", "empty", "wipe", "command"];
+/// Letting somebody or something in.
+const ACCESS: &[&str] = &["allow", "grant", "authorise", "authorize", "permission", "permissions", "access"];
 
-pub fn serious(name: &str) -> bool {
-    let n = name.to_lowercase();
+/// Something a yes to anything else doesn't cover.
+pub fn serious(text: &str) -> bool {
+    let n = text.to_lowercase();
     let w: Vec<&str> = n.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    w.len() <= 12 && w.iter().any(|x| SERIOUS.contains(x)) && !w.iter().any(|x| x.starts_with("cookie"))
+    // Cookie notices are allowed all day long.
+    n.contains(['£', '$', '€']) || w.iter().any(|x| SERIOUS.contains(x)) || w.iter().any(|x| ACCESS.contains(x)) && !w.iter().any(|x| x.starts_with("cookie"))
 }
 
 /// Is this a button that lets somebody or something in?
-fn admits(name: &str) -> bool { serious(name) && name.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|x| matches!(x, "allow" | "grant" | "authorise" | "authorize" | "permission" | "access")) }
+fn admits(name: &str) -> bool { let n = name.to_lowercase(); n.split_whitespace().count() <= 12 && serious(&n) && n.split(|c: char| !c.is_alphanumeric()).any(|x| ACCESS.contains(&x)) }
 
 /// Does a yes to this question cover pressing this? One yes is enough for the whole job, except for something serious that wasn't in the question.
 pub fn agreed(question: &str, name: &str) -> bool { !serious(name) || plain(question).contains(&plain(name)) }
@@ -546,7 +555,7 @@ impl Doer<'_> {
                 self.wait(4000, || { found = named(want, os::look().elements); found.is_some() });
                 let e = found.ok_or_else(|| anyhow!("There's nothing called \"{want}\" on screen"))?;
                 // Being allowed to press "Send" doesn't stretch to "Send payment".
-                if careful(&e) && !(self.allowed && plain(&e.name) == plain(want)) { return Ok(Next::Ask(format!("Press \"{}\"?", e.name))) }
+                if careful(&e) && !(self.allowed && (plain(&e.name) == plain(want) || !self.asked.is_empty()) && (self.asked.is_empty() || agreed(self.asked, &e.name))) { return Ok(Next::Ask(format!("Press \"{}\"?", e.name))) }
                 self.press(&e, *count, *right)?
             }
             Action::Click { x: Some(x), y: Some(y), count, right, .. } => {
@@ -652,8 +661,9 @@ impl Doer<'_> {
                     if !kept.as_ref().is_some_and(|k| k.same(r, *size)) { *kept = Some(Board::new(r, *size, first.as_deref().unwrap_or("a1"))?) }
                 }
                 let b = kept.as_mut().ok_or_else(|| anyhow!("Say where the grid is, with \"at\" and \"size\""))?;
-                for p in b.points(go)? {
-                    if !self.allowed && let Some(e) = self.view.screen.elements.iter().find(|e| careful(e) && holds(e.rect, p)) { return Ok(Next::Ask(format!("Press \"{}\"?", e.name))) }
+                // Moves aren't button presses, so a yes to something else never covers a button under one. The ones waiting in "then" count too.
+                for p in b.points(&then.values().fold(go.clone(), |all, v| all + " " + v))? {
+                    if let Some(e) = self.view.screen.elements.iter().find(|e| careful(e) && holds(e.rect, p) && !plain(self.asked).contains(&plain(&e.name))) { return Ok(Next::Ask(format!("Press \"{}\"?", e.name))) }
                 }
                 return b.play(go, then, &|| self.stopped(), self.tell).map(news)
             }
@@ -700,6 +710,7 @@ mod tests {
         for n in ["Pay now", "Buy", "Place order", "Delete account", "Allow", "Grant access", "Authorize Spotify", "Allow this app to access your files"] { assert!(!agreed("Yes to \"Send it to Sam?\". Carry on.", n), "{n}") }
         // Unless that was the question.
         assert!(agreed("Yes to \"Press \"Allow\"?\". Carry on.", "Allow") && agreed("Yes to \"Delete the old photos?\". Carry on.", "Delete"));
+        for q in ["Shall I pay the £240 invoice to Acme with the Visa card that's saved on this computer now?", "Send £50 to Sam?", "Send money to Sam?", "Empty the Recycle Bin?", "Order the cookies from Tesco?", "Run that command?"] { assert!(serious(q), "{q}") }
         assert!(serious("Give Zoom permission to use the camera?") && !serious("Send it to Sam?") && !serious("Allow all cookies"));
         assert!(admits("Allow") && !admits("Buy") && asked_for("click allow", "Allow") && !asked_for("open the camera page", "Allow"));
     }

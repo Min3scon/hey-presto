@@ -18,10 +18,15 @@ pub struct Board {
     mine: Vec<usize>,
     /// This one wants pieces dragged.
     drags: bool,
+    /// It's somebody else's turn.
+    theirs: bool,
 }
 
 /// The one being played on, kept from one of the AI's replies to the next.
 pub static BOARD: Mutex<Option<Board>> = Mutex::new(None);
+
+/// More squares than this changing at once isn't a move. It's a new board, or something else in front of it.
+const MOST: usize = 6;
 
 #[derive(Debug, PartialEq, Clone)]
 enum Step { Tap(usize), Put(usize, String), Move(usize, usize), Answer(Option<[usize; 2]>) }
@@ -42,7 +47,7 @@ fn changed(a: &Look, b: &Look) -> Vec<usize> {
 impl Board {
     pub fn new(at: [i32; 4], size: [usize; 2], first: &str) -> Result<Self> {
         if !(1..=26).contains(&size[0]) || !(1..=60).contains(&size[1]) || at[2] - at[0] < 8 * size[0] as i32 || at[3] - at[1] < 8 * size[1] as i32 { bail!("That isn't a grid") }
-        let mut b = Self { at, size, first: split(first).unwrap_or([1, 1]), was: vec![], mine: vec![], drags: false };
+        let mut b = Self { at, size, first: split(first).unwrap_or([1, 1]), was: vec![], mine: vec![], drags: false, theirs: false };
         b.was = b.look();
         Ok(b)
     }
@@ -127,7 +132,7 @@ impl Board {
 
     fn shift(&mut self, a: usize, b: usize) -> Result<()> {
         let before = self.look();
-        let seen = |me: &mut Self, l: Look| { me.was = l; me.mine = vec![a, b] };
+        let seen = |me: &mut Self, l: Look| { me.was = l; me.mine = vec![a, b]; me.theirs = true };
         if !self.drags {
             os::tap(self.centre(a));
             self.settled(&before, &[a], 60);
@@ -154,6 +159,8 @@ impl Board {
     }
 
     fn run(&mut self, steps: &[Step], stop: &dyn Fn() -> bool) -> Result<End> {
+        // Nothing to play, so how the board looked after our last move still stands. They may have answered already.
+        if steps.is_empty() { return Ok(End::Fine) }
         let own: Vec<usize> = steps.iter().filter_map(|s| match s { Step::Tap(i) | Step::Put(i, _) => Some(*i), _ => None }).collect();
         // Moves that don't depend on each other go at full speed, and any that didn't take are done again.
         if own.len() == steps.len() && own.iter().enumerate().all(|(n, i)| !own[..n].contains(i)) {
@@ -165,10 +172,10 @@ impl Board {
                 let left: Vec<&Step> = steps.iter().zip(&own).filter(|(_, i)| !c.contains(i) && before.get(**i).is_some_and(|b| !b.is_empty())).map(|s| s.0).collect();
                 if steps.len() > 1 && left.len() + 1 >= steps.len() && steps.iter().all(|s| matches!(s, Step::Put(..))) { bail!("Typing put nothing in the squares") }
                 // When most show no change, pressing them just doesn't show, as on a calculator.
-                if left.is_empty() || left.len() * 2 > steps.len() { break }
+                if left.is_empty() || left.len() * 2 >= steps.len() { break }
                 for s in left { if stop() { bail!("Stopped") } self.touch(s, 60) }
             }
-            self.mine = own;
+            (self.mine, self.theirs) = (own, false);
             self.was = self.look();
             return Ok(End::Fine)
         }
@@ -179,7 +186,7 @@ impl Board {
                 Step::Move(a, b) => self.shift(*a, *b)?,
                 Step::Answer(want) => match self.answer(stop, 8)? {
                     None => return Ok(End::Lost),
-                    Some(c) => if want.is_some_and(|w| !w.iter().all(|i| c.contains(i))) { return Ok(self.other(&c)) }
+                    Some(c) => if c.len() > MOST || want.is_some_and(|w| !w.iter().all(|i| c.contains(i))) { return Ok(self.other(&c)) }
                 },
                 _ => {
                     let before = self.look();
@@ -187,6 +194,7 @@ impl Board {
                     if let (true, Step::Tap(i) | Step::Put(i, _)) = (shows, s) { shows = self.settled(&before, &[*i], 350).is_some() }
                     self.was = self.look();
                     self.mine.clear();
+                    self.theirs = false;
                 }
             }
         }
@@ -195,7 +203,7 @@ impl Board {
 
     fn other(&self, c: &[usize]) -> End {
         // So much at once is a new board or something over it, which needs a proper look.
-        if c.len() > 6 { return End::Lost }
+        if c.len() > MOST { return End::Lost }
         End::Told(format!("They answered with something you hadn't prepared for. Squares that look different since your last move: {}. Work out what they did, then give one grid line with your next move, another with \"then\", and look.", c.iter().map(|i| self.name(*i)).collect::<Vec<_>>().join(" ")))
     }
 
@@ -205,23 +213,22 @@ impl Board {
         let n = steps.iter().filter(|s| !matches!(s, Step::Answer(_))).count();
         if n > 0 { tell(&if n > 1 { format!("Making {n} moves") } else { format!("Playing {}", go.replace('>', " to ").replace('=', ": ")) }) }
         let home = os::cursor();
-        let r = (|| {
-            match self.run(&steps, stop)? { End::Fine => {} e => return Ok(e) }
-            if then.is_empty() { return Ok(End::Fine) }
-            os::to(home);
-            self.replies(then, stop, tell)
-        })();
-        os::to(home);
-        r
+        let r = self.run(&steps, stop);
+        if n > 0 { os::to(home) }
+        match r? { End::Fine if !then.is_empty() => self.replies(then, stop, tell), e => Ok(e) }
     }
 
     fn replies(&mut self, then: &BTreeMap<String, String>, stop: &dyn Fn() -> bool, tell: &dyn Fn(&str)) -> Result<End> {
         tell("Waiting for their move");
         let Some(c) = self.answer(stop, 30)? else { return Ok(End::Lost) };
+        // Anything could be on screen by now, so nothing prepared may be pressed.
+        if c.len() > MOST { return Ok(End::Lost) }
         let Some((k, v)) = then.iter().find(|(k, _)| self.pair(k.trim_matches(['(', ')'])).is_ok_and(|p| p.iter().all(|i| c.contains(i)))) else { return Ok(self.other(&c)) };
         tell(&format!("Playing {}", v.replace('>', " to ")));
-        let steps = self.steps(v)?;
-        match self.run(&steps, stop)? { End::Fine => {} e => return Ok(e) }
+        let (steps, home) = (self.steps(v)?, os::cursor());
+        let r = self.run(&steps, stop);
+        os::to(home);
+        match r? { End::Fine => {} e => return Ok(e) }
         Ok(End::Told(format!("They played {k}, and you have already answered {v} from your list. It's their turn. Give one grid line with only \"then\", ready for what they're likeliest to do next, and look.")))
     }
 
@@ -229,14 +236,14 @@ impl Board {
     pub fn wait(&mut self, stop: &dyn Fn() -> bool) -> Result<End> { Ok(match self.answer(stop, 8)? { Some(c) => self.other(&c), None => End::Lost }) }
 
     /// Is somebody else expected to move now?
-    pub fn moved(&self) -> bool { self.mine.len() == 2 }
+    pub fn moved(&self) -> bool { self.theirs }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn board(cols: usize, rows: usize, first: &str) -> Board { Board { at: [100, 50, 900, 850], size: [cols, rows], first: split(first).unwrap(), was: vec![], mine: vec![], drags: false } }
+    fn board(cols: usize, rows: usize, first: &str) -> Board { Board { at: [100, 50, 900, 850], size: [cols, rows], first: split(first).unwrap(), was: vec![], mine: vec![], drags: false, theirs: false } }
 
     #[test]
     fn squares_are_found_from_any_side() {
