@@ -47,7 +47,7 @@ Claude is the one it's built around and tested with. It stays ready in the backg
 - **Just talk.** It listens while the bar says "Listening", and ignores conversation that isn't meant for it. If it gets that wrong, turn on **Only answer to "Presto"** in settings.
 - **Change your mind.** "Actually, make it blue" or "except the first one" adds to what it's doing.
 - **Stop it.** Say "stop" or press Esc.
-- **Turn it off.** Press the orange button, or Ctrl+Alt+Space on Windows.
+- **Turn it off.** Press the orange button, or Ctrl+Alt+Space (Ctrl+Option+Space on a Mac).
 
 It asks before it sends, posts, pays, buys or deletes, and it won't type into password boxes. It finds those buttons by name, so it can miss one. Keep an eye on it with anything that matters.
 

@@ -108,7 +108,7 @@ impl App {
         } else { self.turn.fetch_add(1, Relaxed); }
     }
 
-    pub fn paint(&self, k: f32) -> Painted { let u = self.ui.lock().unwrap().clone(); paint_all(&u, k) }
+    pub fn paint(&self, k: f32, room: f32) -> Painted { let u = self.ui.lock().unwrap().clone(); paint_all(&u, k, room) }
 
     pub fn place(&self, p: Option<os::Pt>) -> Option<os::Pt> {
         let mut c = self.cfg.lock().unwrap();

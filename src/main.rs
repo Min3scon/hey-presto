@@ -61,7 +61,7 @@ fn main() -> anyhow::Result<()> {
 
 fn window(p: &std::sync::Arc<app::App>) -> anyhow::Result<()> {
     let (x, y, z) = (p.clone(), p.clone(), p.clone());
-    os::run(os::Hooks { paint: Box::new(move |k| x.paint(k)), click: Box::new(move |h| y.click(h)), place: Box::new(move |at| z.place(at)) })
+    os::run(os::Hooks { paint: Box::new(move |k, room| x.paint(k, room)), click: Box::new(move |h| y.click(h)), place: Box::new(move |at| z.place(at)) })
 }
 
 /// Shows the bar while a test runs, then closes.
