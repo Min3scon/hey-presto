@@ -793,11 +793,16 @@ mod tests {
             let ready = until(20_000, || { found = canvas(); found.is_some() });
             println!("{b}: canvas {found:?}");
             if let Some(c) = found {
-                // Which corners of a zigzag survive, by the pause after pressing and the rest on each corner.
-                for (row, (down, rest)) in [(0, 20), (0, 20), (0, 50), (100, 20), (100, 50), (0, 20), (100, 20), (200, 35)].into_iter().enumerate() {
-                    if row == 1 { sleep(Duration::from_secs(4)) }
-                    let y = c[1] + 12 + row as i32 * 46;
-                    let zig: Vec<Pt> = (0..13).map(|i| [c[0] + 30 + i * 50, y + i % 2 * 30]).collect();
+                // Which corners of the first zigzag on a fresh page survive, by the wait before pressing and the pause after.
+                for (row, (settle, down)) in [(1000, 0), (0, 250), (0, 0), (1000, 0), (0, 250), (0, 0), (400, 0), (0, 0)].into_iter().enumerate() {
+                    if row > 0 {
+                        go("https://jspaint.app");
+                        sleep(Duration::from_millis(700)); // the page before it has a picture in the same place
+                        until(20_000, || windows().iter().any(|w| w.front && w.title.starts_with("JS Paint")));
+                        if !until(20_000, || canvas().is_some()) { println!("no picture"); continue }
+                    }
+                    sleep(Duration::from_millis(settle));
+                    let zig: Vec<Pt> = (0..13).map(|i| [c[0] + 30 + i * 50, c[1] + 150 + i % 2 * 30]).collect();
                     mouse(CGEventType::MouseMoved, zig[0], 0);
                     sleep(Duration::from_millis(3));
                     mouse(CGEventType::LeftMouseDown, zig[0], 1);
@@ -807,16 +812,16 @@ mod tests {
                             mouse(CGEventType::LeftMouseDragged, [zig[i - 1][0] + 50 * s / 3, zig[i - 1][1] + (zig[i][1] - zig[i - 1][1]) * s / 3], 1);
                             sleep(Duration::from_micros(2500));
                         }
-                        sleep(Duration::from_millis(rest));
+                        sleep(Duration::from_millis(20));
                     }
                     mouse(CGEventType::LeftMouseUp, zig[12], 1);
                     sleep(Duration::from_millis(600));
                     let (w, _, px) = pixels(c, c[2] - c[0]).unwrap();
                     let kept: String = zig.iter().map(|p| if (-2..3).any(|a| (-2..3).any(|b| px[(((p[1] - c[1] + a) * w + p[0] - c[0] + b) * 4) as usize] < 128)) { '#' } else { '.' }).collect();
-                    println!("{b}: pause {down} rest {rest}: {kept}");
+                    println!("{b}: settle {settle} pause {down}: {kept} {:?}", front().map(|w| w.title));
                 }
-                let _ = std::process::Command::new("/usr/sbin/screencapture").args(["-x", &format!("shots/{b} zigzags.png")]).status();
-                for _ in 0..8 { keys("cmd+z").unwrap(); sleep(Duration::from_millis(300)) }
+                keys("cmd+z").unwrap();
+                sleep(Duration::from_millis(500));
                 stroke(&[[c[0] + 40, c[1] + 40], [c[2] - 40, c[3] - 40], [c[2] - 40, c[1] + 40]], |_| true).unwrap();
                 sleep(Duration::from_millis(500));
                 assert_eq!(canvas(), Some(c), "{b}: lost the picture once it was drawn on");
