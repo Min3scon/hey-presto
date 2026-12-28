@@ -314,7 +314,7 @@ fn scan(w: &W) -> Vec<Element> {
     if let Some(c) = ax(&a, "AXMenuBar") { todo.push_back((c, display(w.rect).1, false, false, None)) }
     while let Some((e, clip, web, tabs, owner)) = todo.pop_front() {
         if out.len() >= 200 || Instant::now() > end { break }
-        let Some(v) = many(&e, &want) else { continue };
+        let Some(v) = many(&e, &want) else { #[cfg(test)] println!("    (no answer, web {web})"); continue };
         let (role, sub) = (text(&v[0]), text(&v[1]));
         let (role, sub, r, on) = (role.as_str(), sub.as_str(), rect(&v[5], &v[6]), yes(&v[7]));
         let kind = match role {
@@ -352,6 +352,7 @@ fn scan(w: &W) -> Vec<Element> {
             "AXTable" | "AXOutline" => Some(list_of(&e, "AXVisibleRows")).filter(|v| !v.is_empty()),
             _ => None,
         }.unwrap_or_else(|| v[8].clone().downcast().map(each).unwrap_or_default());
+        #[cfg(test)] if matches!(role, "AXScrollArea" | "AXWebArea") { println!("    ({role} {r:?} {} kids, {:?} left)", kids.len(), end - Instant::now()) }
         let clip = if matches!(role, "AXScrollArea" | "AXWebArea") { overlap(clip, r) } else { clip };
         todo.extend(kids.into_iter().map(|k| (k, clip, web || role == "AXWebArea", role == "AXTabGroup", mine)));
     }
@@ -596,7 +597,10 @@ pub fn esc_down() -> bool {
 
 // ---------- programs and secrets ----------
 
-pub fn quiet(_: &mut std::process::Command) {}
+/// An app opened from the Finder isn't told about these folders, and some AI companies' apps need Node from there.
+pub fn quiet(c: &mut std::process::Command) {
+    c.env("PATH", format!("/opt/homebrew/bin:/usr/local/bin:{}", std::env::var("PATH").unwrap_or_default()));
+}
 
 /// Nothing to do: if this app dies its end of a helper's input closes, and the helper stops when it sees that.
 pub fn tie(_: &std::process::Child) {}
@@ -663,13 +667,13 @@ mod tests {
         click([(box_.rect[0] + box_.rect[2]) / 2, (box_.rect[1] + box_.rect[3]) / 2], 1, false);
         sleep(Duration::from_millis(50));
         assert_eq!(cursor(), here);
-        type_text("Héllo wörld, this is longer than one key press 🎉\nline two");
+        type_text("Héllo wörld, this is longer than one key press 🎉\nLine two");
         sleep(Duration::from_millis(400));
-        assert_eq!(ax::<CFString>(&box_.handle.0, "AXValue").unwrap().to_string(), "Héllo wörld, this is longer than one key press 🎉\nline two");
+        assert_eq!(ax::<CFString>(&box_.handle.0, "AXValue").unwrap().to_string(), "Héllo wörld, this is longer than one key press 🎉\nLine two");
         keys("cmd+a").unwrap();
         keys("cmd+c").unwrap();
         sleep(Duration::from_millis(300));
-        assert!(clipboard().unwrap().ends_with("line two"));
+        assert!(clipboard().unwrap().ends_with("Line two"));
         assert!(!password_focused());
         show("maximise").unwrap();
         sleep(Duration::from_millis(400));
@@ -690,6 +694,7 @@ mod tests {
     fn works_in_a_browser() {
         init();
         load_apps();
+        let mut lost = vec![];
         for b in ["Safari", "Google Chrome"] {
             let go = |u: &str| if b == "Safari" { open_url(u).unwrap() } else {
                 // Straight from its program, because the runner's copy has never been opened by hand.
@@ -702,23 +707,29 @@ mod tests {
             let t = Instant::now();
             let s = look();
             println!("\n{b}: look took {:?}, {} links", t.elapsed(), s.elements.iter().filter(|e| e.kind == "link").count());
-            tree(&control(&front().unwrap()).unwrap(), 0, &mut 0);
             for w in &s.windows { println!("  window {:?} of {}", w.title, w.app) }
             for e in s.elements.iter().take(60) { println!("  {} {:?} {:?} {} {:?}", e.kind, e.name, e.value, e.selected, e.rect) }
+            sleep(Duration::from_millis(300));
+            let t = Instant::now();
+            let s = look();
+            println!("{b}: second look took {:?}, {} links, {} in all", t.elapsed(), s.elements.iter().filter(|e| e.kind == "link").count(), s.elements.len());
+            for e in s.elements.iter().filter(|e| e.kind != "menu").take(60) { println!("  {} {:?} {:?} {} {:?}", e.kind, e.name, e.value, e.selected, e.rect) }
             go("https://jspaint.app");
             let ready = until(20_000, || canvas().is_some());
             println!("{b}: canvas {:?}", canvas());
-            for e in scan(&front().unwrap()) { if matches!(e.kind, "image" | "tab" | "document") { println!("  {} {:?} {} {:?}", e.kind, e.name, e.selected, e.rect) } }
+            for e in scan(&front().unwrap()).iter().filter(|e| e.kind != "menu") { println!("  {} {:?} {} {:?}", e.kind, e.name, e.selected, e.rect) }
+            tree(&control(&front().unwrap()).unwrap(), 0, &mut 0);
             if let Some(c) = canvas() { stroke(&[[c[0] + 20, c[1] + 20], [c[2] - 20, c[3] - 20], [c[2] - 20, c[1] + 20]], |_| true).unwrap() }
             sleep(Duration::from_millis(500));
             let _ = std::process::Command::new("/usr/sbin/screencapture").args(["-x", &format!("shots/{b}.png")]).status();
-            assert!(ready, "{b}: nowhere to draw");
+            if !ready { lost.push(b) }
         }
+        assert!(lost.is_empty(), "nowhere to draw in {lost:?}");
     }
 
     fn tree(e: &Ax, deep: usize, n: &mut usize) {
         *n += 1;
-        if deep > 9 || *n > 70 { return }
+        if deep > 16 || *n > 90 { return }
         let s = |k| ax::<CFString>(e, k).map(|s| s.to_string().chars().take(40).collect::<String>()).unwrap_or_default();
         let kids = list_of(e, "AXChildren");
         let m = many(e, &strings(&["AXRole", "AXPosition", "AXSize", "AXChildren"]));
