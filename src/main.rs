@@ -45,7 +45,7 @@ fn main() -> anyhow::Result<()> {
         }),
         Some("see") => {
             let v = act::View::now();
-            print!("{}", v.describe());
+            print!("{}", v.describe(true));
             if let (Some(f), Some(p)) = (a.get(1), v.picture()) { std::fs::write(f, p)? }
         }
         _ => {

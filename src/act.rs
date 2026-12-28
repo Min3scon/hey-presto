@@ -48,16 +48,19 @@ impl View {
         [self.screen.area[0] + (x * self.scale) as i32, self.screen.area[1] + (y * self.scale) as i32]
     }
 
-    pub fn describe(&self) -> String {
+    /// `all` lists the front window's controls too. They slow the AI down by about half a second, so leave them out when they can't matter.
+    pub fn describe(&self, all: bool) -> String {
         let short = |s: &str, n: usize| s.replace(['\n', '\r', '"'], " ").chars().take(n).collect::<String>();
         let a = self.screen.area;
         let mut t = format!("SCREEN {}x{}\nWINDOWS (* is in front):\n", WIDE, ((a[3] - a[1]) as f64 / self.scale) as i32);
         for w in self.screen.windows.iter().take(14) { t += &format!("{}\"{}\" ({})\n", if w.front { "*" } else { "" }, short(&w.title, 90), w.app) }
+        if !all { return t + "(Controls left out. Use \"look\" if you need them.)\n" }
         t += "CONTROLS in the front window:\n";
         let mut tab = [0; 4];
         for e in &self.screen.elements {
             let r = e.rect;
             // A tab's own close and mute buttons say nothing the tab doesn't.
+            if matches!(e.name.as_str(), "Minimise" | "Minimize" | "Restore" | "Maximise" | "Maximize") { continue }
             if e.kind == "tab" { tab = r } else if e.kind == "button" && r[0] >= tab[0] && r[1] >= tab[1] && r[2] <= tab[2] && r[3] <= tab[3] { continue }
             let c = [(((r[0] + r[2]) / 2 - a[0]) as f64 / self.scale) as i32, (((r[1] + r[3]) / 2 - a[1]) as f64 / self.scale) as i32];
             t += &format!("{} {} \"{}\"", e.id, e.kind, short(&e.name, 80));
