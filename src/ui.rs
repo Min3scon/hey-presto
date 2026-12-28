@@ -292,7 +292,15 @@ mod tests {
     pub fn sample(mode: Mode, text: &str, panel: bool) -> Ui {
         let row = |n: &str, s: &str, on, ready, button| Row { name: n.into(), state: s.into(), on, ready, button };
         Ui { on: true, loading: false, mode, text: text.into(), note: "0.3 s".into(), level: 0.7, panel, size: 1.0, name_only: false, mic: "Analogue 1 + 2 (Focusrite USB Audio)".into(),
-            rows: vec![row("Claude", "Ready", true, true, ""), row("ChatGPT", "Needs signing in", true, true, "Sign in"), row("Grok", "Not installed", true, false, "Get it"), row("Groq", "No key yet", true, false, "Paste key")] }
+            rows: vec![row("Claude", "Ready", true, true, ""), row("ChatGPT", "Needs signing in", true, true, "Sign in"), row("Grok", "Not installed", true, false, "Get it"), row("Cloudflare", "Still needs the account ID", true, false, "Paste key")] }
+    }
+
+    #[test]
+    fn what_a_key_still_needs_fits_beside_its_button() {
+        let fits = |s: &str, button: &str| assert!(132.0 + width(s, 17.0, false) + 12.0 < PANEL - 56.0 - 62.0 - width(button, 16.0, true) - 24.0, "{s}");
+        for s in ["Still needs the account ID", "Used up for today"] { fits(s, "Paste key") }
+        fits("By Alibaba, packed by Unsloth", "Get 2.6 GB");
+        assert!(width("On this Mac", 20.0, true) + 12.0 < 132.0);
     }
 
     /// Run with PRESTO_ICON set to a folder to save the app's icon.

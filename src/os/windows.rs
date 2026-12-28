@@ -53,6 +53,24 @@ fn uia() -> Result<IUIAutomation> {
     })
 }
 
+/// Runs `f` and keeps the memory it needs from being moved to the disk while the room is quiet.
+/// Windows does that to the speech model within minutes on a busy PC, and the first words afterwards then take up to three seconds.
+pub fn keep<T>(f: impl FnOnce() -> T) -> T {
+    use windows::Win32::System::{Memory::*, SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX}};
+    unsafe {
+        // A PC with 8 GB needs it for other things more than this needs a quick first word.
+        let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        if GlobalMemoryStatusEx(&mut m).is_err() || m.ullTotalPhys < 11 << 30 { return f() }
+        let me = GetCurrentProcess();
+        // Give everything back first, so that only what `f` really uses returns, not what loading left behind.
+        let _ = SetProcessWorkingSetSizeEx(me, usize::MAX, usize::MAX, SETPROCESSWORKINGSETSIZEEX_FLAGS(0));
+        let r = f();
+        // Measured: reading a phrase uses 125 MB, nearly all of it the model. The most is only a hint.
+        let _ = SetProcessWorkingSetSizeEx(me, 150 << 20, 1 << 30, QUOTA_LIMITS_HARDWS_MIN_ENABLE);
+        r
+    }
+}
+
 // ---------- windows ----------
 
 fn title(h: HWND) -> String {
@@ -141,6 +159,9 @@ pub fn idle() -> Duration {
 pub fn in_front() -> (String, bool) {
     front().map(|h| { let (m, b) = (monitor(Some(h)), bounds(h)); (title(h), b == [m.left, m.top, m.right, m.bottom]) }).unwrap_or_default()
 }
+
+/// A program starts with the low priority of whatever started it, and passes it on to the AI and the browser. Then everything else goes first.
+pub fn full_speed() { unsafe { let _ = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS); } }
 
 /// Lets everything else on the computer go before this thread.
 pub fn give_way() { unsafe { let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST); } }
@@ -382,7 +403,17 @@ const KINDS: [UIA_CONTROLTYPE_ID; 14] = [
     UIA_SliderControlTypeId, UIA_DocumentControlTypeId,
 ];
 
+/// Whether a window is keeping up. Giving up on a read doesn't end it: the program carries on with it, and can do nothing else until
+/// it's done. Asking for another meanwhile makes the wait longer each time, which has frozen Chrome for minutes.
+fn answers(h: HWND) -> bool {
+    unsafe { SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 150, None).0 != 0 || GetLastError() == ERROR_ACCESS_DENIED }
+}
+
+/// Whether the window in front is keeping up, so that what's typed doesn't arrive later, somewhere else.
+pub fn answering() -> bool { front().is_none_or(answers) }
+
 fn elements(h: HWND, area: RECT) -> Result<Vec<Element>> {
+    if !answers(h) { bail!("That window isn't answering") }
     let a = uia()?;
     unsafe {
         let mut any: Option<IUIAutomationCondition> = None;
@@ -398,10 +429,32 @@ fn elements(h: HWND, area: RECT) -> Result<Vec<Element>> {
         let shown = a.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &VARIANT::from(false))?;
         let tab = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_TabItemControlTypeId.0))?;
         let want = a.CreateOrCondition(&a.CreateAndCondition(&shown, &any.unwrap())?, &tab)?;
-        let found = a.ElementFromHandle(h)?.FindAllBuildCache(TreeScope_Descendants, &want, &cache)?;
-        let mut out = vec![];
-        for i in 0..found.Length()? {
-            let e = found.GetElement(i)?;
+        let find = |e: &IUIAutomationElement, scope, cond: &IUIAutomationCondition| -> Result<Vec<IUIAutomationElement>> {
+            let f = e.FindAllBuildCache(scope, cond, &cache)?;
+            Ok((0..f.Length()?).filter_map(|i| f.GetElement(i).ok()).collect())
+        };
+        let top = a.ElementFromHandle(h)?;
+        let mut class = [0u16; 32];
+        let n = GetClassNameW(h, &mut class).max(0) as usize;
+        let found = if String::from_utf16_lossy(&class[..n]).starts_with("Chrome_WidgetWin") {
+            // With a bubble open ("Restore pages?"), Chrome lists its main view inside itself, and one search of
+            // the window goes round and round. So search its parts, leaving out any that's already listed above.
+            let all = a.CreateTrueCondition()?;
+            let parts = find(&top, TreeScope_Children, &all)?;
+            let mut v = vec![];
+            for p in &parts {
+                let (again, rest): (Vec<_>, Vec<_>) = find(p, TreeScope_Children, &all).unwrap_or_default().into_iter()
+                    .partition(|k| parts.iter().any(|t| a.CompareElements(k, t).is_ok_and(|b| b.as_bool())));
+                for e in if again.is_empty() { std::slice::from_ref(p) } else { &rest[..] } {
+                    v.extend(find(e, TreeScope_Subtree, &want).unwrap_or_default());
+                }
+            }
+            v
+        } else {
+            find(&top, TreeScope_Descendants, &want)?
+        };
+        let (mut out, mut seen) = (vec![], std::collections::HashSet::new());
+        for e in found {
             let k = kind(e.CachedControlType().unwrap_or_default());
             let r = e.CachedBoundingRectangle().unwrap_or_default();
             let off = e.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
@@ -411,6 +464,7 @@ fn elements(h: HWND, area: RECT) -> Result<Vec<Element>> {
             let get = |p| e.GetCachedPropertyValue(p).ok();
             let value = if matches!(k, "edit" | "combo") { get(UIA_ValueValuePropertyId).and_then(|v| BSTR::try_from(&v).ok()).map(|s| s.to_string()).unwrap_or_default() } else { String::new() };
             if name.trim().is_empty() && !matches!(k, "edit" | "document") { continue }
+            if !seen.insert((k, name.clone(), [r.left, r.top, r.right, r.bottom])) { continue }
             let selected = k == "tab" && get(UIA_SelectionItemIsSelectedPropertyId).and_then(|v| bool::try_from(&v).ok()).unwrap_or(false);
             out.push(Element { id: String::new(), kind: k, name, value, selected, rect: [r.left, r.top, r.right, r.bottom], handle: Handle(e) });
         }
@@ -783,4 +837,28 @@ pub fn terminal(command: &str) -> Result<()> {
 
 pub fn data_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Hey Presto")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stuck_window_is_left_alone() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || unsafe {
+            let h = CreateWindowExW(Default::default(), w!("STATIC"), w!("stuck"), WS_POPUP, 0, 0, 9, 9, None, None, None, None).unwrap();
+            tx.send(h.0 as isize).unwrap();
+            // It's stuck for a second, then keeps up again.
+            sleep(Duration::from_millis(1000));
+            let mut m = MSG::default();
+            while GetMessageW(&mut m, None, 0, 0).as_bool() { DispatchMessageW(&m); }
+        });
+        let h = HWND(rx.recv().unwrap() as _);
+        let t = Instant::now();
+        assert!(!answers(h));
+        assert!(elements(h, RECT::default()).is_err());
+        assert!(t.elapsed() < Duration::from_millis(700), "took {:?}", t.elapsed());
+        assert!(until(5000, || answers(h)));
+    }
 }

@@ -33,8 +33,11 @@ model=sherpa-onnx-nemo-parakeet_tdt_transducer_110m-en-36000-int8
 [ -d "target/$model" ] || curl -fsSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$model.tar.bz2" | tar xj -C target
 vad=silero_vad_v5.onnx
 [ -f "target/$vad" ] || curl -fsSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$vad" -o "target/$vad"
-cp "target/$model"/{encoder.int8.onnx,decoder.int8.onnx,joiner.int8.onnx,tokens.txt} "target/$vad" "$in/Resources/speech/"
+# The model again with its weights in files of their own, so macOS reads them as needed and the app stays small in memory.
+DYLD_LIBRARY_PATH="$arm:$intel" "target/$(uname -m | sed s/arm64/aarch64/)-apple-darwin/release/hey-presto" pack "target/$model" "$in/Resources/speech"
+cp "target/$vad" "$in/Resources/speech/"
 cp LICENSE CREDITS.md "$in/Resources/"
+cp assets/bpe.vocab "$in/Resources/speech/"
 
 mkdir -p target/icon.iconset
 for s in 16 32 128 256 512; do

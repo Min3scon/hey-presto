@@ -26,6 +26,9 @@ pub fn init() {
     unsafe { AXUIElement::new_system_wide().set_messaging_timeout(0.25) };
 }
 
+/// Windows only so far. After running short of memory, the first words took 0.7 s on an Apple test machine and 2.8 s on an Intel one.
+pub fn keep<T>(f: impl FnOnce() -> T) -> T { f() }
+
 // ---------- permission ----------
 
 /// Shows the Mac's own questions, only for what hasn't been allowed yet.
@@ -159,6 +162,12 @@ pub fn idle() -> Duration {
 pub fn in_front() -> (String, bool) {
     front().map(|w| { let d = display(w.rect).1; (w.title, w.rect == d) }).unwrap_or_default()
 }
+
+/// Frozen apps are dealt with by the time limit on every call.
+pub fn answering() -> bool { true }
+
+/// A Mac app always starts at the usual priority.
+pub fn full_speed() {}
 
 /// Lets everything else on the computer go before this thread.
 pub fn give_way() {

@@ -3,7 +3,7 @@ use crate::{tube::{self, Channel},
     act::{Action, Doer, Next, Page, View, agreed, asked_for, enters, grave, read, said_run, said_send},
     brain::{self, Account, Brain, everyone},
     ears::{self, Heard},
-    instant, os,
+    gpt, instant, local, names, os,
     ui::{Hit, Mode, Painted, Row, Ui, paint_all},
 };
 use anyhow::Result;
@@ -29,11 +29,22 @@ fn config_file() -> PathBuf { os::data_dir().join("settings.json") }
 impl Config {
     fn load() -> Self {
         let mut c: Self = std::fs::read(config_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        for a in everyone() {
-            // Companies retire models, so a saved one is brought up to date.
-            match c.accounts.iter_mut().find(|x| x.label() == a.label()) { Some(x) => (x.url, x.model) = (a.url, a.model), None => c.accounts.push(a) }
-        }
+        c.renew();
         c
+    }
+    /// Brings saved accounts up to date, because companies retire models and change their terms.
+    fn renew(&mut self) {
+        let old = brain::retired();
+        self.accounts.retain(|a| a.ready() || !old.iter().any(|o| o.label() == a.label()));
+        for a in old.into_iter().chain(everyone().into_iter().rev()) {
+            match self.accounts.iter_mut().find(|x| x.label() == a.label()) {
+                Some(x) => (x.url, x.model) = (a.url, a.model),
+                None if brain::retired().contains(&a) => {}
+                // New ones go above the other web services, and below the apps somebody already has.
+                None if a.kind == "here" => self.accounts.push(a),
+                None => { let i = self.accounts.iter().rposition(|x| !matches!(x.kind.as_str(), "key" | "here")).map_or(0, |i| i + 1); self.accounts.insert(i, a) }
+            }
+        }
     }
     fn save(&self) {
         let _ = std::fs::create_dir_all(os::data_dir());
@@ -78,6 +89,8 @@ pub struct App {
     view: Mutex<Option<(Instant, Arc<View>)>>,
     /// The words inside pictures on that screen, read only when somebody might be pointing at them.
     text: Mutex<Option<(Instant, Vec<Vec<(String, [i32; 4])>>)>>,
+    /// The names on that screen, for the ears to expect. Nothing else is ever locked while this is.
+    names: Mutex<Arc<Vec<String>>>,
     mic: Mutex<Option<Sender<()>>>,
     turn: AtomicU64,
     /// Counts the times it was switched on, so what an earlier time started knows to end.
@@ -110,15 +123,17 @@ pub fn model_dir() -> PathBuf {
 
 impl App {
     pub fn new(talk: bool) -> Result<Arc<Self>> {
+        os::full_speed();
         let cfg = Config::load();
         let brain = Brain::new(&os::data_dir(), cfg.accounts.clone())?;
         let (tx, rx) = channel();
         let ui = Ui { on: false, loading: false, mode: Mode::Idle, text: String::new(), note: String::new(), level: 0.0, panel: false, rows: vec![], size: cfg.size, name_only: cfg.name_only, mic: cfg.mic.clone() };
         let long_ago = Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now);
-        let a = Arc::new(Self { cfg: Mutex::new(cfg), ui: Mutex::new(ui), brain: Mutex::new(brain), jobs: tx, now: Mutex::new(None), next: Mutex::default(), asking: Mutex::new(None), last: Mutex::new(long_ago), hold: Mutex::new(long_ago), known: Mutex::default(), view: Mutex::new(None), text: Mutex::new(None), mic: Mutex::new(None), turn: AtomicU64::new(0), ons: AtomicU64::new(0), looking: Mutex::new(()), went: Mutex::new(None), pages: Mutex::default(), channels: Mutex::default(), given: Mutex::default(), log: log_file(talk), ignored: AtomicBool::new(false), talk, dry: talk && std::env::var_os("PRESTO_DRY").is_some() });
+        let a = Arc::new(Self { cfg: Mutex::new(cfg), ui: Mutex::new(ui), brain: Mutex::new(brain), jobs: tx, now: Mutex::new(None), next: Mutex::default(), asking: Mutex::new(None), last: Mutex::new(long_ago), hold: Mutex::new(long_ago), known: Mutex::default(), view: Mutex::new(None), text: Mutex::new(None), names: Mutex::default(), mic: Mutex::new(None), turn: AtomicU64::new(0), ons: AtomicU64::new(0), looking: Mutex::new(()), went: Mutex::new(None), pages: Mutex::default(), channels: Mutex::default(), given: Mutex::default(), log: log_file(talk), ignored: AtomicBool::new(false), talk, dry: talk && std::env::var_os("PRESTO_DRY").is_some() });
         let b = a.clone();
         thread::Builder::new().name("hands".into()).spawn(move || b.work(rx))?;
-        thread::spawn(os::load_apps);
+        let c = a.clone();
+        thread::spawn(move || { os::load_apps(); c.learn() });
         Ok(a)
     }
 
@@ -172,8 +187,12 @@ impl App {
                 let rest = resting.iter().find(|r| r.0 == a.label()).map(|r| r.1.clone());
                 let key = a.kind == "key";
                 let known = me.known.lock().unwrap().iter().find(|k| k.0 == a.label()).map(|k| k.1.clone());
-                let state = match rest.or(known) { Some(r) => sentence(&r), None if ready && !a.on => "Off".into(), None if ready => "Checking".into(), None if key => "No key yet".into(), None => "Not installed".into() };
-                let button = if key { "Paste key" } else if !ready { "Get it" } else if state == "Needs signing in" { "Sign in" } else { "" };
+                let state = match rest.or(known) { Some(r) => sentence(&r), None if ready && !a.on => "Off".into(), None if ready => "Checking".into(), None if key => sentence(a.wants().unwrap_or("no key yet")), None => "Not installed".into() };
+                let here = a.kind == "here";
+                let gpt = a.kind == "chatgpt";
+                let state = if gpt && state == "Not installed" { "Not signed in".into() } else { state };
+                let state = if here && state == "Not installed" { "By Alibaba, packed by Unsloth".into() } else { state };
+                let button = if here { if ready { "Remove" } else { "Get 2.6 GB" } } else if key { "Paste key" } else if gpt && !ready || state == "Needs signing in" { "Sign in" } else if !ready { "Get it" } else { "" };
                 Row { name: a.label().into(), state, on: a.on, ready, button }
             }).collect();
             me.show(|u| u.rows = rows);
@@ -184,21 +203,70 @@ impl App {
     fn check_accounts(self: &Arc<Self>, one_by_one: bool) {
         let me = self.clone();
         thread::spawn(move || {
-            let dir = me.brain.lock().unwrap().dir.clone();
             let all = me.cfg.lock().unwrap().accounts.clone();
             let todo = all.into_iter().filter(|a| a.on && a.ready()).filter(|a| { let mut k = me.known.lock().unwrap(); let new = !k.iter().any(|k| k.0 == a.label()); if new { k.push((a.label().into(), "Checking".into())) } new });
             let mut running = vec![];
             for a in todo.collect::<Vec<_>>() {
-                let (me, dir) = (me.clone(), dir.clone());
-                let t = thread::spawn(move || {
-                    let state = match brain::check(&a, &dir) { Ok(s) => s, Err(e) => me.brain.lock().unwrap().rest(a.label(), &e.to_string()).into() };
-                    if let Some(k) = me.known.lock().unwrap().iter_mut().find(|k| k.0 == a.label()) { k.1 = state }
-                    if me.ui.lock().unwrap().panel { me.rows() }
-                });
+                let me = me.clone();
+                let t = thread::spawn(move || { let _ = me.try_out(&a); });
                 if one_by_one { let _ = t.join(); } else { running.push(t) }
             }
             for t in running { let _ = t.join(); }
         });
+    }
+
+    /// Finds out whether an account works, and remembers the answer.
+    fn try_out(self: &Arc<Self>, a: &Account) -> Result<(), &'static str> {
+        let dir = self.brain.lock().unwrap().dir.clone();
+        let r = brain::check(a, &dir).map_err(|e| self.brain.lock().unwrap().rest(a.label(), &e.to_string()));
+        let state = r.clone().unwrap_or_else(Into::into);
+        { let mut k = self.known.lock().unwrap(); k.retain(|k| k.0 != a.label()); k.push((a.label().into(), state)) }
+        if self.ui.lock().unwrap().panel { self.rows() }
+        r.map(|_| ())
+    }
+
+    /// Saves a key somebody copied, tries it, and says on the bar what's left to do.
+    fn new_key(self: &Arc<Self>, a: &Account, key: &str) {
+        let n = a.label();
+        if let Err(e) = a.keep(key) { return self.say(Mode::Problem, &e.to_string(), "") }
+        self.forget_rest();
+        self.rows();
+        if let Some(w) = a.wants() { return self.say(Mode::Done, &format!("{n} {w}. Copy it, then press Paste key"), "") }
+        self.say(Mode::Working, &format!("Trying {n}"), "");
+        match self.try_out(a) {
+            Ok(()) => self.say(Mode::Done, &format!("{n} is ready"), ""),
+            Err("wrong key") => self.say(Mode::Problem, &format!("{n} didn't accept that. Copy it again, then press Paste key"), ""),
+            Err(e) => self.say(Mode::Problem, &format!("{n}: {e}"), ""),
+        }
+        self.check_accounts(false);
+    }
+
+    /// Downloads the model that runs on the Mac, or takes it off again.
+    fn model(self: &Arc<Self>) {
+        if local::ready() {
+            let r = local::remove();
+            self.forget_rest();
+            return match r { Ok(()) => self.say(Mode::Done, "Removed, and 2.6 GB is free again", ""), Err(e) => self.say(Mode::Problem, &e.to_string(), "") }
+        }
+        let state = |s: Option<String>| {
+            { let mut k = self.known.lock().unwrap(); k.retain(|k| k.0 != local::NAME); k.extend(s.map(|s| (local::NAME.into(), s))) }
+            if self.ui.lock().unwrap().panel { self.rows() }
+        };
+        self.say(Mode::Done, "Downloading in the background. You can carry on", "");
+        let so_far = std::cell::Cell::new(u64::MAX);
+        let r = local::get(&|n| if so_far.replace(n) != n { state(Some(format!("Downloading {n}%"))) });
+        // A second press while it's downloading changes nothing.
+        if r.as_ref().is_err_and(|e| e.to_string().contains("already")) { return self.say(Mode::Done, "It's still downloading", "") }
+        state(None);
+        match r { Ok(()) => { self.forget_rest(); self.say(Mode::Done, "The AI on this Mac is ready", "") } Err(e) => self.say(Mode::Problem, &e.to_string(), "") }
+    }
+
+    /// Signs in to ChatGPT on OpenAI's own page, and gets the program for it first if it's missing.
+    fn chatgpt(self: &Arc<Self>) {
+        match gpt::sign_in(&|t| self.say(Mode::Working, t, "")) {
+            Ok(plan) => { self.forget_rest(); self.say(Mode::Done, &format!("ChatGPT is ready: {plan}"), ""); self.check_accounts(false) }
+            Err(e) => { self.rows(); self.say(Mode::Problem, &e.to_string(), "") }
+        }
     }
 
     pub fn click(self: &Arc<Self>, h: Hit) {
@@ -225,10 +293,21 @@ impl App {
             Hit::First(i) => self.change(|c| if i < c.accounts.len() { let a = c.accounts.remove(i); c.accounts.insert(0, a) }),
             Hit::Connect(i) => {
                 let Some(a) = self.cfg.lock().unwrap().accounts.get(i).cloned() else { return };
+                if a.kind == "here" { let me = self.clone(); thread::spawn(move || me.model()); return }
+                if a.kind == "chatgpt" { let me = self.clone(); thread::spawn(move || me.chatgpt()); return }
                 if a.kind == "key" {
-                    match os::clipboard().map(|k| k.trim().to_string()).filter(|k| k.len() > 15 && k.len() < 400 && !k.contains(char::is_whitespace)) {
-                        Some(k) => match os::set_secret(a.label(), &k) { Ok(()) => { self.forget_rest(); self.say(Mode::Done, &format!("{} key saved", a.label()), "") } Err(e) => self.say(Mode::Problem, &e.to_string(), "") },
-                        None => { let _ = os::open_url(key_page(a.label())); self.say(Mode::Problem, "Copy your key, then press Paste key again", "") }
+                    match os::clipboard().map(|k| k.trim().to_string()).filter(|k| a.fits(k)) {
+                        // Trying it goes over the web, so not on the drawing thread.
+                        Some(k) => { let me = self.clone(); thread::spawn(move || me.new_key(&a, &k)); return }
+                        None => {
+                            let _ = os::open_url(key_page(a.label()));
+                            let how = match a.wants() {
+                                Some(w) if w.starts_with("still") => format!("{} {w}. Copy it, then press Paste key", a.label()),
+                                _ if a.label() == "Cloudflare" => "There, press Use REST API, make a token and copy it. Then press Paste key".into(),
+                                _ => "Copy your key, then press Paste key again".into(),
+                            };
+                            self.say(Mode::Problem, &how, "");
+                        }
                     }
                 } else if a.ready() {
                     self.forget_rest();
@@ -274,8 +353,23 @@ impl App {
             if all.len() > 60 { all.pop_front(); }
         }
         *self.view.lock().unwrap() = Some((t, Arc::new(v)));
+        self.learn();
         t.elapsed()
     }
+
+    /// Works out which names to expect from the last look at the screen.
+    fn learn(&self) {
+        let v = self.view.lock().unwrap().clone();
+        let seen = v.iter().flat_map(|v| {
+            let s = &v.1.screen;
+            s.windows.iter().map(|w| w.title.as_str()).chain(s.elements.iter().filter(|e| matches!(e.kind, "link" | "tab" | "item" | "button")).map(|e| e.name.as_str()))
+        });
+        let new = Arc::new(names::collect(seen, &os::app_names()));
+        *self.names.lock().unwrap() = new;
+    }
+
+    /// The names to expect in what's said next.
+    pub fn expect(&self) -> Arc<Vec<String>> { self.names.lock().unwrap().clone() }
 
     /// What's on screen, unless it has probably changed since it was seen.
     fn seen(&self) -> Option<(Instant, Arc<View>)> {
@@ -443,8 +537,8 @@ impl App {
         thread::spawn(move || {
             if let Ok(b) = me.brain.try_lock() { b.warm_up() }
             let mic = me.cfg.lock().unwrap().mic.clone();
-            let (a, b, c) = (me.clone(), me.clone(), me.clone());
-            let r = ears::listen(&model_dir(), &mic, move |t| a.quick(t), move |h| b.heard(h), move |e| { c.off(); c.say(Mode::Problem, &format!("The microphone stopped: {e}"), "") });
+            let (a, b, c, d) = (me.clone(), me.clone(), me.clone(), me.clone());
+            let r = ears::listen(&model_dir(), &mic, move || d.expect(), move |t| a.quick(t), move |h| b.heard(h), move |e| { c.off(); c.say(Mode::Problem, &format!("The microphone stopped: {e}"), "") });
             match r {
                 Ok(_listening) => { me.show(|u| u.loading = false); me.watch(on);
                     let mut first = true;
@@ -496,6 +590,7 @@ impl App {
                 *self.hold.lock().unwrap() = Instant::now() + Duration::from_millis(if instant::joins(&t) { 1500 } else { 0 });
                 if self.unnamed(&t) { return }
                 if let Ok(b) = self.brain.try_lock() { b.warm_up() }
+                if instant::for_us(&t, self.recent()) && self.now.lock().unwrap().is_none() && let (Ok(b), Some(v)) = (self.brain.try_lock(), self.seen()) { b.early(|| v.1.describe(true, "")) }
                 self.read(&t);
                 if let Some(w) = instant::newest(&t).filter(|w| w.contains(' ') && instant::for_us(&t, false)) { self.fetch(&w) }
                 // Always show what was heard, so it's never a mystery whether it's listening.
@@ -743,6 +838,7 @@ impl App {
             }
             if let Some(e) = failed {
                 problems += 1;
+                self.note(|| format!("{:>6} ms  that failed: {e}", j.ended.elapsed().as_millis()));
                 if problems > 3 { return self.say(Mode::Problem, &e, "") }
                 view = Arc::new(View::now());
                 picture = true;
@@ -883,9 +979,31 @@ fn log_file(talk: bool) -> Option<Mutex<std::fs::File>> {
 }
 
 fn key_page(name: &str) -> &'static str {
-    match name { "Groq" => "https://console.groq.com/keys", "Gemini" => "https://aistudio.google.com/apikey", "OpenRouter" => "https://openrouter.ai/settings/keys", _ => "https://platform.deepseek.com/api_keys" }
+    match name { "Cloudflare" => "https://dash.cloudflare.com/?to=/:account/ai/workers-ai", "Groq" => "https://console.groq.com/keys", "Gemini" => "https://aistudio.google.com/apikey", "OpenRouter" => "https://openrouter.ai/settings/keys", _ => "https://platform.deepseek.com/api_keys" }
 }
 
 fn get_page(kind: &str) -> &'static str {
-    match kind { "claude" => "https://code.claude.com/docs/en/setup", "chatgpt" => "https://developers.openai.com/codex/cli", "grok" => "https://x.ai/cli", "kimi" => "https://www.kimi.com/code", _ => "https://qwen.ai/qwencode" }
+    match kind { "claude" => "https://code.claude.com/docs/en/setup", "grok" => "https://x.ai/cli", "kimi" => "https://www.kimi.com/code", _ => "https://qwen.ai/qwencode" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_accounts_are_brought_up_to_date() {
+        let old = |n: &str| Account::key(n, "https://old.test", "old");
+        let mine = Account::key("Mine", "http://localhost:1/v1", "m");
+        let mut c = Config { accounts: vec![old("OpenRouter"), Account::cli("claude"), Account::cli("chatgpt"), old("Groq"), old("Gemini"), old("DeepSeek"), mine.clone()], ..Config::default() };
+        c.renew();
+        // Groq has a key here, and Gemini doesn't.
+        // The model on the Mac itself comes after everything, where there is one.
+        if local::offered() { assert_eq!(c.accounts.pop().unwrap().kind, "here") }
+        let names: Vec<_> = c.accounts.iter().map(Account::label).collect();
+        assert_eq!(names[..3], ["OpenRouter", "Claude", "ChatGPT"]);
+        assert_eq!(names[names.len() - 4..], ["Cloudflare", "Groq", "DeepSeek", "Mine"]);
+        assert!(c.accounts.iter().all(|a| a.model != "old") && c.accounts.contains(&mine));
+        let free: Vec<_> = everyone().into_iter().filter(|a| a.kind == "key").map(|a| a.name).collect();
+        assert_eq!(free, ["Cloudflare", "OpenRouter", "DeepSeek"]);
+    }
 }

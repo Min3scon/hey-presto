@@ -418,6 +418,9 @@ const THINGS: &str = " screen tab tabs window windows app apps browser page webs
 /// How people start when they're talking to each other or about something, rather than asking for it.
 const TALK: &str = " i i'm i've i'd i'll we we're we've we'll you you're you've you'll he he's she she's they they're it it's that that's this these those my our your his her their the a an some yeah yes yep yup nah no nope oh ah hmm well maybe because but and did didn't do don't does doesn't have has had was were wasn't there there's if honestly actually mate dad mum bro dude guys sorry thanks to of at not every most so ";
 
+/// A word Presto's own commands or ordinary talk use, so not a name by itself.
+pub fn everyday(w: &str) -> bool { [START, VERBS, FOLLOW, THINGS, TALK].iter().any(|l| l.contains(&format!(" {w} "))) }
+
 /// What the user is pointing at by name: "the video that says priceless", "subscriptions".
 pub struct Target {
     pub words: Vec<String>,
@@ -484,6 +487,13 @@ pub fn marks(s: &str) -> Option<(&'static str, &str)> {
     let (what, shape) = HOW.iter().find_map(|(p, h)| Some((s.strip_prefix(p)?, *h)))?;
     let what = [" on my screen", " on the screen", " on screen", " for me"].iter().find_map(|e| what.strip_suffix(e)).unwrap_or(what);
     (!what.is_empty()).then_some((shape, what))
+}
+
+/// Asks to be shown something on the screen, or for something to be drawn on it, and not for a thing to be done.
+pub fn shown(said: &str) -> bool {
+    const HOW: [&str; 22] = [" draw ", " circle ", " underline ", " highlight ", " arrow ", " point ", " mark ", " on my screen ", " on the screen ", " where is ", " where's ", " where are ", " where do ", " where can ", " how do ", " how can ", " how to ", " teach ", " explain ", " show me how ", " show me where ", " show me which "];
+    let s = format!(" {} ", clean(said).1);
+    marks(s.trim()).is_some() || HOW.iter().any(|w| s.contains(w))
 }
 
 /// Asks for the drawings on the screen to go. Only means that while there are some.

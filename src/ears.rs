@@ -1,9 +1,10 @@
 //! Listens and turns speech into words on this computer. Sleeps while the room is quiet.
 #![allow(deprecated)] // name() is the only name cpal gives that matches the ones already saved in settings
+use crate::names::{hotwords, names};
 use anyhow::{Result, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use sherpa_onnx::{LinearResampler, OfflineRecognizer, OfflineRecognizerConfig, SileroVadModelConfig, VadModelConfig, VoiceActivityDetector};
-use std::{collections::VecDeque, path::Path, sync::mpsc::{Receiver, channel}, time::{Duration, Instant}};
+use std::{collections::VecDeque, path::Path, sync::{Arc, mpsc::{Receiver, channel}}, time::{Duration, Instant}};
 
 pub enum Heard {
     /// Somebody started talking.
@@ -22,7 +23,8 @@ fn find(dir: &Path, part: &str) -> Option<String> {
     std::fs::read_dir(dir).ok()?.flatten().map(|f| f.path()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(part))).map(|p| p.to_string_lossy().into_owned())
 }
 
-pub struct Recogniser(OfflineRecognizer);
+/// And whether it can be told names to expect.
+pub struct Recogniser(OfflineRecognizer, bool);
 
 impl Recogniser {
     pub fn new(dir: &Path) -> Result<Self> {
@@ -37,19 +39,40 @@ impl Recogniser {
         // onnxruntime's memory pool only ever grows, to fit the longest phrase so far, so do without it.
         let f = std::env::temp_dir().join("presto-ears.cfg");
         if std::fs::write(&f, "EnableCpuMemArena=0\n").is_ok() { c.model_config.provider = Some(format!("cpu:{}", f.display())) }
-        let r = Self(OfflineRecognizer::create(&c).ok_or_else(|| anyhow!("The speech files in {} are missing or damaged", dir.display()))?);
-        r.words(16000, &vec![0.0; 16000], 1.0); // the first go is the slow one, so spend it now
+        // How the model's words are made up. It's needed for spelling names.
+        let bpe = dir.join("bpe.vocab");
+        let can = bpe.exists();
+        if can {
+            c.decoding_method = Some("modified_beam_search".into());
+            c.max_active_paths = 4;
+            c.hotwords_score = 2.0;
+            c.model_config.modeling_unit = Some("bpe".into());
+            c.model_config.bpe_vocab = Some(bpe.to_string_lossy().into_owned());
+        }
+        let r = Self(OfflineRecognizer::create(&c).ok_or_else(|| anyhow!("The speech files in {} are missing or damaged", dir.display()))?, can);
+        crate::os::keep(|| r.words(16000, &vec![0.0; 16000], 1.0, &["Presto".into()])); // the first go is the slow one, so spend it now
         Ok(r)
     }
 
-    /// The words in a phrase, made `up` times louder.
-    fn words(&self, rate: i32, phrase: &[f32], up: f32) -> String {
+    /// The words in a phrase, made `up` times louder. `screen` is the names that might be in it.
+    fn words(&self, rate: i32, phrase: &[f32], up: f32, screen: &[String]) -> String {
         let mut s: Vec<f32> = phrase.iter().map(|x| (x * up).clamp(-1.0, 1.0)).collect();
         s.resize(s.len() + rate as usize / 4, 0.0); // the last word is often lost without a little silence after it
-        let st = self.0.create_stream();
+        let expect = if self.1 { hotwords(screen) } else { String::new() };
+        let st = if expect.is_empty() { self.0.create_stream() } else { self.0.create_stream_with_hotwords(&expect) };
         st.accept_waveform(rate, &s);
         self.0.decode(&st);
-        st.get_result().map(|r| r.text.trim().to_lowercase()).unwrap_or_default()
+        let Some(r) = st.get_result() else { return String::new() };
+        if !self.1 || screen.is_empty() || r.ys_log_probs.len() != r.tokens.len() { return r.text.trim().to_lowercase() }
+        // Each word is as sure as the least sure of its pieces.
+        let mut heard = Vec::<(String, f32)>::new();
+        for (t, p) in r.tokens.iter().zip(&r.ys_log_probs) {
+            if t.starts_with(' ') || heard.is_empty() { heard.push((String::new(), 1.0)) }
+            let w = heard.last_mut().unwrap();
+            w.0 += t.trim();
+            if t.contains(char::is_alphanumeric) { w.1 = w.1.min(p.exp()) }
+        }
+        names(&heard, screen).to_lowercase()
     }
 }
 
@@ -122,8 +145,8 @@ const NOISE: u32 = 60;
 /// How long after the last loud moment the detector keeps listening, in frames.
 const WARM: u32 = 25;
 
-/// Runs until the sender of audio goes away. `quick` says whether words so far are already a complete command.
-fn work(audio: Receiver<Vec<f32>>, rate: i32, rec: Recogniser, mut ear: Option<Ear>, quick: impl Fn(&str) -> bool, mut out: impl FnMut(Heard)) {
+/// Runs until the sender of audio goes away. `expect` gives the names on screen, and `quick` says whether words so far are already a complete command.
+fn work(audio: Receiver<Vec<f32>>, rate: i32, rec: Recogniser, mut ear: Option<Ear>, expect: impl Fn() -> Arc<Vec<String>>, quick: impl Fn(&str) -> bool, mut out: impl FnMut(Heard)) {
     let n = (rate as f32 * FRAME) as usize;
     let mut buf: Vec<f32> = vec![];
     let mut before: VecDeque<f32> = VecDeque::new();
@@ -177,7 +200,9 @@ fn work(audio: Receiver<Vec<f32>>, rate: i32, rec: Recogniser, mut ear: Option<E
             let behind = buf.len() > n * 5;
             if (gate.quiet == 0 && due && !behind) || (!fresh && gate.quiet >= wait && (!behind || gate.quiet >= THINK)) || (over && !fresh) {
                 let begun = Instant::now();
-                let new = rec.words(rate, &phrase, up);
+                // Words shown while they're still talking come sooner without the names.
+                let screen = if gate.quiet > 0 || over { expect() } else { Arc::default() };
+                let new = rec.words(rate, &phrase, up, &screen);
                 (read, cost, fresh) = (phrase.len(), begun.elapsed(), gate.quiet > 0);
                 if trace { println!("read {:.1} s in {} ms: {new}", read as f32 / rate as f32, cost.as_millis()) }
                 if new != text { text = new; if !text.is_empty() { out(Heard::Partial(text.clone())) } }
@@ -201,14 +226,14 @@ pub fn microphones() -> Vec<String> {
 /// Listening lasts as long as this value does.
 pub struct Listening { _stream: cpal::Stream }
 
-pub fn listen(model: &Path, mic: &str, quick: impl Fn(&str) -> bool + Send + 'static, out: impl FnMut(Heard) + Send + 'static, lost: impl Fn(String) + Send + 'static) -> Result<Listening> {
+pub fn listen(model: &Path, mic: &str, expect: impl Fn() -> Arc<Vec<String>> + Send + 'static, quick: impl Fn(&str) -> bool + Send + 'static, out: impl FnMut(Heard) + Send + 'static, lost: impl Fn(String) + Send + 'static) -> Result<Listening> {
     let host = cpal::default_host();
     let dev = host.input_devices()?.find(|d| !mic.is_empty() && d.name().is_ok_and(|n| n == mic)).or_else(|| host.default_input_device()).ok_or_else(|| anyhow!("No microphone found"))?;
     let conf = dev.default_input_config()?;
     let (rate, ch) = (conf.sample_rate() as i32, conf.channels() as usize);
     let (rec, ear) = (Recogniser::new(model)?, Ear::new(model, rate));
     let (tx, rx) = channel::<Vec<f32>>();
-    std::thread::Builder::new().name("ears".into()).spawn(move || work(rx, rate, rec, ear, quick, out))?;
+    std::thread::Builder::new().name("ears".into()).spawn(move || work(rx, rate, rec, ear, expect, quick, out))?;
     let push = move |s: &mut dyn Iterator<Item = f32>| {
         let all: Vec<f32> = s.collect();
         // On a two-input interface the mic is often on one side only, so use the louder side.
@@ -268,12 +293,12 @@ mod tests {
 }
 
 /// Plays a recording through exactly the same path as the microphone, at real speed.
-pub fn replay(wav: &Path, model: &Path, quick: impl Fn(&str) -> bool + Send + 'static, out: impl FnMut(Heard) + Send + 'static) -> Result<()> {
+pub fn replay(wav: &Path, model: &Path, expect: impl Fn() -> Arc<Vec<String>> + Send + 'static, quick: impl Fn(&str) -> bool + Send + 'static, out: impl FnMut(Heard) + Send + 'static) -> Result<()> {
     let w = sherpa_onnx::Wave::read(&wav.to_string_lossy()).ok_or_else(|| anyhow!("Can't read {}", wav.display()))?;
     let rate = w.sample_rate();
     let (rec, ear) = (Recogniser::new(model)?, Ear::new(model, rate));
     let (tx, rx) = channel();
-    let t = std::thread::spawn(move || work(rx, rate, rec, ear, quick, out));
+    let t = std::thread::spawn(move || work(rx, rate, rec, ear, expect, quick, out));
     let mut s = vec![0.0005; rate as usize / 2];
     s.extend_from_slice(w.samples());
     s.extend(vec![0.0005; rate as usize]);
