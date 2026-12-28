@@ -4,13 +4,13 @@ mod windows;
 #[cfg(windows)]
 mod windows_ui;
 #[cfg(windows)]
-pub use self::{windows::*, windows_ui::{Hooks, only_one, point, quit, repaint, run}};
+pub use self::{windows::*, windows_ui::{Hooks, SHARP, bar_rect, mark, only_one, point, quit, repaint, run, unmark}};
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
 mod mac_ui;
 #[cfg(target_os = "macos")]
-pub use self::{mac::*, mac_ui::{Hooks, only_one, point, quit, repaint, run}};
+pub use self::{mac::*, mac_ui::{Hooks, SHARP, bar_rect, mark, only_one, point, quit, repaint, run, unmark}};
 
 pub type Pt = [i32; 2];
 

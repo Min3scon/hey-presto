@@ -6,7 +6,7 @@ use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSPasteboard, NSPasteboardTypeString, NSRunningApplication, NSScreen, NSWorkspace, NSWorkspaceOpenConfiguration};
 use objc2_application_services::{AXCopyMultipleAttributeOptions, AXError, AXIsProcessTrusted, AXIsProcessTrustedWithOptions, AXUIElement, AXValue, AXValueType, kAXTrustedCheckOptionPrompt};
 use objc2_core_audio::{AudioObjectGetPropertyData, AudioObjectPropertyAddress, AudioObjectSetPropertyData};
-use objc2_core_foundation::{CFArray, CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize, ConcreteType};
+use objc2_core_foundation::{CFArray, CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType, CFURL, CGPoint, CGRect, CGSize, ConcreteType};
 use objc2_core_graphics::*;
 use objc2_foundation::{MainThreadMarker, NSPoint, NSString, NSURL};
 use std::{collections::VecDeque, path::{Path, PathBuf}, ptr::{NonNull, null}, sync::{Mutex, atomic::{AtomicBool, Ordering::Relaxed}}, thread::sleep, time::{Duration, Instant}};
@@ -135,6 +135,18 @@ pub fn screens() -> Vec<[i32; 4]> {
     let (mut ids, mut n) = ([0; 16], 0);
     unsafe { CGGetActiveDisplayList(16, ids.as_mut_ptr(), &mut n) };
     ids[..n as usize].iter().map(|i| corners(CGDisplayBounds(*i))).collect()
+}
+
+/// Such as "en_GB".
+pub fn region() -> String {
+    std::process::Command::new("defaults").args(["read", "-g", "AppleLocale"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "unknown".into())
+}
+
+/// The time in UTC, for the log.
+pub fn clock() -> String {
+    let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let d = s.as_secs() % 86400;
+    format!("{:02}:{:02}:{:02}.{:03}", d / 3600, d / 60 % 60, d % 60, s.subsec_millis())
 }
 
 /// How long since the mouse or keyboard was last used.
@@ -431,6 +443,12 @@ fn scan(w: &W) -> Vec<Element> {
     }
     out.retain(|e| !e.name.is_empty() || matches!(e.kind, "edit" | "document"));
     out
+}
+
+/// The address of a web page, and whether it's still loading.
+pub fn address(h: &Handle) -> Option<(String, bool)> {
+    let u = ax::<CFURL>(&h.0, "AXURL")?;
+    Some((u.string().to_string(), !ax::<CFBoolean>(&h.0, "AXLoaded").is_none_or(|b| b.as_bool())))
 }
 
 pub fn look() -> Screen {

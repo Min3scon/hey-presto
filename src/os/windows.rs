@@ -117,6 +117,19 @@ pub fn screens() -> Vec<[i32; 4]> {
     v
 }
 
+/// Such as "en-GB".
+pub fn region() -> String {
+    let mut b = [0u16; 85];
+    let n = unsafe { windows::Win32::Globalization::GetUserDefaultLocaleName(&mut b) }.max(1) as usize - 1;
+    String::from_utf16_lossy(&b[..n])
+}
+
+/// The time of day, for the log.
+pub fn clock() -> String {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!("{:02}:{:02}:{:02}.{:03}", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds)
+}
+
 /// How long since the mouse or keyboard was last used.
 pub fn idle() -> Duration {
     let mut i = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
@@ -247,7 +260,9 @@ pub fn load_apps() {
                 let Some(it) = one[0].take() else { break };
                 let text = |kind| it.GetDisplayName(kind).ok().and_then(|p| { let s = p.to_string().ok(); CoTaskMemFree(Some(p.0 as _)); s });
                 if let (Some(name), Some(id)) = (text(SIGDN_NORMALDISPLAY), text(SIGDN_PARENTRELATIVEPARSING)) {
-                    if !name.to_lowercase().contains("uninstall") { v.push(App { name, id }) }
+                    // Chrome's own shortcut to a site is slower than the site's address, and opens a tab instead of a window.
+                    let shortcut = id.contains("_crx_") && crate::instant::site(&name).is_some();
+                    if !shortcut && !name.to_lowercase().contains("uninstall") { v.push(App { name, id }) }
                 }
             }
         }
@@ -296,14 +311,16 @@ fn open(name: &str, another: bool) -> Result<()> {
     };
     if let Some(h) = of_app(&label).filter(|_| !another) { return raise(h) }
     let id = id.ok_or_else(|| anyhow!("{name} isn't installed on this PC"))?;
-    let before = list();
+    let (before, was) = (list(), unsafe { GetForegroundWindow() });
     unsafe {
         SendInput(&[INPUT { r#type: INPUT_MOUSE, ..Default::default() }], size_of::<INPUT>() as i32);
         let r = ShellExecuteW(None, w!("open"), &HSTRING::from(format!("shell:AppsFolder\\{id}")), None, None, SW_SHOWNORMAL);
         if r.0 as isize <= 32 { bail!("Windows couldn't start {label}") }
     }
     let mut new = None;
-    until(10_000, || { new = of_app(&label).filter(|h| !before.contains(h)).or_else(|| list().into_iter().find(|h| !before.contains(h))); new.is_some() });
+    until(10_000, || { new = of_app(&label).filter(|h| !before.contains(h)).or_else(|| list().into_iter().find(|h| !before.contains(h)))
+        // Some come back in a window they already had.
+        .or_else(|| Some(unsafe { GetForegroundWindow() }).filter(|h| *h != was && real_window(*h))); new.is_some() });
     let h = new.ok_or_else(|| anyhow!("{label} didn't open a window"))?;
     unsafe { WaitForInputIdleOf(h) };
     if unsafe { GetForegroundWindow() } != h { let _ = raise(h); }
@@ -377,7 +394,11 @@ fn elements(h: HWND, area: RECT) -> Result<Vec<Element>> {
         for p in [UIA_NamePropertyId, UIA_ControlTypePropertyId, UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId, UIA_ValueValuePropertyId, UIA_SelectionItemIsSelectedPropertyId] {
             cache.AddProperty(p)?;
         }
-        let found = a.ElementFromHandle(h)?.FindAllBuildCache(TreeScope_Descendants, &any.unwrap(), &cache)?;
+        // Leaving out what's scrolled away saves half the time. Tabs count even when they don't fit.
+        let shown = a.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &VARIANT::from(false))?;
+        let tab = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_TabItemControlTypeId.0))?;
+        let want = a.CreateOrCondition(&a.CreateAndCondition(&shown, &any.unwrap())?, &tab)?;
+        let found = a.ElementFromHandle(h)?.FindAllBuildCache(TreeScope_Descendants, &want, &cache)?;
         let mut out = vec![];
         for i in 0..found.Length()? {
             let e = found.GetElement(i)?;
@@ -395,6 +416,12 @@ fn elements(h: HWND, area: RECT) -> Result<Vec<Element>> {
         }
         Ok(out)
     }
+}
+
+/// The address of a web page, and whether it's still loading.
+pub fn address(h: &Handle) -> Option<(String, bool)> {
+    let get = |p| unsafe { h.0.GetCurrentPropertyValue(p) }.ok().and_then(|v| BSTR::try_from(&v).ok()).map(|s| s.to_string());
+    Some((get(UIA_ValueValuePropertyId)?, get(UIA_AriaPropertiesPropertyId).is_some_and(|s| s.contains("busy=true"))))
 }
 
 pub fn look() -> Screen {
@@ -487,7 +514,7 @@ pub fn place_of(e: &Handle) -> Option<[i32; 4]> {
 
 /// A stand-in for tests.
 #[cfg(test)]
-pub fn nothing() -> Handle { uia().map(|a| unsafe { Handle(a.GetRootElement().unwrap()) }).unwrap() }
+pub fn nothing() -> Handle { static ONE: Mutex<()> = Mutex::new(()); let _one = ONE.lock(); uia().map(|a| unsafe { Handle(a.GetRootElement().unwrap()) }).unwrap() }
 
 pub fn focus_element(e: &Handle) -> bool {
     unsafe { e.0.SetFocus().is_ok() }

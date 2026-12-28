@@ -15,6 +15,7 @@ const REDRAW: u32 = WM_APP + 1;
 const POINT: u32 = WM_APP + 2;
 const SHIELD: u32 = WM_APP + 3;
 const TRAY: u32 = WM_APP + 4;
+const MARK: u32 = WM_APP + 5;
 /// What Windows sends when the taskbar has restarted and forgotten its icons.
 static TASKBAR: AtomicU32 = AtomicU32::new(0);
 
@@ -30,6 +31,8 @@ struct State {
     hits: Vec<([f32; 4], Hit)>,
     at: Pt,
     scale: f32,
+    /// What's been drawn on the screen.
+    marks: Vec<HWND>,
     /// Whether the tray icon is showing on or off.
     tray: Option<bool>,
     /// When the tray icon was last clicked, so a double click doesn't switch it on and off again.
@@ -48,6 +51,15 @@ pub fn bar_rect() -> [i32; 4] {
 }
 pub fn repaint() { if let Some(h) = hwnd(&BAR) { unsafe { let _ = PostMessageW(Some(h), REDRAW, WPARAM(0), LPARAM(0)); } } }
 pub fn point(p: Pt) { if let Some(h) = hwnd(&BAR) { unsafe { let _ = PostMessageW(Some(h), POINT, WPARAM(p[0] as usize), LPARAM(p[1] as isize)); } } }
+/// Picture dots for each unit of screen distance.
+pub const SHARP: f32 = 1.0;
+/// Leaves a picture on the screen that clicks go through, until `unmark`.
+pub fn mark(pix: tiny_skia::Pixmap, at: Pt) {
+    let Some(h) = hwnd(&BAR) else { return };
+    let p = Box::into_raw(Box::new((pix, at)));
+    if unsafe { PostMessageW(Some(h), MARK, WPARAM(0), LPARAM(p as isize)) }.is_err() { drop(unsafe { Box::from_raw(p) }) }
+}
+pub fn unmark() { if let Some(h) = hwnd(&BAR) { unsafe { let _ = PostMessageW(Some(h), MARK, WPARAM(0), LPARAM(0)); } } }
 pub fn quit() { if let Some(h) = hwnd(&BAR) { unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); } } }
 
 /// Lays an invisible sheet over part of the screen that catches the real mouse. It lifts itself soon after the last call.
@@ -146,6 +158,16 @@ unsafe extern "system" fn bar(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
                 SetTimer(Some(h), 2, 1200, None);
                 return LRESULT(new as isize);
             },
+            MARK if l.0 == 0 => for x in s.marks.drain(..) { let _ = DestroyWindow(x); },
+            MARK => {
+                let (pix, at) = *Box::from_raw(l.0 as *mut (tiny_skia::Pixmap, Pt));
+                let me = GetModuleHandleW(None).map(HINSTANCE::from).ok();
+                if let Ok(x) = CreateWindowExW(LAYER | WS_EX_TRANSPARENT, w!("HeyPrestoPointer"), w!(""), WS_POPUP, at[0], at[1], 1, 1, None, None, me, None) {
+                    show(x, &pix, at[0], at[1]);
+                    let _ = ShowWindow(x, SW_SHOWNOACTIVATE);
+                    s.marks.push(x);
+                }
+            }
             WM_TIMER => { let _ = KillTimer(Some(h), w.0); if let Some(a) = hwnd(if w.0 == 1 { &ARROW } else { &SHEET }) { let _ = ShowWindow(a, SW_HIDE); } }
             WM_HOTKEY => (s.hooks.click)(Hit::Power),
             TRAY => match l.0 as u32 {
@@ -191,6 +213,8 @@ unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
 
 fn home(_scale: f32) -> Pt { [unsafe { GetSystemMetrics(SM_CXSCREEN) } / 2, 4] }
 
+const LAYER: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_LAYERED.0 | WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0);
+
 /// Shows the bar and runs until the app is closed.
 pub fn run(hooks: Hooks) -> Result<()> {
     unsafe {
@@ -198,15 +222,14 @@ pub fn run(hooks: Hooks) -> Result<()> {
         for (name, f) in [(w!("HeyPresto"), bar as unsafe extern "system" fn(_, _, _, _) -> _), (w!("HeyPrestoPointer"), plain)] {
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(f), hInstance: me, lpszClassName: name, ..Default::default() });
         }
-        let style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-        let h = CreateWindowExW(style, w!("HeyPresto"), w!("Hey Presto"), WS_POPUP, 0, 0, 1, 1, None, None, Some(me), None)?;
-        let a = CreateWindowExW(style | WS_EX_TRANSPARENT, w!("HeyPrestoPointer"), w!(""), WS_POPUP, 0, 0, 1, 1, None, None, Some(me), None)?;
-        let sheet = CreateWindowExW(style, w!("HeyPrestoPointer"), w!(""), WS_POPUP, 0, 0, 1, 1, None, None, Some(me), None)?;
+        let h = CreateWindowExW(LAYER, w!("HeyPresto"), w!("Hey Presto"), WS_POPUP, 0, 0, 1, 1, None, None, Some(me), None)?;
+        let a = CreateWindowExW(LAYER | WS_EX_TRANSPARENT, w!("HeyPrestoPointer"), w!(""), WS_POPUP, 0, 0, 1, 1, None, None, Some(me), None)?;
+        let sheet = CreateWindowExW(LAYER, w!("HeyPrestoPointer"), w!(""), WS_POPUP, 0, 0, 1, 1, None, None, Some(me), None)?;
         let _ = SetLayeredWindowAttributes(sheet, COLORREF(0), 1, LWA_ALPHA);
         SHEET.store(sheet.0 as isize, Ordering::Relaxed);
         let scale = GetDpiForWindow(h) as f32 / 96.0;
         let saved = (hooks.place)(None).filter(|p| !MonitorFromPoint(POINT_ { x: p[0], y: p[1] + 10 }, MONITOR_DEFAULTTONULL).is_invalid());
-        let mut s = Box::new(State { hooks, hits: vec![], at: saved.unwrap_or(home(scale)), scale, tray: None, clicked: None });
+        let mut s = Box::new(State { hooks, hits: vec![], at: saved.unwrap_or(home(scale)), scale, marks: vec![], tray: None, clicked: None });
         TASKBAR.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
         SetWindowLongPtrW(h, GWLP_USERDATA, &mut *s as *mut _ as isize);
         redraw(h, &mut s);

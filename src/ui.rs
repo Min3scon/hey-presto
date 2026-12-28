@@ -35,12 +35,13 @@ const PAPER: [u8; 3] = [0xF7, 0xF3, 0xEA];
 const DIM: [u8; 3] = [0xA8, 0xA1, 0x94];
 const FLAME: [u8; 3] = [0xFF, 0x73, 0x3C];
 
-fn fonts() -> &'static (FontRef<'static>, FontRef<'static>) {
-    static F: std::sync::OnceLock<(FontRef, FontRef)> = std::sync::OnceLock::new();
-    F.get_or_init(|| (FontRef::try_from_slice(include_bytes!("../assets/text.ttf")).unwrap(), FontRef::try_from_slice(include_bytes!("../assets/strong.ttf")).unwrap()))
+/// Plain, strong and handwriting.
+fn fonts() -> &'static [FontRef<'static>; 3] {
+    static F: std::sync::OnceLock<[FontRef; 3]> = std::sync::OnceLock::new();
+    F.get_or_init(|| [&include_bytes!("../assets/text.ttf")[..], &include_bytes!("../assets/strong.ttf")[..], &include_bytes!("../assets/hand.ttf")[..]].map(|f| FontRef::try_from_slice(f).unwrap()))
 }
 
-struct Pen { pix: Pixmap, k: f32, hits: Vec<([f32; 4], Hit)> }
+pub struct Pen { pub pix: Pixmap, k: f32, hits: Vec<([f32; 4], Hit)> }
 
 fn paint(c: [u8; 3], a: f32) -> Paint<'static> {
     let mut p = Paint { anti_alias: true, ..Default::default() };
@@ -48,14 +49,15 @@ fn paint(c: [u8; 3], a: f32) -> Paint<'static> {
     p
 }
 
-fn width(s: &str, size: f32, strong: bool) -> f32 {
-    let f = if strong { &fonts().1 } else { &fonts().0 }.as_scaled(PxScale::from(size));
+/// `face` is which font, or whether it's the strong one.
+pub fn width(s: &str, size: f32, face: impl Into<usize>) -> f32 {
+    let f = fonts()[face.into()].as_scaled(PxScale::from(size));
     let mut last = None;
     s.chars().map(|c| { let g = f.glyph_id(c); let w = f.h_advance(g) + last.map_or(0.0, |l| f.kern(l, g)); last = Some(g); w }).sum()
 }
 
 /// Breaks text into lines that fit.
-fn wrap(s: &str, size: f32, strong: bool, max: f32) -> Vec<String> {
+pub fn wrap(s: &str, size: f32, strong: impl Into<usize> + Copy, max: f32) -> Vec<String> {
     let mut v: Vec<String> = vec![];
     for w in s.split_whitespace() {
         match v.last_mut() {
@@ -68,7 +70,7 @@ fn wrap(s: &str, size: f32, strong: bool, max: f32) -> Vec<String> {
 }
 
 impl Pen {
-    fn new(w: f32, h: f32, k: f32) -> Self {
+    pub fn new(w: f32, h: f32, k: f32) -> Self {
         Self { pix: Pixmap::new((w * k).ceil() as u32, (h * k).ceil() as u32).unwrap(), k, hits: vec![] }
     }
 
@@ -85,15 +87,15 @@ impl Pen {
         if let Some(p) = p.finish() { self.pix.fill_path(&p, &paint(c, a), FillRule::Winding, Transform::from_scale(self.k, self.k), None); }
     }
 
-    fn line(&mut self, pts: &[(f32, f32)], w: f32, c: [u8; 3], a: f32) {
+    pub fn line(&mut self, pts: &[(f32, f32)], w: f32, c: [u8; 3], a: f32) {
         let mut p = PathBuilder::new();
         for (i, q) in pts.iter().enumerate() { if i == 0 { p.move_to(q.0, q.1) } else { p.line_to(q.0, q.1) } }
         if let Some(p) = p.finish() { self.pix.stroke_path(&p, &paint(c, a), &Stroke { width: w, line_cap: LineCap::Round, ..Default::default() }, Transform::from_scale(self.k, self.k), None); }
     }
 
     /// Draws one line of text with its middle at `cy`. Returns its width.
-    fn text(&mut self, s: &str, x: f32, cy: f32, size: f32, strong: bool, c: [u8; 3]) -> f32 {
-        let face = if strong { &fonts().1 } else { &fonts().0 };
+    pub fn text(&mut self, s: &str, x: f32, cy: f32, size: f32, face: impl Into<usize>, c: [u8; 3]) -> f32 {
+        let face = &fonts()[face.into()];
         let f = face.as_scaled(PxScale::from(size * self.k));
         // Centre on the height of capital letters, which is what the eye lines up.
         let base = cy * self.k + f.ascent() * 0.36;
@@ -214,7 +216,8 @@ pub fn paint_all(u: &Ui, k: f32, room: f32) -> Painted {
         right -= p.button("No", right, cy, 20.0, false, Hit::No) + 8.0;
         p.button("Yes", right, cy, 20.0, true, Hit::Yes);
     } else if u.mode == Mode::Working {
-        p.button("Stop", right, cy, 18.0, false, Hit::Stop);
+        right -= p.button("Stop", right, cy, 18.0, false, Hit::Stop);
+        if note_w > 0.0 { p.text(&u.note, right - note_w + 4.0, cy, 18.0, false, DIM); }
     } else if note_w > 0.0 {
         p.text(&u.note, right - note_w + 14.0, cy, 18.0, false, DIM);
     }

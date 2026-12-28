@@ -160,11 +160,76 @@ pub fn steps(said: &str) -> (Vec<Action>, String) {
     (done, all[left..].join(", then "))
 }
 
-fn browser(app: &str) -> bool { ["chrome", "edge", "firefox", "safari", "brave", "opera"].iter().any(|b| app.to_lowercase().contains(b)) }
+/// "https://www.bbc.co.uk/news" is on "bbc.co.uk".
+pub fn host(url: &str) -> &str { url.split('/').nth(2).unwrap_or("").trim_start_matches("www.") }
 
-/// Is this window somewhere with a search of its own?
-pub fn searches(window: &str) -> bool {
-    ["spotify", "amazon", "ebay", "reddit", "twitch", "netflix", "maps", "explorer", "finder", "steam", "discord", "github", "wikipedia", "tiktok", "instagram", "facebook", "gmail", "drive", "music", "store", "settings"].iter().any(|s| window.contains(s))
+pub fn browser(app: &str) -> bool { ["chrome", "edge", "firefox", "safari", "brave", "opera"].iter().any(|b| app.to_lowercase().contains(b)) }
+
+/// The first step on its own, and the rest.
+pub fn cut(said: &str) -> (String, String) {
+    let mut p = pieces(said);
+    if p.is_empty() { return (said.into(), String::new()) }
+    let first = p.remove(0);
+    (first, p.join(", then "))
+}
+
+/// "Open the xqc video back up", "bring that page back": the words that say which one, or none for the last one. None if it isn't that.
+pub fn again(said: &str) -> Option<Vec<String>> {
+    const FILL: &str = " open reopen bring put get go load pull show play back up on to the a that this it again video videos tab tabs page window website site i we you me was were just watching reading looking at had closed shut from before earlier my which one thing last about with of and ";
+    let s = clean(said).1;
+    let w: Vec<&str> = s.split(' ').collect();
+    let has = |l: &[&str]| w.iter().any(|x| l.contains(x));
+    let back = has(&["back", "again", "earlier"]) || s.contains("just closed") || has(&["was", "were"]) && has(&["watching", "on", "reading", "looking"]);
+    if !(w[0] == "reopen" || back && matches!(w[0], "open" | "bring" | "put" | "get" | "go" | "load" | "pull" | "show" | "play")) || w.len() > 14 { return None }
+    if has(&["not", "don't", "dont", "if", "how", "why", "when", "call", "volume", "sound", "brightness", "top", "bottom", "start", "beginning", "end", "home", "sleep", "bed", "work", "first", "second", "third", "next", "previous", "other", "new", "music", "song", "him", "her", "them"]) { return None }
+    let words: Vec<String> = w.iter().filter(|x| !FILL.contains(&format!(" {x} "))).map(|x| x.to_string()).collect();
+    // "Go back" is a browser's own button, and "play it again" is the video's.
+    let last = matches!(w[0], "open" | "reopen" | "bring" | "get") && has(&["it", "that", "this", "tab", "page", "video", "window", "site", "website"]) && !has(&["the"]);
+    (if words.is_empty() { last } else { w[0] != "go" || s.starts_with("go back to ") }).then_some(words)
+}
+
+/// How well these words fit a page: two for each one in its title, one for each elsewhere on it. 0 if too few do.
+pub fn fits(words: &[String], title: &str, also: &str) -> usize {
+    let list = |t: &str| t.to_lowercase().split(|c: char| !c.is_alphanumeric()).map(str::to_string).collect::<Vec<_>>();
+    let (t, a) = (list(title), list(also));
+    let score: Vec<usize> = words.iter().map(|w| if t.iter().any(|x| same(w, x)) { 2 } else if a.contains(w) { 1 } else { 0 }).filter(|n| *n > 0).collect();
+    if score.len() * 3 >= words.len() * 2 { score.iter().sum() } else { 0 }
+}
+
+/// "Show me the latest joe bartolozzi reaction video": whose videos to look up while they're still talking. Only when it's plainly a request.
+pub fn newest(said: &str) -> Option<String> {
+    let s = clean(said).1;
+    let w: Vec<&str> = s.split(' ').collect();
+    let at = w.iter().position(|w| matches!(*w, "latest" | "newest" | "recent" | "last"))?;
+    let asks = ["play", "show", "watch", "find", "put", "open", "go", "get", "pull", "bring", "load"].contains(&w[0]);
+    let tube = matches!(w[0], "play" | "watch") || w.iter().any(|w| matches!(*w, "video" | "videos" | "vid" | "youtube" | "reaction" | "upload" | "vlog" | "episode"));
+    if !asks || !tube { return None }
+    // "xqc's latest reaction" has the name in front.
+    let from = w[..at].iter().rposition(|w| matches!(*w, "and" | "then" | "me" | "us" | "play" | "watch" | "find" | "get" | "up" | "put")).map_or(1, |i| i + 1);
+    let x: Vec<&str> = w[from.min(at)..at].iter().chain(w[at + 1..].iter()).take_while(|w| !matches!(**w, "and" | "then" | "where" | "that")).filter(|w| !matches!(**w, "video" | "videos" | "vid" | "one" | "from" | "by" | "on" | "youtube" | "the" | "of" | "a" | "his" | "her" | "their" | "channel" | "upload" | "please" | "most" | "to")).map(|w| w.strip_suffix("'s").unwrap_or(w)).collect();
+    (1..=6).contains(&x.len()).then(|| x.join(" "))
+}
+
+/// Could this be about something that was open before?
+pub fn earlier(said: &str) -> bool { said.split(' ').any(|w| matches!(w, "back" | "again" | "earlier" | "before" | "closed" | "reopen" | "watching" | "last" | "previous" | "was")) }
+
+/// Is this app, or the site in this browser, somewhere with a search of its own?
+pub fn searches(app: &str, title: &str) -> bool {
+    let (a, t) = (app.to_lowercase(), title.to_lowercase());
+    if browser(&a) || a == "msedge" {
+        return ["spotify", "amazon", "ebay", "reddit", "twitch", "netflix", "google maps", "maps.google", "github", "wikipedia", "tiktok", "instagram", "facebook", "gmail", "mail.google", "google drive", "drive.google"].iter().any(|s| t.contains(s))
+    }
+    ["spotify", "explorer", "finder", "steam", "discord", "whatsapp", "music", "microsoft store", "app store"].iter().any(|s| a.contains(s))
+}
+
+/// The app and address the last of these steps ends up in, if they go anywhere.
+pub fn place(plan: &[Action]) -> Option<(String, String)> {
+    plan.iter().rev().find_map(|a| match a {
+        Action::Open { app } => Some((app.clone(), app.clone())),
+        Action::Url { url } => Some(("chrome".into(), url.clone())),
+        Action::Play { .. } => Some(("chrome".into(), "youtube".into())),
+        _ => None,
+    })
 }
 
 /// The actions for words that are complete, unmistakable commands. None means it needs thought.
@@ -173,10 +238,16 @@ pub fn parse(said: &str) -> Option<Vec<Action>> {
     (rest.is_empty() && !a.is_empty()).then_some(a)
 }
 
+/// The address of a site known by name.
+pub fn site(name: &str) -> Option<&'static str> {
+    let n = name.to_lowercase().replace(' ', "");
+    SITES.iter().find(|s| s.0.replace(' ', "") == n).map(|s| s.1)
+}
+
 /// One step on its own.
 /// Everyday ways of saying things, turned into the one the rules below know.
 fn other_words(s: &str) -> String {
-    let s = [" a little bit more", " a little more", " a bit more", " a little bit", " a little", " some more", " more", " again"].iter().find_map(|e| s.strip_suffix(e).map(|x| if e.contains("bit") || e.contains("little") { format!("{x} a bit") } else { x.into() })).unwrap_or(s.to_string());
+    let s = [" a little bit more", " a little more", " a bit more", " a little bit", " a little", " some more", " more", " back up", " up again", " again"].iter().find_map(|e| s.strip_suffix(e).map(|x| if e.contains("bit") || e.contains("little") { format!("{x} a bit") } else { x.into() })).unwrap_or(s.to_string());
     let s = s.as_str();
     let is = |list: &[&str]| list.contains(&s);
     if is(&["scroll", "go down", "keep going down", "scroll down further", "keep going", "scroll further down"]) { return "scroll down".into() }
@@ -211,7 +282,7 @@ fn other_words(s: &str) -> String {
 }
 
 /// An app that's installed, or a site it knows.
-fn known(x: &str) -> bool {
+pub fn known(x: &str) -> bool {
     SITES.iter().any(|y| y.0.replace(' ', "") == x.replace(' ', "")) || { let n = os::app_names(); os::best_match(x, &n.iter().map(String::as_str).collect::<Vec<_>>()).is_some() }
 }
 
@@ -220,6 +291,7 @@ fn one(said: &str) -> Option<Vec<Action>> {
     let s = other_words(&s);
     let s = s.as_str();
     let mac = cfg!(target_os = "macos");
+    if crate::marks::any() && wipes(s) { return Some(vec![Action::Unmark]) }
     match s {
         "new tab" | "open a new tab" | "open new tab" => return key("ctrl+t"),
         "close tab" | "close this tab" | "close the tab" => return key("ctrl+w"),
@@ -289,11 +361,11 @@ fn one(said: &str) -> Option<Vec<Action>> {
         let x = x.strip_prefix("the ").or_else(|| x.strip_prefix("my ")).or_else(|| x.strip_prefix("up ")).unwrap_or(x);
         let x = x.strip_suffix(" app").or_else(|| x.strip_suffix(" website")).unwrap_or(x);
         let names = os::app_names();
-        let site = SITES.iter().find(|y| y.0.replace(' ', "") == x.replace(' ', ""));
+        let site = site(x);
         if let Some(i) = os::best_match(x, &names.iter().map(String::as_str).collect::<Vec<_>>()) {
             if site.is_none() || names[i].to_lowercase() == x { return Some(vec![Action::Open { app: names[i].clone() }]) }
         }
-        if let Some((_, u)) = site { return url(*u) }
+        if let Some(u) = site { return url(u) }
         // A name of more than three words is more likely to be several steps run together.
         if x.split(" dot ").next().unwrap_or("").split(' ').count() > 3 { continue }
         let host = x.replace(" dot ", ".").replace(' ', "");
@@ -313,14 +385,14 @@ fn video(s: &str) -> Option<Action> {
     // "The latest X reaction" is a kind of video, not a channel called that, so it needs the AI.
     if s.split(' ').any(|w| " reaction reactions reacting reacts review reviews gameplay stream podcast episode trailer song short shorts tutorial vlog interview highlights where with about when ".contains(&format!(" {w} "))) && NEW.iter().any(|n| s.contains(n)) { return None }
     let s = s.strip_suffix(" on").unwrap_or(s);
-    if let Some(q) = s.strip_suffix(" on youtube").filter(|q| !q.contains("video")) { return Some(Action::Play { channel: None, about: None, search: Some(q.into()) }) }
+    if let Some(q) = s.strip_suffix(" on youtube").filter(|q| !q.contains("video")) { return Some(Action::Play { channel: None, about: None, search: Some(q.into()), video: None }) }
     let s = s.strip_suffix(" on youtube").unwrap_or(s).strip_prefix("the ").unwrap_or(s);
     for n in NEW {
-        for by in ["from", "by"] { for v in ["video", "youtube video", "upload"] { if let Some(c) = s.strip_prefix(&format!("{n} {v} {by} ")) { return Some(Action::Play { channel: Some(c.into()), about: None, search: None }) } } }
+        for by in ["from", "by"] { for v in ["video", "youtube video", "upload"] { if let Some(c) = s.strip_prefix(&format!("{n} {v} {by} ")) { return Some(Action::Play { channel: Some(c.into()), about: None, search: None, video: None }) } } }
         for v in ["video", "youtube video", "upload"] {
-            if let Some(c) = s.strip_suffix(&format!(" {n} {v}")) { return Some(Action::Play { channel: Some(c.strip_suffix("'s").unwrap_or(c).into()), about: None, search: None }) }
+            if let Some(c) = s.strip_suffix(&format!(" {n} {v}")) { return Some(Action::Play { channel: Some(c.strip_suffix("'s").unwrap_or(c).into()), about: None, search: None, video: None }) }
         }
-        if let Some(c) = s.strip_prefix(&format!("{n} ")).and_then(|c| c.strip_suffix(" video")) { return Some(Action::Play { channel: Some(c.into()), about: None, search: None }) }
+        if let Some(c) = s.strip_prefix(&format!("{n} ")).and_then(|c| c.strip_suffix(" video")) { return Some(Action::Play { channel: Some(c.into()), about: None, search: None, video: None }) }
     }
     None
 }
@@ -404,6 +476,22 @@ fn slips(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
+/// "Circle the search bar": how to mark it, and what.
+pub fn marks(s: &str) -> Option<(&'static str, &str)> {
+    const HOW: [(&str, &str); 16] = [("circle ", "circle"), ("draw a circle around ", "circle"), ("draw a circle round ", "circle"), ("put a circle around ", "circle"), ("draw a ring around ", "circle"), ("draw a box around ", "box"), ("put a box around ", "box"), ("highlight ", "box"),
+        ("underline ", "underline"), ("draw a line under ", "underline"), ("point to ", "arrow"), ("point at ", "arrow"), ("draw an arrow to ", "arrow"), ("draw an arrow pointing to ", "arrow"), ("draw an arrow pointing at ", "arrow"), ("put an arrow on ", "arrow")];
+    let (what, shape) = HOW.iter().find_map(|(p, h)| Some((s.strip_prefix(p)?, *h)))?;
+    let what = [" on my screen", " on the screen", " on screen", " for me"].iter().find_map(|e| what.strip_suffix(e)).unwrap_or(what);
+    (!what.is_empty()).then_some((shape, what))
+}
+
+/// Asks for the drawings on the screen to go. Only means that while there are some.
+fn wipes(s: &str) -> bool {
+    let verb = ["clear", "remove", "erase", "wipe", "delete", "hide", "get rid of", "rub", "take away"].iter().find_map(|v| s.strip_prefix(v));
+    let what = verb.map(|r| r.trim_start().trim_end_matches(" please").trim_end_matches(" off").trim_end_matches(" out"));
+    what.is_some_and(|w| matches!(w, "" | "it" | "that" | "this" | "them" | "those" | "it all" | "everything" | "the screen" | "my screen") || w.split(' ').count() <= 5 && w.split(' ').any(|w| matches!(w, "drawing" | "drawings" | "mark" | "marks" | "annotations" | "writing" | "circle" | "circles" | "arrow" | "arrows" | "scribbles" | "doodles")))
+}
+
 /// "Click settings" means the one on screen, even if there's an app with that name.
 pub fn points(said: &str) -> bool { let s = clean(said).1; ["click ", "press ", "tap ", "select ", "hit ", "choose "].iter().any(|p| s.starts_with(p)) }
 
@@ -441,13 +529,54 @@ pub fn for_us(said: &str, recent: bool) -> bool {
 /// Could this be about something already on screen? If not, the AI needn't be told what's there.
 pub fn refers(said: &str) -> bool {
     const SELF: &str = " open draw make write create start put play search note remind turn set email message ";
-    const THERE: &str = " this that these those it its here there them they click press tap select tick choose pick page tab tabs button link menu scroll box field form reply screen window windows first second third last next previous top bottom left right close shut switch highlighted selected current another rest everything all every same again more less bigger smaller undo delete remove picture image paste copy rename save fill sign log one ones who whose where which guy man woman person girl boy thumbnail ";
+    const THERE: &str = " this that these those it its here there them they click press tap select tick choose pick page tab tabs button link menu scroll box field form reply screen window windows first second third last next previous top bottom left right close shut switch highlighted selected current another rest everything all every same again more less bigger smaller undo delete remove picture image paste copy rename save fill sign log one ones who whose where which guy man woman person girl boy thumbnail around arrow circle ring highlight underline label point ";
     let s = clean(said).1.replace(['.', '\''], " ");
     let mut words = s.split_whitespace();
     let first = words.next().unwrap_or("");
     // Talk that starts like a chat between people gets no picture of the screen unless it points at something.
     let first = format!(" {first} ");
     !(SELF.contains(&first) || TALK.contains(&first)) || words.any(|w| THERE.contains(&format!(" {w} ")))
+}
+
+/// Words that tie a question to the screen, the moment or what was said before.
+const CONTEXT: &str = " it its this that these those he him his she her hers they them their theirs here there i my our we your mine again same other else more too also one's ones and then now today tonight tomorrow yesterday latest newest current currently live still yet next last ago since until till screen video song picture photo image page tab window app site file button link box text comment message email reply response answer post channel stream film movie show episode clip game match level round score price title name book article letter note sale dad mum mate bro going happening lyrics soundtrack check weather news time left say says thing things ";
+const OPS: &str = " plus minus times divided multiplied percent % squared cubed root half quarter third double ";
+const UNITS: &str = " ounce ounces gram grams kilo kilos kilogram kilograms pound pounds stone stones tonne tonnes inch inches foot feet yard yards mile miles metre metres meter meters centimetre centimetres cm millimetre millimetres mm kilometre kilometres kilometer kilometers km pint pints litre litres ml millilitres gallon gallons cup cups second seconds minute minutes hour hours day days week weeks month months year years celsius fahrenheit centigrade mph kph acre acres ";
+
+/// Can this be answered without seeing the screen? Only when it's certain, because a wrong guess gives a bad answer and doubt only costs half a second.
+pub fn general(said: &str) -> bool {
+    let s = clean(said).1;
+    let w: Vec<&str> = s.split(' ').collect();
+    let has = |list: &str, w: &str| list.contains(&format!(" {w} "));
+    let after = |heads: &[&str]| heads.iter().find_map(|h| s.strip_prefix(h));
+    // Sums and conversions: nothing but numbers, units and small words, so nothing else can slip in.
+    if let Some(x) = after(&["what's ", "what is ", "how much is ", "how many ", "convert ", "work out ", "calculate "]) {
+        let (mut nums, mut ops, mut units) = (0, 0, 0);
+        if x.split(' ').all(|w| {
+            let n = w.trim_end_matches('%').parse::<f64>().is_ok() || has(" one two three four five six seven eight nine ten eleven twelve fifteen twenty thirty forty fifty sixty seventy eighty ninety hundred thousand million dozen ", w);
+            nums += n as i32;
+            ops += (has(OPS, w) || w.ends_with('%')) as i32;
+            units += has(UNITS, w) as i32;
+            n || has(OPS, w) || has(UNITS, w) || has(" a an the of in is are there to by off square and ", w)
+        }) && (nums > 0 && ops > 0 || units > 1) { return true }
+    }
+    // Everything else: no context word anywhere, even one that `clean` trims off.
+    if said.to_lowercase().split(|c: char| !c.is_alphanumeric() && c != '\'').any(|w| has(CONTEXT, w.trim_end_matches("'s"))) { return false }
+    // Spellings and meanings of a single word.
+    if after(&["how do you spell ", "how do you spell the word ", "spell ", "define ", "what's another word for ", "what is another word for "]).is_some_and(|x| !x.contains(' ')) { return true }
+    if after(&["what does ", "what does the word "]).and_then(|x| x.strip_suffix(" mean").or_else(|| x.strip_suffix(" stand for"))).is_some_and(|x| !x.contains(' ')) { return true }
+    if after(&["tell me a joke", "tell us a joke", "tell me a fact", "tell me a riddle"]).is_some() { return true }
+    // Something new, made from nothing. "the" or "on" usually means something already there.
+    if after(&["write me a ", "write me an ", "write a ", "write an ", "make up a "]).is_some() { return !w.iter().any(|w| has(" the on around under over above below beside in and ", w)) }
+    // Facts.
+    if after(&["who painted ", "who wrote ", "who invented ", "who discovered ", "who composed "]).is_some() { return true }
+    if after(&["who won "]).is_some() { return w.iter().any(|w| w.len() == 4 && w.parse::<u32>().is_ok()) }
+    if after(&["when did ", "when was "]).is_some() { return [" war ", " empire ", " titanic "].iter().any(|h| format!("{s} ").contains(h)) || [" invented", " built", " discovered"].iter().any(|e| s.ends_with(e)) || s.starts_with("when was the battle of ") }
+    if after(&["what is the ", "what's the "]).is_some_and(|x| ["capital of ", "population of ", "currency of ", "speed of light", "speed of sound", "boiling point of "].iter().any(|p| x.starts_with(p)) && !x.contains("of the ")) { return true }
+    if after(&["what is a ", "what is an ", "what's a ", "what's an "]).is_some_and(|x| !x.split(' ').any(|w| has(" good best better nice fair lot bit ", w))) { return true }
+    // "the" only before things that are never on screen as the thing meant: "how long is the video".
+    after(&["how far is ", "how far away is ", "how tall is ", "how high is ", "how deep is ", "how big is ", "how heavy is ", "how long is "])
+        .is_some_and(|x| x.starts_with("a ") || x.starts_with("an ") || x.split(' ').any(|w| has(" moon sun earth mars everest nevis eiffel nile amazon thames pacific atlantic china ", w)))
 }
 
 /// Does this carry on from what was just said? "...except the first one", "actually, make it blue".
@@ -490,6 +619,44 @@ mod tests {
     }
 
     #[test]
+    fn knows_when_to_draw_on_the_screen() {
+        assert_eq!(marks("circle the search bar"), Some(("circle", "the search bar")));
+        assert_eq!(marks("draw an arrow pointing to the like button on my screen"), Some(("arrow", "the like button")));
+        assert_eq!(marks("draw a house"), None);
+        for s in ["clear the drawings", "get rid of the circle", "rub that out", "clear my screen", "remove it", "wipe the screen", "clear all the marks please"] { assert!(wipes(s), "{s}") }
+        for s in ["clear my inbox", "remove the first video", "delete this file", "hide the taskbar", "clear up the mess in here"] { assert!(!wipes(s), "{s}") }
+        for s in ["draw a circle around the search button", "write hello on my screen", "where do i click to change the font", "underline the price"] { assert!(refers(s) && maybe(s, false), "{s}") }
+    }
+
+    #[test]
+    fn knows_what_to_bring_back() {
+        let w = |s: &str| again(s).map(|w| w.join(" "));
+        for s in ["open the xqc video back up", "open back up the xqc video", "bring back the xqc video", "reopen the xqc video", "put the xqc video back on", "go back to the xqc video", "open the xqc video i was just watching"] { assert_eq!(w(s).as_deref(), Some("xqc"), "{s}") }
+        for s in ["bring that back", "open that tab back up", "reopen it"] { assert_eq!(w(s).as_deref(), Some(""), "{s}") }
+        for s in ["go back", "open back up the", "open back up", "play it again", "get back", "put the volume back up", "go back to the top", "don't open that back up", "open chrome", "go back to sleep"] { assert_eq!(w(s), None, "{s}") }
+        let x = ["xqc".to_string()];
+        assert_eq!((fits(&x, "xQc Rage prompts his Fans - YouTube", ""), fits(&x, "Best clips - YouTube", "xQc\nSubscribe"), fits(&x, "BBC News", "")), (2, 1, 0));
+        assert_eq!(cut("open the xqc video back up and turn it up"), ("open the xqc video back up".into(), "turn it up".into()));
+    }
+
+    #[test]
+    fn knows_whose_videos_to_look_up() {
+        for s in ["go show me the latest joe bartolozzi reaction video", "go on youtube and play the latest joe bartolozzi reaction", "play the newest reaction from joe bartolozzi on youtube and make it full screen"] {
+            let n = newest(s).unwrap_or_default();
+            assert!(n.contains("joe bartolozzi") && n.contains("reaction") && !n.contains("video"), "{s}: {n}")
+        }
+        assert_eq!(newest("show me xqc's latest reaction").as_deref(), Some("xqc reaction"));
+        assert_eq!(newest("go to youtube and put on ali a's most recent video").as_deref(), Some("ali a"));
+        for s in ["what's the latest news", "did you see the latest joe bartolozzi video", "open the last email", "play the latest", "open chrome"] { assert_eq!(newest(s), None, "{s}") }
+    }
+
+    #[test]
+    fn knows_a_plain_question() {
+        for s in ["what's fifteen percent of eighty", "what is the capital of peru", "who painted the mona lisa", "how far is the moon", "how many ounces in a kilo", "how do you spell necessary", "tell me a joke", "write a poem about autumn"] { assert!(general(s), "{s}") }
+        for s in ["what does this mean", "where is this", "what's the score", "who made this video", "how much is it", "what time is it", "how long is left", "how many likes has it got", "what's the title", "write a comment saying nice one", "draw a house", "write a shopping list in notepad", "how old is he", "and the capital of spain"] { assert!(!general(s), "{s}") }
+    }
+
+    #[test]
     fn cuts_long_sentences_in_the_right_places() {
         let all = |s: &str| { let (a, rest) = steps(s); (a.iter().map(|a| format!("{a:?}")).collect::<Vec<_>>().join(" | "), rest) };
         let (a, rest) = all("go to youtube search for mrbeast full screen turn it up");
@@ -502,7 +669,8 @@ mod tests {
         assert!(a.contains("https://chess.com"), "{a}");
         for s in ["search for how to zoom in", "search for turn down for what"] { let (a, rest) = all(s); assert!(!a.contains(" | ") && rest.is_empty(), "{s}: {a} / {rest}") }
         for s in ["google is so annoying", "google maps is broken again"] { assert!(parse(s).is_none(), "{s}") }
-        assert!(searches("spotify.exe spotify premium") && !searches("chrome new tab - google chrome"));
+        assert!(searches("Spotify", "Song - Artist") && searches("chrome", "xqc - Twitch - Google Chrome") && !searches("chrome", "New Tab - Google Chrome") && !searches("claude", "music and videos"));
+        assert_eq!(place(&parse("go to youtube and turn it up").unwrap()).map(|p| p.1).as_deref(), Some("https://www.youtube.com"));
     }
 
     #[test]

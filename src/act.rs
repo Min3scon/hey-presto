@@ -6,18 +6,24 @@ use std::{sync::atomic::{AtomicBool, Ordering}, thread::sleep, time::{Duration, 
 
 fn one() -> u8 { 1 }
 
+/// The page that was showing before the last one was opened, and the site being opened.
+pub static LEFT: std::sync::Mutex<(String, String)> = std::sync::Mutex::new((String::new(), String::new()));
+
 #[derive(Deserialize, Debug, Clone)]
 #[serde(tag = "do", rename_all = "lowercase")]
 pub enum Action {
     Open { app: String },
     Url { url: String },
     Focus { window: String },
-    Play { channel: Option<String>, about: Option<String>, search: Option<String> },
+    Play { channel: Option<String>, about: Option<String>, search: Option<String>, video: Option<String> },
     Click { id: Option<String>, name: Option<String>, x: Option<f64>, y: Option<f64>, #[serde(default = "one")] count: u8, #[serde(default)] right: bool },
     Type { text: String, #[serde(default)] enter: bool, id: Option<String> },
     Key { keys: String },
     Draw { line: Vec<[f64; 2]>, color: Option<String>, fill: Option<String> },
     Drag { from: [f64; 2], to: [f64; 2] },
+    /// Drawing or writing over the screen itself.
+    Mark { shape: Option<String>, id: Option<String>, at: Option<Vec<f64>>, line: Option<Vec<[f64; 2]>>, text: Option<String>, color: Option<String> },
+    Unmark,
     Scroll { by: i32 },
     Close { id: Option<String>, window: Option<String> },
     Window { how: String },
@@ -35,7 +41,7 @@ pub struct View {
     pub scale: f64,
     /// How many of the controls are in the front window. The rest are on other monitors.
     main: usize,
-    others: Vec<[i32; 4]>,
+    pub others: Vec<[i32; 4]>,
 }
 
 const LONG: i32 = 1280;
@@ -137,8 +143,28 @@ impl View {
         [self.screen.area[0] + (x * self.scale) as i32, self.screen.area[1] + (y * self.scale) as i32]
     }
 
+    /// The web pages in view, so they can be brought back later. Private windows are left out.
+    pub fn pages(&self) -> Vec<Page> {
+        let e = &self.screen.elements;
+        let has = |s: &str, l: &[&str]| { let s = s.to_lowercase(); l.iter().any(|p| s.contains(p)) };
+        const PRIVATE: &[&str] = &["incognito", "inprivate", "private browsing"];
+        if e.iter().any(|e| matches!(e.kind, "button" | "combo") && has(&e.name, PRIVATE)) { return vec![] }
+        e.iter().filter(|e| e.kind == "edit" && has(&e.name, &["address and search", "enter address", "address field"])).filter_map(|b| {
+            let w = self.screen.windows.iter().find(|w| crate::instant::browser(&w.app) && holds(w.rect, middle(b.rect)))?;
+            let v = b.value.trim();
+            if has(&w.title, PRIVATE) || v.len() > 300 || has(v, &["token", "code=", "key=", "oauth", "password", "session"]) { return None }
+            // Half an address, or a search being typed, isn't a page.
+            if v.contains(' ') || !v.trim_start_matches("https://").trim_start_matches("http://").split('/').next()?.contains('.') { return None }
+            let t = w.title.rsplit_once(" - ").map_or(w.title.as_str(), |t| t.0);
+            let title = t.strip_prefix('(').and_then(|r| r.split_once(") ")).map_or(t, |r| r.1).to_string();
+            let also = e.iter().filter(|e| w.front && e.kind == "link" && e.name.len() <= 30).take(80).map(|e| e.name.to_lowercase()).collect::<Vec<_>>().join("\n");
+            Some(Page { title, url: if v.contains("://") { v.into() } else { format!("https://{v}") }, also })
+        }).collect()
+    }
+
     /// `all` lists the front window's controls too. They slow the AI down by about half a second, so leave them out when they can't matter.
-    pub fn describe(&self, all: bool) -> String {
+    /// With `said`, only the ones likeliest to be meant, for an AI that can see the rest in the picture.
+    pub fn describe(&self, all: bool, said: &str) -> String {
         let short = |s: &str, n: usize| s.replace(['\n', '\r', '"'], " ").chars().take(n).collect::<String>();
         let a = self.screen.area;
         let mut t = format!("SCREEN {}x{}\nWINDOWS (* is in front, then the most recently used first):\n", wide(a, LONG), ((a[3] - a[1]) as f64 / self.scale) as i32);
@@ -152,7 +178,8 @@ impl View {
         t += "CONTROLS in the front window:\n";
         let mut tab = [0; 4];
         // The nearest things matter most; a long page would only slow the AI down.
-        for e in self.screen.elements[..self.main].iter().take(160) {
+        let (list, left) = likely(&self.screen.elements[..self.main], said);
+        for e in list {
             let r = e.rect;
             // A tab's own close and mute buttons say nothing the tab doesn't.
             if matches!(e.name.as_str(), "Minimise" | "Minimize" | "Restore" | "Maximise" | "Maximize") { continue }
@@ -164,6 +191,7 @@ impl View {
             if e.kind != "tab" { t += &format!(" @{},{}", c[0], c[1]) }
             t.push('\n');
         }
+        if left > 0 { t += &format!("({left} more left out. Click those by x and y from the picture.)\n") }
         let rest = &self.screen.elements[self.main..];
         if !rest.is_empty() { t += "CONTROLS on the other screens, by id only:\n" }
         for e in rest.iter().filter(|e| matches!(e.kind, "link" | "button" | "tab" | "edit")).take(50) { t += &format!("{} {} \"{}\"\n", e.id, e.kind, short(&e.name, 70)) }
@@ -182,8 +210,12 @@ impl View {
     }
 }
 
+/// A web page that has been on screen. Kept in memory only.
+#[derive(Clone)]
+pub struct Page { pub title: String, pub url: String, pub also: String }
+
 #[derive(Debug, PartialEq)]
-pub enum Next { Go, Look, Ask(String), Done(String), Ignore }
+pub enum Next { Go, Look, Ask(String), Done(String), Ignore, List(String) }
 
 pub struct Doer<'a> {
     pub view: &'a View,
@@ -196,6 +228,10 @@ pub struct Doer<'a> {
     /// The colour the pen has now, and where the fill tool and the brush are.
     pub pen: String,
     pub tools: Option<[Pt; 2]>,
+    /// The site whose front page was opened while the AI was thinking. A better page there takes its place.
+    pub home: Option<String>,
+    /// Something is still opening, and looking waits for it anyway.
+    pub loading: bool,
     /// Title of the video just put on.
     pub playing: String,
 }
@@ -213,6 +249,26 @@ pub fn risky(name: &str) -> bool {
 fn careful(e: &Element) -> bool {
     let n = e.name.to_lowercase();
     risky(&n) || (!matches!(e.kind, "link" | "tab" | "item" | "edit" | "document") && grave(&n))
+}
+
+/// Each one makes the AI a little slower.
+const MOST: usize = 40;
+
+/// The controls worth telling the AI about, in the order they're on screen, and how many were left out.
+fn likely<'a>(all: &'a [Element], said: &str) -> (Vec<&'a Element>, usize) {
+    const DULL: &str = " the a an that this one ones it its he she they his her of on in to with where who and no other play open put go click press video says my i ";
+    let words = |t: &str| -> Vec<String> { t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 1 && !DULL.contains(&format!(" {w} "))).map(|w| w.trim_end_matches('s').to_string()).collect() };
+    let want = words(said);
+    let many = want.iter().any(|w| matches!(w.as_str(), "tab" | "all" | "every" | "everything" | "each"));
+    if said.is_empty() || many || all.len() <= MOST { return (all.iter().take(160).collect(), 0) }
+    let size = |r: [i32; 4]| (r[2] - r[0]) as i64 * (r[3] - r[1]) as i64;
+    let page = all.iter().filter(|e| e.kind == "document").map(|e| e.rect).max_by_key(|r| size(*r));
+    let mut v: Vec<(usize, &Element)> = all.iter().enumerate().collect();
+    // Named by the user first, then boxes to type in, then what's on the page itself, where the things people want have longer names than the menus.
+    v.sort_by_cached_key(|(_, e)| { let n = words(&e.name); (std::cmp::Reverse(want.iter().filter(|w| n.contains(w)).count()), match e.kind { "edit" => 0, "tab" => 2, _ => 1 }, page.is_some_and(|p| !holds(p, middle(e.rect))), e.name.chars().count() < 12, e.rect[1]) });
+    v.truncate(MOST);
+    v.sort_by_key(|x| x.0);
+    (v.into_iter().map(|x| x.1).collect(), all.len() - MOST)
 }
 
 /// Any risky word in a name short enough to be a button's.
@@ -336,7 +392,28 @@ impl Doer<'_> {
         Ok(())
     }
 
+    /// Opens a page, in the tab this job has just made if it's the same site.
+    fn go(&mut self, url: &str) -> Result<()> {
+        let was = self.view.screen.elements.iter().find(|e| e.kind == "document").and_then(|e| os::address(&e.handle));
+        *LEFT.lock().unwrap() = (was.map(|w| w.0).unwrap_or_default(), crate::instant::host(url).into());
+        if self.home.take().is_some_and(|h| crate::instant::host(url).ends_with(&h)) && os::windows().iter().any(|w| w.front && crate::instant::browser(&w.app)) {
+            let bar = os::look().elements.into_iter().find(|e| e.kind == "edit" && ["address and search", "enter address", "address field"].iter().any(|n| e.name.to_lowercase().contains(n)));
+            if bar.is_some_and(|b| os::focus_element(&b.handle)) {
+                os::keys(&format!("{}+a", os::MOD))?;
+                os::type_text(url);
+                return os::keys("delete enter") // delete, or the browser may finish the address its own way
+            }
+        }
+        os::open_url(url)
+    }
+
     pub fn run(&mut self, a: &Action) -> Result<Next> {
+        let r = self.act(a);
+        if !matches!(a, Action::Wait { .. }) { self.loading = matches!(a, Action::Url { .. } | Action::Play { .. }) }
+        r
+    }
+
+    fn act(&mut self, a: &Action) -> Result<Next> {
         if self.stopped() { bail!("Stopped") }
         // In a chat or an email, Enter can send something that can't be taken back.
         let enter = match a { Action::Type { enter, .. } => *enter, Action::Key { keys } => enters(keys), _ => false };
@@ -349,10 +426,19 @@ impl Doer<'_> {
             Action::Open { app } => { self.canvas = None; os::open_app(app)? }
             Action::Url { url } => {
                 if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains(char::is_whitespace) { bail!("That isn't a web address") }
-                os::open_url(url)?
+                self.go(url)?
             }
-            Action::Play { channel: Some(c), about, .. } => { let (u, title) = crate::tube::latest(c, about.as_deref().unwrap_or(""))?; os::open_url(&u)?; self.playing = title }
-            Action::Play { search: Some(s), .. } => os::open_url(&crate::tube::top(s)?)?,
+            Action::Play { video: Some(id), .. } => { let u = crate::tube::address(id)?; self.go(&u)? }
+            Action::Play { channel: Some(c), about, .. } => {
+                let ch = crate::tube::channel(c)?;
+                // Titles often don't say what kind of video it is, so that takes some understanding.
+                let extra = ch.extra(c);
+                if about.as_deref().is_some_and(|a| !a.trim().is_empty()) || !extra.is_empty() && extra.len() < c.split_whitespace().count() { return Ok(Next::List(ch.list())) }
+                let v = ch.newest().ok_or_else(|| anyhow!("{} has no videos", ch.name))?;
+                self.go(&crate::tube::address(v.id())?)?;
+                self.playing = v.title.clone()
+            }
+            Action::Play { search: Some(s), .. } => { let u = crate::tube::top(s)?; self.go(&u)? }
             Action::Play { .. } => bail!("The AI didn't say what to play"),
             Action::Focus { window } => { self.canvas = None; os::focus(window)? }
             Action::Click { id: Some(id), count, right, .. } => {
@@ -421,6 +507,22 @@ impl Doer<'_> {
                 let pts = [self.view.real(from[0], from[1]), self.view.real(to[0], to[1])];
                 os::stroke(&pts, |p| { (self.point)(p); !self.stopped() })?
             }
+            Action::Mark { shape, id, at, line, text, color } => {
+                let line: Vec<Pt> = line.iter().flatten().map(|p| self.view.real(p[0], p[1])).collect();
+                let ends = |p: &[Pt]| p.iter().fold([i32::MAX, i32::MAX, i32::MIN, i32::MIN], |r, p| [r[0].min(p[0]), r[1].min(p[1]), r[2].max(p[0]), r[3].max(p[1])]);
+                let on = match (id, at.as_deref()) {
+                    (Some(id), _) => self.view.find(id)?.rect,
+                    (_, Some([x, y])) => ends(&[self.view.real(*x, *y)]),
+                    (_, Some([x, y, u, v])) => ends(&[self.view.real(*x, *y), self.view.real(*u, *v)]),
+                    _ if !line.is_empty() => ends(&line),
+                    _ => bail!("The AI didn't say where to draw"),
+                };
+                let mid = middle(on);
+                (self.point)(mid);
+                let area = os::screens().into_iter().find(|s| holds(*s, mid)).unwrap_or(self.view.screen.area);
+                crate::marks::draw(shape.as_deref().unwrap_or(""), on, &line, text.as_deref().unwrap_or(""), color.as_deref().unwrap_or(""), area)
+            }
+            Action::Unmark => crate::marks::clear(),
             Action::Scroll { by } => os::scroll((*by).clamp(-40, 40)),
             Action::Close { id: Some(id), .. } => {
                 let e = self.view.find(id)?;
@@ -437,7 +539,7 @@ impl Doer<'_> {
                     s.windows.iter().any(|w| w.front && w.title.to_lowercase().contains(&t)) || s.elements.iter().any(|e| e.name.to_lowercase().contains(&t))
                 });
             }
-            Action::Wait { ms, .. } => { self.wait(ms.unwrap_or(300).min(5000), || false); }
+            Action::Wait { ms, .. } => if !self.loading { self.wait(ms.unwrap_or(300).min(1000), || false); },
             Action::Look => return Ok(Next::Look),
             Action::Ask { text } => return Ok(Next::Ask(text.clone())),
             Action::Done { say } => return Ok(Next::Done(say.clone().unwrap_or_default())),
@@ -472,6 +574,9 @@ mod tests {
         assert!(matches!(read(r#"  - {"do":"click","id":"e4"},"#), Some(Action::Click { count: 1, .. })));
         assert!(matches!(read(r#"{"do":"look"}"#), Some(Action::Look)));
         assert!(matches!(read(r#"{"do":"draw","line":[[1,2],[3.5,4]]}"#), Some(Action::Draw { .. })));
+        assert!(matches!(read(r#"{"do":"mark","shape":"circle","id":"e4","text":"here"}"#), Some(Action::Mark { .. })));
+        assert!(matches!(read(r#"{"do":"mark","text":"hello","at":[100,200,500,300]}"#), Some(Action::Mark { .. })));
+        assert!(matches!(read(r#"{"do":"unmark"}"#), Some(Action::Unmark)));
         assert!(read("hint: it is already open").is_none() && read("} {").is_none() && read(r#"{"do":"format disk"}"#).is_none());
     }
 
@@ -504,6 +609,19 @@ mod tests {
         for k in ["enter", "ctrl+return", "Tab Enter", "numpadenter"] { assert!(enters(k), "{k}") }
         assert!(!enters("ctrl+s") && !enters("tab"));
         assert!(asked_for("send it to sam", "Send") && !asked_for("write to sam", "Send") && !asked_for("buy it", "Buy now"));
+    }
+
+    #[test]
+    fn tells_the_ai_about_the_likeliest_controls() {
+        let e = |i: usize, kind, name: &str| Element { id: format!("e{i}"), kind, name: name.into(), value: String::new(), selected: false, rect: [0, i as i32 * 10, 50, i as i32 * 10 + 8], handle: os::nothing() };
+        let mut all: Vec<Element> = (0..60).map(|i| e(i, "link", "Something")).collect();
+        all.push(e(60, "link", "Peru travel guide"));
+        all.push(e(61, "edit", "Message"));
+        let (v, left) = likely(&all, "play the peru one");
+        assert_eq!((v.len(), left), (40, 22));
+        assert!(v.iter().any(|e| e.id == "e60") && v.iter().any(|e| e.id == "e61") && v[0].id == "e0");
+        assert_eq!(likely(&all, "close all tabs but this").1, 0);
+        assert_eq!(likely(&all, "").0.len(), 62);
     }
 
     #[test]
