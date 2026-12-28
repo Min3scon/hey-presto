@@ -89,6 +89,13 @@ jobs:
           "$app" do "open TextEdit"
           "$app" see
           screencapture -x shots/textedit.png
+      - name: Hear
+        run: |
+          app="dist/Hey Presto.app/Contents/MacOS/Hey Presto"
+          say -o said.wav --file-format=WAVE --data-format=LEI16@16000 "open text edit"
+          "$app" hear said.wav | tee heard.txt
+          grep -qi "open text" heard.txt
+          "$app" hear || echo "no microphone on this machine"
       - if: always()
         uses: actions/upload-artifact@v4
         with: { name: screenshots, path: shots }

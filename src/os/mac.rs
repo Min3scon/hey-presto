@@ -522,6 +522,8 @@ pub fn stroke(points: &[Pt], mut each: impl FnMut(Pt) -> bool) -> Result<()> {
         }
         last = *p;
         if !go_on { break }
+        // A browser only looks where the pointer is each time it draws the page, so rest on every corner or it gets cut off.
+        sleep(Duration::from_millis(20));
     }
     mouse(CGEventType::LeftMouseUp, last, 1);
     sleep(gap);
@@ -780,8 +782,8 @@ mod tests {
             assert!(s.elements.iter().any(|e| e.kind == "document") && s.elements.iter().filter(|e| e.kind == "link").count() > 5, "{b}: can't see the page");
             scroll(-5);
             sleep(Duration::from_secs(1));
-            let place = |s: &Screen| s.elements.iter().find(|e| e.kind == "document").unwrap().rect[1];
-            println!("{b}: scrolled from {} to {}", place(&s), place(&look()));
+            let place = |s: &Screen| s.elements.iter().filter(|e| e.kind == "link").map(|e| (e.name.clone(), e.rect)).collect::<Vec<_>>();
+            assert!(place(&s) != place(&look()), "{b}: didn't scroll");
 
             go("https://jspaint.app");
             let ready = until(20_000, || canvas().is_some());
@@ -791,11 +793,12 @@ mod tests {
                 stroke(&[[c[0] + 40, c[1] + 40], [c[2] - 40, c[3] - 40], [c[2] - 40, c[1] + 40]], |_| true).unwrap();
                 sleep(Duration::from_millis(500));
                 assert_eq!(canvas(), Some(c), "{b}: lost the picture once it was drawn on");
+                let _ = std::process::Command::new("/usr/sbin/screencapture").args(["-x", &format!("shots/{b} drawing.png")]).status();
                 let (w, h, px) = pixels(c, c[2] - c[0]).unwrap();
                 let dark = |x: i32, y: i32| (-3..4).any(|n| px[((y * w + x + n) * 4) as usize] < 128);
                 assert!(dark(w / 2, h / 2) && !dark(w / 4, h * 3 / 4), "{b}: no line where it was drawn");
             }
-            let _ = std::process::Command::new("/usr/sbin/screencapture").args(["-x", &format!("shots/{b}.png")]).status();
+            if !ready { let _ = std::process::Command::new("/usr/sbin/screencapture").args(["-x", &format!("shots/{b}.png")]).status(); }
             let s = look();
             // The page itself says "Internal application error" in the runner's Safari.
             assert!(ready || b == "Safari" && s.elements.iter().any(|e| e.name == "Details"), "{b}: nowhere to draw");
