@@ -2,7 +2,7 @@
 #![allow(deprecated)] // name() is the only name cpal gives that matches the ones already saved in settings
 use anyhow::{Result, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use sherpa_onnx::{OfflineRecognizer, OfflineRecognizerConfig};
+use sherpa_onnx::{LinearResampler, OfflineRecognizer, OfflineRecognizerConfig, SileroVadModelConfig, VadModelConfig, VoiceActivityDetector};
 use std::{collections::VecDeque, path::Path, sync::mpsc::{Receiver, channel}, time::{Duration, Instant}};
 
 pub enum Heard {
@@ -17,18 +17,20 @@ pub enum Heard {
     Final(String, Instant),
 }
 
+/// The file in `dir` whose name starts with `part`.
+fn find(dir: &Path, part: &str) -> Option<String> {
+    std::fs::read_dir(dir).ok()?.flatten().map(|f| f.path()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(part))).map(|p| p.to_string_lossy().into_owned())
+}
+
 pub struct Recogniser(OfflineRecognizer);
 
 impl Recogniser {
     pub fn new(dir: &Path) -> Result<Self> {
-        let find = |part: &str| -> Option<String> {
-            std::fs::read_dir(dir).ok()?.flatten().map(|f| f.path()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(part))).map(|p| p.to_string_lossy().into_owned())
-        };
         let mut c = OfflineRecognizerConfig::default();
-        c.model_config.transducer.encoder = find("encoder");
-        c.model_config.transducer.decoder = find("decoder");
-        c.model_config.transducer.joiner = find("joiner");
-        c.model_config.tokens = find("tokens");
+        c.model_config.transducer.encoder = find(dir, "encoder");
+        c.model_config.transducer.decoder = find(dir, "decoder");
+        c.model_config.transducer.joiner = find(dir, "joiner");
+        c.model_config.tokens = find(dir, "tokens");
         c.model_config.model_type = Some("nemo_transducer".into());
         c.model_config.num_threads = 2;
         c.decoding_method = Some("greedy_search".into());
@@ -51,20 +53,55 @@ impl Recogniser {
     }
 }
 
+/// Tells talking from anything else that's loud, like music or a fan.
+struct Ear { vad: VoiceActivityDetector, down: Option<LinearResampler>, warm: u32 }
+
+impl Ear {
+    /// Without its file, anything loud counts as talking.
+    fn new(dir: &Path, rate: i32) -> Option<Self> {
+        let silero_vad = SileroVadModelConfig { model: Some(find(dir, "silero")?), threshold: 0.5, min_silence_duration: 0.1, min_speech_duration: 0.1, window_size: 512, max_speech_duration: 30.0 };
+        let vad = VoiceActivityDetector::create(&VadModelConfig { silero_vad, sample_rate: 16000, num_threads: 1, ..Default::default() }, 30.0)?;
+        Some(Self { vad, down: if rate == 16000 { None } else { Some(LinearResampler::create(rate, 16000)?) }, warm: 0 })
+    }
+
+    fn feed<'a>(&self, sound: impl Iterator<Item = &'a f32>) {
+        let mut s: Vec<f32> = sound.map(|x| (x * 8.0).clamp(-1.0, 1.0)).collect(); // it misses quiet voices otherwise
+        if let Some(d) = &self.down { s = d.resample(&s, false) }
+        self.vad.accept_waveform(&s);
+        self.vad.clear(); // it saves up every phrase otherwise
+    }
+
+    /// Whether somebody is talking. Sleeps unless something is `loud` or was a moment ago.
+    fn talking(&mut self, loud: bool, frame: &[f32], before: &VecDeque<f32>) -> bool {
+        if !loud && self.warm == 0 { return false }
+        if self.warm == 0 {
+            self.vad.reset();
+            if let Some(d) = &self.down { d.reset() }
+            self.feed(before.iter().skip(before.len().saturating_sub(frame.len() * 10)));
+        }
+        self.feed(frame.iter());
+        self.warm = if loud { WARM } else { self.warm - 1 };
+        self.vad.detected()
+    }
+}
+
 /// Decides when somebody is talking, so the recogniser only runs then.
 struct Gate { floor: f32, loud: u32, quiet: u32, open: bool }
 
 impl Gate {
-    fn hear(&mut self, rms: f32, voice: f32) {
+    /// `talking` is told whether there's anything to listen to, and says whether it's somebody talking.
+    fn hear(&mut self, rms: f32, voice: f32, talking: impl FnOnce(bool) -> bool) {
         // Track the room's own noise: drop to it at once, creep up slowly.
         self.floor = if rms < self.floor { rms.max(0.00005) } else { (self.floor * 1.004).min(0.03) };
         // Once somebody is talking, anything far below their voice is a pause, even with a game or music playing.
         // The limit is for a bang, which is far louder than the talking after it.
-        let speech = rms > (self.floor * if self.open { 2.2 } else { 2.5 }).max(0.0007).max(if self.open { (voice * 0.1).min(0.008) } else { 0.0 });
+        let loud = rms > (self.floor * if self.open { 2.2 } else { 2.5 }).max(0.0007).max(if self.open { (voice * 0.1).min(0.008) } else { 0.0 });
+        let talking = talking(loud || self.open);
+        let speech = loud && (!self.open || talking);
         if speech { self.loud += 1 } else { self.loud = 0 }
         // After a real pause, a click or two isn't somebody carrying on.
         if speech && (!self.open || self.loud >= 3 || self.quiet < THINK) { self.quiet = 0 } else { self.quiet += 1 }
-        if !self.open && self.loud >= 3 { self.open = true }
+        if !self.open && self.loud >= 3 && talking { self.open = true }
     }
 }
 
@@ -74,9 +111,11 @@ const READ: u32 = 4;
 const ACT: u32 = 7;
 const THINK: u32 = 10;
 const OVER: u32 = 40;
+/// How long after the last loud moment the detector keeps listening, in frames.
+const WARM: u32 = 25;
 
 /// Runs until the sender of audio goes away. `quick` says whether words so far are already a complete command.
-fn work(audio: Receiver<Vec<f32>>, rate: i32, rec: Recogniser, quick: impl Fn(&str) -> bool, mut out: impl FnMut(Heard)) {
+fn work(audio: Receiver<Vec<f32>>, rate: i32, rec: Recogniser, mut ear: Option<Ear>, quick: impl Fn(&str) -> bool, mut out: impl FnMut(Heard)) {
     let n = (rate as f32 * FRAME) as usize;
     let mut buf: Vec<f32> = vec![];
     let mut before: VecDeque<f32> = VecDeque::new();
@@ -102,10 +141,12 @@ fn work(audio: Receiver<Vec<f32>>, rate: i32, rec: Recogniser, quick: impl Fn(&s
                 if heard.0 == 25 { println!("mic: loudest {:.5} quietest {:.5} floor {:.5}", heard.1, heard.2, gate.floor); heard = (0, 0.0, 1.0) }
             }
             let was = gate.open;
-            gate.hear(rms, voice);
+            gate.hear(rms, voice, |loud| ear.as_mut().is_none_or(|e| e.talking(loud, &frame, &before)));
             if !gate.open {
                 before.extend(frame);
-                while before.len() > rate as usize * 2 / 5 { before.pop_front(); }
+                // Back to where the noise began, so the first word isn't lost while the detector makes up its mind.
+                let keep = if ear.is_some() && gate.quiet <= WARM { rate as usize * 3 } else { rate as usize * 2 / 5 };
+                while before.len() > keep { before.pop_front(); }
                 continue;
             }
             // Measured afresh for each phrase, so one loud bang doesn't leave the next few too quiet to make out.
@@ -157,9 +198,9 @@ pub fn listen(model: &Path, mic: &str, quick: impl Fn(&str) -> bool + Send + 'st
     let dev = host.input_devices()?.find(|d| !mic.is_empty() && d.name().is_ok_and(|n| n == mic)).or_else(|| host.default_input_device()).ok_or_else(|| anyhow!("No microphone found"))?;
     let conf = dev.default_input_config()?;
     let (rate, ch) = (conf.sample_rate() as i32, conf.channels() as usize);
-    let rec = Recogniser::new(model)?;
+    let (rec, ear) = (Recogniser::new(model)?, Ear::new(model, rate));
     let (tx, rx) = channel::<Vec<f32>>();
-    std::thread::Builder::new().name("ears".into()).spawn(move || work(rx, rate, rec, quick, out))?;
+    std::thread::Builder::new().name("ears".into()).spawn(move || work(rx, rate, rec, ear, quick, out))?;
     let push = move |s: &mut dyn Iterator<Item = f32>| {
         let all: Vec<f32> = s.collect();
         // On a two-input interface the mic is often on one side only, so use the louder side.
@@ -188,14 +229,27 @@ mod tests {
     #[test]
     fn a_click_or_a_bang_is_not_somebody_talking() {
         let mut g = Gate { floor: 0.0005, loud: 0, quiet: 0, open: false };
-        for _ in 0..20 { g.hear(0.02, 0.02) }
+        for _ in 0..20 { g.hear(0.02, 0.02, |_| true) }
         assert!(g.open && g.quiet == 0);
-        for i in 0..40 { g.hear(if i > 0 && i % 12 == 0 { 0.05 } else { 0.0005 }, 0.02) }
+        for i in 0..40 { g.hear(if i > 0 && i % 12 == 0 { 0.05 } else { 0.0005 }, 0.02, |_| true) }
         assert_eq!(g.quiet, 40, "clicks after they finished don't start the wait again");
-        for _ in 0..3 { g.hear(0.02, 0.02) }
+        for _ in 0..3 { g.hear(0.02, 0.02, |_| true) }
         assert_eq!(g.quiet, 0, "carrying on does");
-        g.hear(0.02, 0.6);
+        g.hear(0.02, 0.6, |_| true);
         assert_eq!(g.quiet, 0, "nor does a bang make ordinary talking count as silence");
+    }
+
+    #[test]
+    fn music_is_not_somebody_talking() {
+        let mut g = Gate { floor: 0.0005, loud: 0, quiet: 0, open: false };
+        for _ in 0..50 { g.hear(0.02, 0.02, |_| false) }
+        assert!(!g.open, "music alone doesn't start a phrase");
+        g.hear(0.02, 0.02, |_| true);
+        assert!(g.open && g.quiet == 0, "talking over it does");
+        for _ in 0..40 { g.hear(0.02, 0.02, |_| false) }
+        assert_eq!(g.quiet, 40, "music carrying on doesn't hold it open");
+        for _ in 0..3 { g.hear(0.02, 0.02, |_| true) }
+        assert_eq!(g.quiet, 0, "carrying on talking does");
     }
 }
 
@@ -203,9 +257,9 @@ mod tests {
 pub fn replay(wav: &Path, model: &Path, quick: impl Fn(&str) -> bool + Send + 'static, out: impl FnMut(Heard) + Send + 'static) -> Result<()> {
     let w = sherpa_onnx::Wave::read(&wav.to_string_lossy()).ok_or_else(|| anyhow!("Can't read {}", wav.display()))?;
     let rate = w.sample_rate();
-    let rec = Recogniser::new(model)?;
+    let (rec, ear) = (Recogniser::new(model)?, Ear::new(model, rate));
     let (tx, rx) = channel();
-    let t = std::thread::spawn(move || work(rx, rate, rec, quick, out));
+    let t = std::thread::spawn(move || work(rx, rate, rec, ear, quick, out));
     let mut s = vec![0.0005; rate as usize / 2];
     s.extend_from_slice(w.samples());
     s.extend(vec![0.0005; rate as usize]);
