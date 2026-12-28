@@ -54,6 +54,7 @@ fn main() -> anyhow::Result<()> {
         }
         // Draws one of each mark for a few seconds.
         Some("mark") => show(&app::App::new(true)?, |_| {
+            std::thread::sleep(std::time::Duration::from_millis(1500)); // nothing can be shown until the window is up
             let s = os::screens()[0];
             let (x, y) = (s[0] + (s[2] - s[0]) / 4, s[1] + (s[3] - s[1]) / 3);
             marks::draw("circle", [x, y, x + 260, y + 50], &[], "A circle", "", s);

@@ -526,6 +526,15 @@ pub fn for_us(said: &str, recent: bool) -> bool {
     VERBS.contains(&first) || about_it || (recent && FOLLOW.contains(&first))
 }
 
+/// "Show me the top post on reddit" can't be about what's on screen if no window is showing Reddit. `open` is the windows' titles.
+pub fn elsewhere<'a>(said: &str, mut open: impl Iterator<Item = &'a str>) -> bool {
+    const POINT: &str = " this that these those it its here them him her he she they my same another other one tab tabs window windows screen page ";
+    let s = format!("{} ", clean(said).1);
+    if s.split_whitespace().any(|w| POINT.contains(&format!(" {w} "))) { return false }
+    let Some(site) = SITES.iter().map(|x| x.0).filter(|x| [" on ", " on the ", " to ", " onto ", " from "].iter().any(|p| s.contains(&format!("{p}{x} ")))).max_by_key(|x| x.len()) else { return false };
+    !open.any(|t| t.to_lowercase().contains(site))
+}
+
 /// Could this be about something already on screen? If not, the AI needn't be told what's there.
 pub fn refers(said: &str) -> bool {
     const SELF: &str = " open draw make write create start put play search note remind turn set email message ";
@@ -727,6 +736,13 @@ mod tests {
         for s in ["where is this", "play this", "what's the best move here", "take the horse", "i think it's peru so click there", "guess for me", "who's winning", "it's too loud", "i can't read this", "that's wrong go back", "next round", "which one should i pick", "my turn is over now you go"] { assert!(maybe(s, false), "{s}") }
         for s in ["yeah i think we should have pasta for dinner tonight", "yeah", "i was so tired yesterday", "hello"] { assert!(!maybe(s, false), "{s}") }
         assert!(maybe("blue", true));
+    }
+
+    #[test]
+    fn knows_when_a_job_is_on_a_site_that_isnt_open() {
+        let open = ["(9) Lofi beats - YouTube - Google Chrome", "Discord"];
+        for s in ["show me the top post on reddit today", "find me a cheap mechanical keyboard on amazon", "Go on Twitch and look at the highest viewed streamer."] { assert!(elsewhere(s, open.into_iter()), "{s}") }
+        for s in ["show me the funniest video on youtube", "share this on reddit", "find a cheap keyboard", "look for the red one on amazon"] { assert!(!elsewhere(s, open.into_iter()), "{s}") }
     }
 
     #[test]

@@ -633,7 +633,7 @@ impl App {
         let mut view = fresh.unwrap_or_else(|| Arc::new(if j.plan.is_empty() || self.dry { View::now() } else if opening { View::front() } else { settle(&j.stop, page) }));
         // Seeing the screen costs time, so leave it out of the few requests that can't be about it.
         let mut plain = j.plan.is_empty() && !j.yes && instant::general(&j.text);
-        let mut picture = !plain && !opening && given.is_none() && (instant::refers(&j.text) || !j.plan.is_empty());
+        let mut picture = !plain && !opening && given.is_none() && (instant::refers(&j.text) || !j.plan.is_empty()) && !instant::elsewhere(&j.text, view.screen.windows.iter().map(|w| w.title.as_str()));
         let sees = os::pixels([0, 0, 1, 1], 1).is_some() && self.brain.lock().unwrap().sees();
         let already = if j.plan.is_empty() { String::new() } else { format!("\n(Already done, don't repeat: {}.{} Do the rest.)", j.plan.iter().map(|a| label(a, None, true)).collect::<Vec<_>>().join(", "), if page { " It's still loading, so it isn't shown here. If you know a better address on that site for this, open it now and it takes its place. Otherwise look." } else { "" }) };
         let mut home = match j.plan.last() { Some(Action::Url { url }) if url.trim_end_matches('/').matches('/').count() == 2 => Some(instant::host(url).to_string()), _ => None };
