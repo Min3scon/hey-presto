@@ -1,0 +1,23 @@
+name: Free test
+on:
+  push:
+    branches: [free-test]
+permissions:
+  contents: read
+
+jobs:
+  apple:
+    runs-on: xcode-27
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: This machine
+        run: |
+          sw_vers; sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; df -h /
+          system_profiler SPDisplaysDataType | head -20
+          ls -l /usr/bin/fm && (/usr/bin/fm --help; /usr/bin/fm models; /usr/bin/fm license --status) || true
+      - name: Apple's own model
+        run: |
+          swiftc -O -parse-as-library apple.swift -o apple 2>/dev/null || swiftc -O apple.swift -o apple
+          ls -l apple; codesign -dv apple || true
+          echo '{"id":"hello","system":"Reply with one JSON object.","text":"Open the Mail app"}' | ./apple || echo "ended with $?"
