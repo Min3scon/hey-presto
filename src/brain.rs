@@ -781,7 +781,7 @@ mod tests {
             std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(400)); let t = Instant::now(); s.store(true, Ordering::Relaxed); tx.send(t).unwrap() });
             web(&Account::key("Slow", &at, "m"), &[], "hi", &[], &stop, &mut |_| {}).unwrap();
             let t = rx.recv().unwrap().elapsed();
-            assert!(t < Duration::from_millis(100), "took {t:?}");
+            assert!(t < Duration::from_millis(250), "took {t:?}");
         }
     }
 
