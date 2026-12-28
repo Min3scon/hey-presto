@@ -59,12 +59,20 @@ fn jpeg(area: [i32; 4], long: i32) -> Option<Vec<u8>> {
 fn middle(r: [i32; 4]) -> Pt { [(r[0] + r[2]) / 2, (r[1] + r[3]) / 2] }
 fn holds(r: [i32; 4], p: Pt) -> bool { r[0] <= p[0] && p[0] < r[2] && r[1] <= p[1] && p[1] < r[3] }
 
+fn number(all: &mut [Element]) {
+    for (i, e) in all.iter_mut().enumerate() {
+        e.id = format!("e{}", i + 1);
+        // Chrome adds "Memory usage - 108 MB" to its tabs' names.
+        if e.kind == "tab" && let Some(n) = [" - Memory usage - ", " - High memory usage - "].iter().find_map(|m| e.name.find(m)) { e.name.truncate(n) }
+    }
+}
+
 impl View {
     /// Every monitor.
     pub fn now() -> Self {
         let mut v = Self::front();
         v.screen.elements.extend(os::beside(v.screen.area));
-        for (i, e) in v.screen.elements.iter_mut().enumerate() { e.id = format!("e{}", i + 1) }
+        number(&mut v.screen.elements);
         v
     }
 
@@ -72,7 +80,7 @@ impl View {
     pub fn front() -> Self {
         let mut screen = os::look();
         let scale = (screen.area[2] - screen.area[0]) as f64 / wide(screen.area, LONG) as f64;
-        for (i, e) in screen.elements.iter_mut().enumerate() { e.id = format!("e{}", i + 1) }
+        number(&mut screen.elements);
         // A monitor showing only the desktop has nothing to say, and every picture slows the AI down.
         let others = os::screens().into_iter().filter(|s| *s != screen.area && screen.windows.iter().any(|w| holds(*s, middle(w.rect)))).collect();
         Self { main: screen.elements.len(), screen, scale, others }
@@ -303,6 +311,12 @@ fn fit(want: &str, name: &str) -> Option<usize> {
     format!(" {n} ").contains(&format!(" {w} ")).then(|| n.len() + if n.starts_with(&w) { 0 } else { 100 })
 }
 
+/// The same control after its page was drawn again: the same kind and name, nearest to where it was.
+fn same(e: &Element, all: Vec<Element>) -> Option<Element> {
+    let (a, b) = (middle(e.rect), |n: &Element| middle(n.rect));
+    all.into_iter().filter(|n| n.kind == e.kind && n.name == e.name && !n.name.trim().is_empty()).min_by_key(|n| (b(n)[0] - a[0]).abs() + (b(n)[1] - a[1]).abs())
+}
+
 fn named(want: &str, all: Vec<Element>) -> Option<Element> {
     all.into_iter().filter_map(|e| Some((fit(want, &e.name)?, e))).min_by_key(|x| x.0).map(|x| x.1)
 }
@@ -427,8 +441,15 @@ impl Doer<'_> {
     fn press(&self, e: &Element, count: u8, right: bool) -> Result<()> {
         (self.point)(middle(e.rect));
         if !right && count < 2 && !matches!(e.kind, "edit" | "document") && os::press(&e.handle) { return Ok(()) }
-        // It may have moved or gone since it was seen.
-        let r = os::place_of(&e.handle).ok_or_else(|| anyhow!("\"{}\" is no longer there", e.name))?;
+        // It may have moved since it was seen, or the page may have drawn it again.
+        let r = match os::place_of(&e.handle) {
+            Some(r) => r,
+            None => {
+                let n = same(e, os::look().elements).ok_or_else(|| anyhow!("\"{}\" is no longer there", e.name))?;
+                if !right && count < 2 && !matches!(n.kind, "edit" | "document") && os::press(&n.handle) { return Ok(()) }
+                n.rect
+            }
+        };
         os::click(middle(r), count, right);
         Ok(())
     }
