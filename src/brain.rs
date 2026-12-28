@@ -125,6 +125,14 @@ pub fn find(name: &str) -> Option<PathBuf> {
     v.into_iter().find(|p| p.is_file())
 }
 
+/// What signs somebody in to Claude in a Mac's Terminal, getting Anthropic's own program for it first if it's missing. The full path, because a new install isn't on the PATH yet.
+pub fn claude_setup(there: Option<&Path>) -> String {
+    match there {
+        Some(p) => format!("'{}' auth login", p.display().to_string().replace('\'', r"'\''")),
+        None => r#"set -o pipefail; curl -fsSL https://claude.ai/install.sh | bash && "$HOME/.local/bin/claude" auth login"#.into(),
+    }
+}
+
 pub fn command(p: &Path, dir: &Path) -> Command {
     let mut c = Command::new(p);
     c.current_dir(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -160,7 +168,7 @@ fn smart(plan: &str) -> &'static str { if matches!(plan, "" | "pro") { "claude-s
 const QUICK: &str = "claude-haiku-5-5";
 
 /// The Claude plan that's signed in, such as "max". Gives an error if nobody is.
-fn claude_plan(dir: &Path) -> Result<String> {
+pub fn claude_plan(dir: &Path) -> Result<String> {
     // Claude can say which plan it's on without being asked anything.
     let p = find("claude").ok_or_else(|| anyhow!("not installed"))?;
     let mut c = command(&p, dir);
@@ -698,6 +706,13 @@ fn plugins() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_is_installed_only_when_missing() {
+        assert_eq!(claude_setup(Some(Path::new("/Users/o'neil/claude"))), r"'/Users/o'\''neil/claude' auth login");
+        let new = claude_setup(None);
+        assert!(new.contains("https://claude.ai/install.sh") && new.ends_with("&& \"$HOME/.local/bin/claude\" auth login"));
+    }
 
     #[test]
     fn the_biggest_plans_get_the_smartest_model() {

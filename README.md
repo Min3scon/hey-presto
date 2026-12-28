@@ -48,7 +48,7 @@ A long job uses one request for each step. Cloudflare's and OpenRouter's daily a
 
 | AI | How |
 |---|---|
-| Claude | [Claude Code](https://code.claude.com/docs/en/setup), signed in. Pro or Max |
+| Claude | [Claude Code](https://code.claude.com/docs/en/setup), signed in. Pro or Max. Being signed in to the Claude app is not enough. On a Mac, press **Set up**: it installs Claude Code in a Terminal window and opens the sign-in |
 | Grok | [Grok Build](https://x.ai/cli), signed in. [Grok's plans page](https://docs.grok.com/build/agents-window/models-and-pricing) says Free includes limited use. We haven't tested a free account |
 | Kimi, Qwen | Their own command-line apps, signed in, with a paid plan |
 | DeepSeek | A key with credit on it |
@@ -61,8 +61,11 @@ Claude is the one it's built around and tested with. It stays ready in the backg
 
 ## Use it
 
-- **Just talk.** It listens while the bar says "Listening", and ignores conversation that isn't meant for it. If it gets that wrong, turn on **Only answer to "Presto"** in settings.
-- **Say what you want, not how.** "Show me the latest reaction video from Joe Bartolozzi" or "who's the most watched on Twitch right now?". It finds its own way around websites, and shows what it's doing on the bar.
+- **Just talk.** It listens whenever its button is orange, even while it's busy, and ignores conversation that isn't meant for it. If it gets that wrong, turn on **Only answer to "Presto"** in settings.
+- **Say what you want, not how.** "Show me the latest reaction video from Joe Bartolozzi" or "who's the most watched on Twitch right now?". It finds its own way around websites, and the bar shows what it's really doing.
+- **Ask it things.** Ask about what's on your screen, or anything else, and it answers on the bar in a few sentences.
+- **Puzzles and board games.** It works out a whole puzzle and makes all the moves in one go. In a board game, it makes its move, then waits for the other side.
+- **It starts early.** With Claude, it plans while you're still talking, and does nothing until you've finished.
 - **Let it show you.** "Where do I click to change the font?", "circle the search button" or "write good morning on my screen". It draws over whatever is open, and your clicks go through the drawing. Hold Esc or say "clear the drawings" to remove it.
 - **Get something back.** "Open that video back up" reopens a page you closed, without an AI if it's clear which one you mean.
 - **Every screen.** It understands what is on every monitor. On Windows, "play the video that says X in the thumbnail" clicks words inside pictures without any AI.
@@ -71,7 +74,9 @@ Claude is the one it's built around and tested with. It stays ready in the backg
 - **Turn it off.** Press the orange button, or Ctrl+Alt+Space (Ctrl+Option+Space on a Mac).
 - **The icon.** It sits by the clock on Windows, or in the menu bar on a Mac. On Windows, click it to turn listening on or off, and right-click it for settings and quit. It may be hidden behind the **^** arrow: drag it out to keep it in view. On a Mac, click it for a menu with the same choices.
 
-It asks before it sends, posts, pays, buys or deletes, and it never types passwords. It finds those buttons by name, so it can miss one. Keep an eye on it with anything that matters.
+It asks before it sends, posts, pays, buys or deletes. If you've just told it exactly what to send or delete, it may go ahead. One yes covers the rest of the job, but it asks again before paying, deleting something for good, running a command or giving something access. It never types passwords. It finds buttons by name, so it can miss one. Keep an eye on it with anything that matters.
+
+Videos and other people talking nearby can still set it off.
 
 ## What leaves your computer
 
@@ -81,11 +86,11 @@ While it's listening, it keeps a list of what's on your screen ready, on your co
 
 Talk that is plainly people chatting is dropped, and instant commands don't need an AI. **Anything else goes to the AI account you use, together with a picture of your screens**, even if you weren't talking to Hey Presto. The AI ignores it if it wasn't meant for Presto, but it has still been sent, and it uses your AI allowance.
 
-Asking for someone's latest video looks that name up on YouTube. It can start while you're still talking.
+With Claude, your words and screen can be sent while you're still talking. Asking for someone's latest video looks that name up on YouTube, which can also start early.
 
 So it can bring a page back, it remembers the titles and addresses of up to 60 web pages you've had in view. They're kept in memory only, and gone when you quit. Private windows and addresses that look like they hold a password or sign-in code are left out. If you ask for something from earlier and it isn't clear which, up to ten of them go to your AI.
 
-Nothing you say is saved. If you put an empty file called `log.txt` beside the app, it writes down everything it hears and does there, for finding faults. Delete the file to stop it.
+Nothing you say is saved. For finding faults, you can put an empty file called `log.txt` beside the app on Windows, or in **Contents/MacOS** inside the app on a Mac. It then writes down everything it hears and does there. Delete the file to stop it.
 
 To have it ignore everything else, turn on **Only answer to "Presto"** in settings. Then only sentences starting with "Presto" are used.
 
@@ -93,21 +98,22 @@ Along with your words, the company gets the names of your open windows and, when
 
 ## Speed
 
-Measured on a Windows 10 desktop, from the moment you stop talking:
+Measured on a Windows 10 desktop:
 
-| You say | Time |
+| What | Time |
 |---|---|
-| "Open Chrome", "scroll down", volume | 0.3 s TODO-MEASURE |
-| "Put on the newest video from MKBHD" | 1.4 s TODO-MEASURE |
-| "Draw a house with a red roof and a yellow sun" (Claude) | first line after 1.4 s TODO-MEASURE, finished in 5 s TODO-MEASURE |
-| "How many people live in Japan?" (Claude) | 1.5 s TODO-MEASURE |
-| "Close every tab except this one" (Claude) | 2 to 3.5 s TODO-MEASURE |
+| "Open Chrome" | starts 0.2 s after you stop talking |
+| "How many people live in Japan?" (Claude) | answered 1.8 to 2.4 s after you stop talking |
+| A sudoku with 51 empty squares (Claude) | solved in 3.6 s |
+| Its reply to a chess move (Claude) | 1.1 s on average, or 0.2 s when it had guessed the move |
+
+The puzzle and the game were on practice pages, so a real website may be slower. Claude's times also depend on your connection and how busy it is.
+
+While it waits it uses under 2% of one processor core and about 165 MB of memory, most of it the speech model. Claude's own helper takes about 400 MB more, and closes after ten minutes without use.
+
+"Draw a house with a red roof and a yellow sun" gave this:
 
 ![The house it drew](assets/house.png)
-
-Claude's times depend on your connection and how busy it is.
-
-While it waits it uses no measurable processor time TODO-MEASURE and about 135 MB TODO-MEASURE of memory, nearly all of it the speech model. Claude's own helper takes about 400 MB TODO-MEASURE more, and closes after ten minutes without use.
 
 ## Build it
 
