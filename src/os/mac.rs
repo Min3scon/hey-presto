@@ -181,8 +181,12 @@ pub fn focus(name: &str) -> Result<()> {
 pub fn close_window(name: Option<&str>) -> Result<()> {
     hands()?;
     let w = match name { Some(n) => by_title(n), None => front() }.ok_or_else(|| anyhow!("Couldn't find that window"))?;
+    // In front first, so that a "Save changes?" box comes up where the next step can reach it.
+    let _ = raise(&w);
     let b = control(&w).and_then(|c| ax::<AXUIElement>(&c, "AXCloseButton"));
-    if b.is_some_and(|b| act(&b, "AXPress")) { Ok(()) } else { bail!("\"{}\" can't be closed that way", w.title) }
+    if !b.is_some_and(|b| act(&b, "AXPress")) { bail!("\"{}\" can't be closed that way", w.title) }
+    until(700, || front().is_none_or(|f| f.id != w.id));
+    Ok(())
 }
 
 pub fn show(how: &str) -> Result<()> {
@@ -278,7 +282,7 @@ fn display(r: Rect) -> (CGDirectDisplayID, Rect) {
 
 /// A web page's visible controls in one answer. Walking a big page one box at a time takes far too long.
 fn page(e: &AXUIElement) -> Option<Vec<Ax>> {
-    let keys = strings(&["AXControlSearchKey", "AXLinkSearchKey", "AXTextFieldSearchKey", "AXGraphicSearchKey"]);
+    let keys = strings(&["AXControlSearchKey", "AXLinkSearchKey", "AXTextFieldSearchKey"]);
     let names = ["AXSearchKey", "AXDirection", "AXResultsLimit", "AXVisibleOnly", "AXImmediateDescendantsOnly"].map(CFString::from_static_str);
     let (next, most) = (CFString::from_static_str("AXDirectionNext"), CFNumber::new_i32(200));
     let ask = CFDictionary::<CFString, CFType>::from_slices(&names.each_ref().map(|n| &**n), &[keys.as_opaque(), &next, &most, CFBoolean::new(true), CFBoolean::new(false)]);
@@ -288,11 +292,16 @@ fn page(e: &AXUIElement) -> Option<Vec<Ax>> {
     (!v.is_empty()).then_some(v)
 }
 
-/// Chrome, and apps built from it, only describe what's inside them once asked to. It takes them a moment, so this is also done early.
+/// Chrome, and apps built from it, only describe what's inside them once asked to. It takes Chrome two seconds, and asking again starts that over.
 fn wake(w: &W) {
-    let chrome = ["Chrome", "Edge", "Brave", "Opera", "Vivaldi"].iter().any(|n| w.app.contains(n));
-    set(&app(w.pid), if chrome { "AXEnhancedUserInterface" } else { "AXManualAccessibility" }, CFBoolean::new(true));
+    static AWAKE: Mutex<Vec<i32>> = Mutex::new(vec![]);
+    let mut awake = AWAKE.lock().unwrap();
+    if awake.contains(&w.pid) { return }
+    let chrome = CHROMES.iter().any(|n| w.app.contains(n));
+    if set(&app(w.pid), if chrome { "AXEnhancedUserInterface" } else { "AXManualAccessibility" }, CFBoolean::new(true)) { awake.push(w.pid) }
 }
+
+const CHROMES: [&str; 5] = ["Chrome", "Edge", "Brave", "Opera", "Vivaldi"];
 
 /// Several facts about a control in one question.
 fn many(e: &AXUIElement, want: &CFArray<CFString>) -> Option<Vec<CFRetained<CFType>>> {
@@ -329,7 +338,6 @@ fn scan(w: &W) -> Vec<Element> {
             "AXCheckBox" => "checkbox",
             "AXComboBox" | "AXPopUpButton" => "combo",
             "AXSlider" => "slider",
-            "AXImage" | "AXCanvas" if web && r[2] - r[0] > 100 && r[3] - r[1] > 100 => "image",
             _ => "",
         };
         let value = if sub == "AXSecureTextField" { String::new() } else { text(&v[4]) };
@@ -356,14 +364,17 @@ fn scan(w: &W) -> Vec<Element> {
         let clip = if matches!(role, "AXScrollArea" | "AXWebArea") { overlap(clip, r) } else { clip };
         todo.extend(kids.into_iter().map(|k| (k, clip, web || role == "AXWebArea", role == "AXTabGroup", mine)));
     }
-    out.retain(|e| !e.name.is_empty() || matches!(e.kind, "edit" | "document" | "image"));
+    out.retain(|e| !e.name.is_empty() || matches!(e.kind, "edit" | "document"));
     out
 }
 
 pub fn look() -> Screen {
     let f = front();
     let mut elements = f.as_ref().map(scan).unwrap_or_default();
-    elements.retain(|e| e.kind != "image");
+    // A browser starts describing its page when first asked, so ask once more.
+    if let Some(w) = f.as_ref().filter(|w| w.app == "Safari" || CHROMES.iter().any(|n| w.app.contains(n))) {
+        if !elements.iter().any(|e| e.kind == "document") { sleep(Duration::from_millis(100)); elements = scan(w) }
+    }
     Screen { area: display(f.map_or([0; 4], |w| w.rect)).1, windows: windows(), elements }
 }
 
@@ -384,18 +395,36 @@ pub fn pixels(area: [i32; 4], w: i32) -> Option<(i32, i32, Vec<u8>)> {
     Some((w, h, px))
 }
 
-/// Where a drawing should go: the page's canvas in a browser, else the middle of the window.
+/// Where a drawing should go: the blank picture in a browser, else the middle of the window.
 pub fn canvas() -> Option<[i32; 4]> {
     let w = front()?;
     let all = scan(&w);
-    let r = if all.iter().any(|e| matches!(e.kind, "document" | "tab")) {
-        // None while the page is still loading, so the caller tries again.
-        all.iter().filter(|e| e.kind == "image").map(|e| e.rect).max_by_key(|r| (r[2] - r[0]) * (r[3] - r[1]))?
-    } else {
-        let (ww, wh) = (w.rect[2] - w.rect[0], w.rect[3] - w.rect[1]);
-        [w.rect[0] + ww / 5, w.rect[1] + wh / 4, w.rect[2] - ww / 5, w.rect[3] - wh / 8]
+    let r = match all.iter().find(|e| e.kind == "document") {
+        Some(page) => blank(overlap(page.rect, w.rect))?,
+        // This browser hasn't described its page yet, so the caller tries again.
+        None if all.iter().any(|e| e.kind == "tab") => return None,
+        None => {
+            let (ww, wh) = (w.rect[2] - w.rect[0], w.rect[3] - w.rect[1]);
+            [w.rect[0] + ww / 5, w.rect[1] + wh / 4, w.rect[2] - ww / 5, w.rect[3] - wh / 8]
+        }
     };
     Some(overlap(overlap(r, w.rect), display(w.rect).1)).filter(|r| !empty(*r))
+}
+
+/// The white picture in jspaint, found by its colour because browsers don't describe it. None while the page loads.
+/// shortcut: looks where jspaint puts it. Other drawing sites need their own spot.
+fn blank(page: Rect) -> Option<Rect> {
+    let d = display(page).1;
+    let (w, h, px) = pixels(d, d[2] - d[0])?;
+    let run = |x: i32, y: i32, dx: i32, dy: i32| (0..).find(|n| {
+        let (x, y) = (x + dx * n - d[0], y + dy * n - d[1]);
+        x < 0 || y < 0 || x >= w || y >= h || px[((y * w + x) * 4) as usize..][..3].iter().any(|c| *c < 250)
+    }).unwrap();
+    let at = [page[0] + 80, page[1] + 80];
+    let (left, top) = (at[0] - run(at[0], at[1], -1, 0), at[1] - run(at[0], at[1], 0, -1));
+    // Along its edges, where an earlier drawing isn't in the way.
+    let r = overlap(page, [left, top, left + run(left + 3, top + 3, 1, 0), top + run(left + 3, top + 3, 0, 1)]);
+    (left > page[0] && top > page[1] && r[2] - r[0] > 100 && r[3] - r[1] > 100).then_some(r)
 }
 
 // ---------- doing ----------
@@ -686,6 +715,16 @@ mod tests {
         let (w, h, px) = pixels(s.area, 1280).expect("no Screen Recording permission here");
         println!("picture {w}x{h} took {:?}", t.elapsed());
         assert!(px.chunks(4).any(|p| p[..3] != px[..3]));
+
+        let was = front().unwrap().id;
+        let t = Instant::now();
+        close_window(None).unwrap();
+        println!("closing took {:?}, now in front: {:?}", t.elapsed(), windows().first().map(|w| (w.title.clone(), w.app.clone())));
+        let s = look();
+        for e in s.elements.iter().filter(|e| e.kind == "button") { println!("  button {:?} {:?}", e.name, e.rect) }
+        let no = s.elements.iter().find(|e| matches!(e.name.as_str(), "Delete" | "Don’t Save" | "Don't Save")).expect("no way to say don't save");
+        assert!(press(&no.handle));
+        assert!(until(2000, || !list().iter().any(|w| w.id == was)), "still open");
     }
 
     /// Needs the internet as well.
@@ -718,6 +757,7 @@ mod tests {
             let ready = until(20_000, || canvas().is_some());
             println!("{b}: canvas {:?}", canvas());
             for e in scan(&front().unwrap()).iter().filter(|e| e.kind != "menu") { println!("  {} {:?} {} {:?}", e.kind, e.name, e.selected, e.rect) }
+            if let Some(e) = look().elements.iter().find(|e| e.name == "Details") { press(&e.handle); sleep(Duration::from_millis(500)) }
             tree(&control(&front().unwrap()).unwrap(), 0, &mut 0);
             if let Some(c) = canvas() { stroke(&[[c[0] + 20, c[1] + 20], [c[2] - 20, c[3] - 20], [c[2] - 20, c[1] + 20]], |_| true).unwrap() }
             sleep(Duration::from_millis(500));
@@ -730,7 +770,7 @@ mod tests {
     fn tree(e: &Ax, deep: usize, n: &mut usize) {
         *n += 1;
         if deep > 16 || *n > 90 { return }
-        let s = |k| ax::<CFString>(e, k).map(|s| s.to_string().chars().take(40).collect::<String>()).unwrap_or_default();
+        let s = |k| ax::<CFString>(e, k).map(|s| s.to_string().chars().take(400).collect::<String>()).unwrap_or_default();
         let kids = list_of(e, "AXChildren");
         let m = many(e, &strings(&["AXRole", "AXPosition", "AXSize", "AXChildren"]));
         println!("{}{} {} t{:?} d{:?} v{:?} {} kids, many {:?}", " ".repeat(deep), s("AXRole"), s("AXSubrole"), s("AXTitle"), s("AXDescription"), s("AXValue"), kids.len(), m.map(|m| (text(&m[0]), rect(&m[1], &m[2]), m[3].clone().downcast().map(each).map(|k| k.len()))));

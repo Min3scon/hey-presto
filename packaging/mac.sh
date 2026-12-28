@@ -33,6 +33,13 @@ model=sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06
 [ -d "target/$model" ] || curl -fsSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$model.tar.bz2" | tar xj -C target
 cp "target/$model"/{encoder.onnx,decoder.onnx,joiner.onnx,tokens.txt} "$in/Resources/speech/"
 
+mkdir -p target/icon.iconset
+for s in 16 32 128 256 512; do
+  sips -z $s $s assets/icon.png --out "target/icon.iconset/icon_${s}x$s.png" >/dev/null
+  sips -z $((s * 2)) $((s * 2)) assets/icon.png --out "target/icon.iconset/icon_${s}x$s@2x.png" >/dev/null
+done
+iconutil -c icns -o "$in/Resources/icon.icns" target/icon.iconset
+
 cat > "$in/Info.plist" <<END
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -40,6 +47,7 @@ cat > "$in/Info.plist" <<END
   <key>CFBundleIdentifier</key><string>com.heypresto.app</string>
   <key>CFBundleName</key><string>Hey Presto</string>
   <key>CFBundleExecutable</key><string>Hey Presto</string>
+  <key>CFBundleIconFile</key><string>icon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>
