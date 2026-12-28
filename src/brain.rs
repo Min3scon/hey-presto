@@ -164,10 +164,17 @@ pub fn base64(b: &[u8]) -> String {
     s
 }
 
+/// Grok opens a web page by itself when its sign-in has lapsed. It rewrites this file whenever it's used, so an old one means that would happen.
+fn grok_lapsed() -> bool {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default();
+    std::fs::metadata(Path::new(&home).join(".grok/auth.json")).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_none_or(|age| age > Duration::from_secs(30 * 86400))
+}
+
 /// The other companies' apps answer one request per start.
 fn once(a: &Account, dir: &Path, ask: &str, picture: Option<&[u8]>, stop: &AtomicBool, say: &mut dyn FnMut(&str)) -> Result<()> {
     let p = find(a.program().unwrap_or("")).ok_or_else(|| anyhow!("{} isn't installed", a.label()))?;
     let mut c = command(&p, dir);
+    if a.kind == "grok" && grok_lapsed() { bail!("Grok needs login") }
     let shot = dir.join("screen.jpg");
     if let Some(p) = picture { std::fs::write(&shot, p)? }
     let full = format!("{}\n\n{ask}", system());
@@ -214,7 +221,10 @@ fn once(a: &Account, dir: &Path, ask: &str, picture: Option<&[u8]>, stop: &Atomi
     }
     let ok = child.wait()?.success();
     if !wrong.is_empty() { bail!("{wrong}") }
-    if !spoke { bail!("{}", errors.try_iter().last().filter(|_| !ok).unwrap_or_else(|| format!("{} gave no answer", a.label()))) }
+    if !spoke {
+        let said: Vec<String> = errors.try_iter().filter(|_| !ok).collect();
+        bail!("{}", said.iter().find(|l| l.to_lowercase().contains("error")).or(said.last()).cloned().unwrap_or_else(|| format!("{} gave no answer", a.label())))
+    }
     Ok(())
 }
 
@@ -249,8 +259,33 @@ fn web(a: &Account, past: &[(String, String)], ask: &str, picture: Option<&[u8]>
     Ok(())
 }
 
+/// How long to leave an account alone after an error, and why in plain words.
+fn trouble(e: &str) -> (u64, &'static str) {
+    let low = e.to_lowercase();
+    if ["limit", "quota", "429", "credit", "usage", "exceeded"].iter().any(|w| low.contains(w)) { return (30, "limit reached") }
+    if ["log in", "login", "sign in", "401", "token", "authenticat", "unauthorized", "api key"].iter().any(|w| low.contains(w)) { return (24 * 60, "needs signing in") }
+    (1, "not answering")
+}
+
+/// Finds out whether an account really works, by asking it something tiny. Gives its state in a word or two.
+pub fn check(a: &Account, dir: &Path) -> Result<String> {
+    if a.kind == "claude" {
+        // Claude can say which plan it's on without being asked anything.
+        let p = find("claude").ok_or_else(|| anyhow!("not installed"))?;
+        let mut c = command(&p, dir);
+        c.args(["auth", "status"]).stdin(Stdio::null());
+        let v: Value = serde_json::from_slice(&c.output()?.stdout)?;
+        if v["loggedIn"].as_bool() != Some(true) { bail!("needs login") }
+        let plan = v["subscriptionType"].as_str().unwrap_or("");
+        return Ok(if plan.is_empty() { "Ready".into() } else { format!("{}{} plan", plan[..1].to_uppercase(), &plan[1..]) });
+    }
+    let (ask, go) = ("Test. Reply only {\"do\":\"ignore\"}", AtomicBool::new(false));
+    if a.kind == "key" { web(a, &[], ask, None, &go, &mut |_| {})? } else { once(a, dir, ask, None, &go, &mut |_| {})? }
+    Ok("Ready".into())
+}
+
 pub struct Brain {
-    dir: PathBuf,
+    pub dir: PathBuf,
     accounts: Vec<Account>,
     warm: Arc<Mutex<Option<Warm>>>,
     /// Accounts to leave alone until a time, after a limit or a failure.
@@ -275,6 +310,14 @@ impl Brain {
     fn order(&self) -> Vec<Account> {
         let now = Instant::now();
         self.accounts.iter().filter(|a| a.on && a.ready() && !self.resting.iter().any(|r| r.0 == a.label() && r.1 > now)).cloned().collect()
+    }
+
+    /// Leave this account alone for a while, so later requests don't wait for it to fail again.
+    pub fn rest(&mut self, label: &str, why: &str) -> &'static str {
+        let (mins, note) = trouble(why);
+        self.resting.retain(|r| r.0 != label);
+        self.resting.push((label.into(), Instant::now() + Duration::from_secs(mins * 60), note.into()));
+        note
     }
 
     pub fn resting(&self) -> Vec<(String, String)> {
@@ -332,12 +375,7 @@ impl Brain {
                 Err(e) if !got.is_empty() => return Err(e),
                 Err(e) => {
                     why = e.to_string();
-                    let low = why.to_lowercase();
-                    let limit = ["limit", "quota", "429", "credit", "usage", "exceeded"].iter().any(|w| low.contains(w));
-                    let sign_in = ["log in", "login", "sign in", "401", "token", "authenticat", "unauthorized", "api key"].iter().any(|w| low.contains(w));
-                    let (mins, note) = if limit { (30, "limit reached") } else if sign_in { (24 * 60, "needs signing in") } else { (1, "not answering") };
-                    self.resting.retain(|r| r.0 != a.label());
-                    self.resting.push((a.label().into(), Instant::now() + Duration::from_secs(mins * 60), note.into()));
+                    self.rest(a.label(), &why);
                 }
             }
         }

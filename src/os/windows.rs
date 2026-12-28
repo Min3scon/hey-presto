@@ -138,7 +138,8 @@ fn until(ms: u64, mut f: impl FnMut() -> bool) -> bool {
 
 fn by_title(name: &str) -> Option<HWND> {
     let n = name.to_lowercase();
-    let all = list();
+    // A window that's waiting on its own question box can't take part.
+    let all: Vec<HWND> = list().into_iter().filter(|h| unsafe { IsWindowEnabled(*h).as_bool() }).collect();
     all.iter().copied().find(|h| title(*h).to_lowercase() == n)
         .or_else(|| all.iter().copied().find(|h| title(*h).to_lowercase().contains(&n)))
         .or_else(|| of_app(name))
@@ -150,7 +151,10 @@ pub fn focus(name: &str) -> Result<()> {
 
 pub fn close_window(name: Option<&str>) -> Result<()> {
     let h = match name { Some(n) => by_title(n), None => front() }.ok_or_else(|| anyhow!("Couldn't find that window"))?;
+    // In front first, so that a "Save changes?" box comes up where the next step can reach it.
+    let _ = raise(h);
     unsafe { PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0))? };
+    until(700, || unsafe { !IsWindow(Some(h)).as_bool() || !IsWindowVisible(h).as_bool() || !IsWindowEnabled(h).as_bool() });
     Ok(())
 }
 
@@ -411,8 +415,11 @@ pub fn close_tab(e: &Handle) -> Result<()> {
     let a = uia()?;
     unsafe {
         let c = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_ButtonControlTypeId.0))?;
-        if let Ok(b) = e.0.FindFirst(TreeScope_Descendants, &c) {
-            if press(&Handle(b)) { return Ok(()) }
+        // The last button is the cross. A tab that's playing sound has a mute button before it, and a narrow tab may have only that.
+        if let Ok(all) = e.0.FindAll(TreeScope_Descendants, &c) {
+            if let Ok(b) = all.GetElement(all.Length().unwrap_or(0) - 1) {
+                if !b.CurrentName().unwrap_or_default().to_string().to_lowercase().contains("mute") && press(&Handle(b)) { return Ok(()) }
+            }
         }
     }
     if !press(e) { bail!("Couldn't reach that tab") }
