@@ -204,7 +204,7 @@ impl App {
                 let here = a.kind == "here";
                 let gpt = a.kind == "chatgpt";
                 let paste = half.is_some() || me.paged.lock().unwrap().iter().any(|p| p == a.label());
-                let button = if here { if ready { "Remove" } else { "Get 2.6 GB" } } else if key { if paste { "Paste key" } else if ready { "New key" } else { "Get a key" } } else if gpt && !ready || state == "Needs signing in" { "Sign in" } else if !ready { "Get it" } else { "" };
+                let button = if here { if ready { "Remove" } else { "Get 2.6 GB" } } else if key { if paste { "Paste key" } else if ready { "New key" } else { "Get a key" } } else if gpt && !ready || state == "Needs signing in" { "Sign in" } else if !ready && cfg!(target_os = "macos") && a.kind == "claude" { "Set up" } else if !ready { "Get it" } else { "" };
                 Row { at, name: a.label().into(), state, on: a.on, ready, button }
             }).collect();
             // The order only means something for the ones that are set up.
@@ -283,6 +283,26 @@ impl App {
         }
     }
 
+    /// Sets up Claude and signs in, in a Terminal window, then notices by itself when that's done.
+    fn claude(self: &Arc<Self>) {
+        static WAITING: AtomicBool = AtomicBool::new(false);
+        if let Err(e) = os::terminal(&brain::claude_setup(brain::find("claude").as_deref())) { return self.say(Mode::Problem, &e.to_string(), "") }
+        self.say(Mode::Done, "Terminal is setting up Claude. Sign in when your browser opens", "");
+        if WAITING.swap(true, Relaxed) { return }
+        let dir = self.brain.lock().unwrap().dir.clone();
+        let begun = Instant::now();
+        while begun.elapsed() < Duration::from_secs(900) {
+            thread::sleep(Duration::from_secs(2));
+            if brain::claude_plan(&dir).is_ok() {
+                self.forget_rest();
+                self.say(Mode::Done, "Claude is ready", "");
+                self.check_accounts(false);
+                break
+            }
+        }
+        WAITING.store(false, Relaxed);
+    }
+
     /// Puts the AI somebody asked for by name at the top of the list. `names` are the ones they could mean.
     fn prefer(self: &Arc<Self>, names: &[&str]) {
         let all = self.cfg.lock().unwrap().accounts.clone();
@@ -326,6 +346,7 @@ impl App {
             Hit::Connect(i) => {
                 let Some(a) = self.cfg.lock().unwrap().accounts.get(i).cloned() else { return };
                 if a.kind == "here" { let me = self.clone(); thread::spawn(move || me.model()); return }
+                if a.kind == "claude" && cfg!(target_os = "macos") { let me = self.clone(); thread::spawn(move || me.claude()); return }
                 if a.kind == "chatgpt" { let me = self.clone(); thread::spawn(move || me.chatgpt()); return }
                 if a.kind == "key" {
                     // What's on the clipboard is only looked at once the button says so.

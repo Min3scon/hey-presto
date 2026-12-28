@@ -48,7 +48,7 @@ A long job uses one request for each step. Cloudflare's and OpenRouter's daily a
 
 | AI | How |
 |---|---|
-| Claude | [Claude Code](https://code.claude.com/docs/en/setup), signed in. Pro or Max |
+| Claude | [Claude Code](https://code.claude.com/docs/en/setup), signed in. Pro or Max. Being signed in to the Claude app is not enough. On a Mac, press **Set up**: it installs Claude Code in a Terminal window and opens the sign-in |
 | Grok | [Grok Build](https://x.ai/cli), signed in. [Grok's plans page](https://docs.grok.com/build/agents-window/models-and-pricing) says Free includes limited use. We haven't tested a free account |
 | Kimi, Qwen | Their own command-line apps, signed in, with a paid plan |
 | DeepSeek | A key with credit on it |
