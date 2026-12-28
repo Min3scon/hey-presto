@@ -97,13 +97,13 @@ index cf71f67..a7ba25e 100644
          assert_eq!(names[..3], ["OpenRouter", "Claude", "ChatGPT"]);
          assert_eq!(names[names.len() - 4..], ["Cloudflare", "Groq", "DeepSeek", "Mine"]);
 diff --git a/src/brain.rs b/src/brain.rs
-index f2e167e..f4915ad 100644
+index f2e167e..3db2fdc 100644
 --- a/src/brain.rs
 +++ b/src/brain.rs
 @@ -1,5 +1,5 @@
  //! Talks to whichever AI account is working, and moves to the next one when a limit is reached.
 -use crate::{instant, marks, os};
-+use crate::{act, instant, local, marks, os};
++use crate::{instant, local, marks, os};
  use anyhow::{Result, anyhow, bail};
  use serde::{Deserialize, Serialize};
  use serde_json::{Value, json};
@@ -171,7 +171,7 @@ index f2e167e..f4915ad 100644
      loop {
          if stop.load(Ordering::Relaxed) { return Ok(()) }
          let l = match rx.recv_timeout(Duration::from_millis(30)) {
-@@ -384,7 +392,17 @@ fn web(a: &Account, past: &[(String, String)], ask: &str, pictures: &[Vec<u8>],
+@@ -384,7 +392,14 @@ fn web(a: &Account, past: &[(String, String)], ask: &str, pictures: &[Vec<u8>],
              Err(RecvTimeoutError::Timeout) => continue,
              Err(RecvTimeoutError::Disconnected) => return Ok(()),
          };
@@ -180,17 +180,14 @@ index f2e167e..f4915ad 100644
 +            if here {
 +                // One whole step at a time, to leave out any that's already done.
 +                held += t;
-+                if held.trim_end().ends_with('}') && held.lines().all(|l| act::read(l).is_some()) {
-+                    let new: String = held.lines().filter(|l| !local::again(ask, l)).map(|l| format!("{l}\n")).collect();
-+                    held.clear();
-+                    if !new.is_empty() { say(&new) }
-+                }
++                let new = local::steps(&mut held, ask);
++                if !new.is_empty() { say(&new) }
 +            } else { say(t) }
 +        }
          // The step it asked for is carried out inside `say`, which may take a while, so the quiet starts after it.
          (last, begun) = (Instant::now(), true);
      }
-@@ -392,8 +410,8 @@ fn web(a: &Account, past: &[(String, String)], ask: &str, pictures: &[Vec<u8>],
+@@ -392,8 +407,8 @@ fn web(a: &Account, past: &[(String, String)], ask: &str, pictures: &[Vec<u8>],
  
  /// Sends a request and hands over the answer line by line, for as long as `line` wants more.
  fn fetch(a: &Account, mut body: Value, line: impl Fn(String) -> bool) -> Result<()> {
@@ -201,7 +198,7 @@ index f2e167e..f4915ad 100644
      let send = |b: &Value| client().post(&at).header("Authorization", format!("Bearer {key}")).send_json(b);
      loop {
          // The service may have closed the connection that was kept. No answer has begun, so asking once more is safe.
-@@ -443,6 +461,8 @@ pub fn check(a: &Account, dir: &Path) -> Result<String> {
+@@ -443,6 +458,8 @@ pub fn check(a: &Account, dir: &Path) -> Result<String> {
          let plan = v["subscriptionType"].as_str().unwrap_or("");
          return Ok(if plan.is_empty() { "Ready".into() } else { format!("{}{} plan", plan[..1].to_uppercase(), &plan[1..]) });
      }
@@ -210,7 +207,7 @@ index f2e167e..f4915ad 100644
      let (ask, go) = ("Test. Reply only {\"do\":\"ignore\"}", AtomicBool::new(false));
      if a.kind == "key" { web(a, &[], ask, &[], &go, &mut |_| {})? } else { once(a, dir, ask, &[], &go, &mut |_| {})? }
      Ok("Ready".into())
-@@ -519,7 +539,13 @@ impl Brain {
+@@ -519,7 +536,13 @@ impl Brain {
  
      pub fn wait_until_warm(&self) { drop(self.warm.lock()) }
  
@@ -225,7 +222,7 @@ index f2e167e..f4915ad 100644
  
      /// Sends one request and passes back the reply as it arrives. Tries each account in turn.
      /// Whether the AI that's next in line can see pictures.
-@@ -558,7 +584,7 @@ impl Brain {
+@@ -558,7 +581,7 @@ impl Brain {
                      }
                      r
                  }
@@ -234,7 +231,7 @@ index f2e167e..f4915ad 100644
                  _ => {
                      let before = self.past.last().map(|p| format!("(Last request: {} You did: {})\n", said(&p.0), p.1.replace('\n', " "))).unwrap_or_default();
                      once(&a, &self.dir, &format!("{before}{text}"), pictures, stop, &mut tell)
-@@ -610,6 +636,50 @@ mod tests {
+@@ -610,6 +633,51 @@ mod tests {
      use super::*;
      use std::net::TcpListener;
  
@@ -259,17 +256,18 @@ index f2e167e..f4915ad 100644
 +            while *local::READ.lock().unwrap() != screen { assert!(secs(t) < 120.0); std::thread::sleep(Duration::from_millis(20)) }
 +            let (early, t, mut first, mut got) = (secs(t), Instant::now(), None, String::new());
 +            web(&a, &[], ask, &[], &AtomicBool::new(false), &mut |s| { got += s; if got.contains('}') { first.get_or_insert(secs(t)); } }).unwrap();
-+            println!("ok     {:.2}s read - at -/s wrote - at -/s | {said} -> {got:?}\n   screen read beforehand in {early:.1} s, all of it in {:.1} s", first.unwrap(), secs(t));
++            println!("ok     {:.2}s read - at -/s wrote - at -/s | {said} -> {got:?}\n   screen read beforehand in {early:.1} s, all of it in {:.1} s", first.unwrap_or(0.0), secs(t));
 +        };
 +        let all: Vec<String> = serde_json::from_str(&std::fs::read_to_string(std::env::var("PRESTO_ASKS").unwrap()).unwrap()).unwrap();
 +        for a in &all { ask(a) }
 +        // Stop has to free it straight away, even in the middle of reading.
-+        let (stop, t) = (Arc::new(AtomicBool::new(false)), Instant::now());
++        let stop = Arc::new(AtomicBool::new(false));
 +        let s = stop.clone();
-+        std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(300)); s.store(true, Ordering::Relaxed) });
++        let said = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(300)); s.store(true, Ordering::Relaxed); Instant::now() });
 +        web(&a, &[], &all[0].replace("SCREEN", "SCREEN NOW"), &[], &stop, &mut |_| {}).unwrap();
-+        println!("stopped in {:.2} s", secs(t) - 0.3);
-+        assert!(secs(t) < 0.45);
++        let t = said.join().unwrap();
++        println!("stopped in {:.3} s", secs(t));
++        assert!(secs(t) < 0.3);
 +        local::REST.store(1, Ordering::Relaxed);
 +        let t = Instant::now();
 +        while running() { assert!(secs(t) < 40.0); std::thread::sleep(Duration::from_millis(200)) }
@@ -287,14 +285,14 @@ index f2e167e..f4915ad 100644
          for s in ["circle the cheapest one", "where do I click to change the font", "write hello on my screen", "how do I print this"] { let t = told(s); assert!(t.contains(r#"{"do":"mark""#) && t.contains(r#"{"do":"unmark""#), "{s}") }
 diff --git a/src/local.rs b/src/local.rs
 new file mode 100644
-index 0000000..1c4d06f
+index 0000000..0563edf
 --- /dev/null
 +++ b/src/local.rs
-@@ -0,0 +1,320 @@
+@@ -0,0 +1,328 @@
 +//! A small AI on the Mac itself, for when the online ones are used up or there's no internet. What it's asked never leaves the computer.
 +//! The model is Qwen 3.5 4B, made by Alibaba and packed small by Unsloth. llama.cpp runs it.
 +
-+use crate::{brain::web_client, os};
++use crate::{act::read, brain::web_client, os};
 +use anyhow::{Result, anyhow, bail};
 +use serde_json::{Value, json};
 +use std::{
@@ -497,7 +495,7 @@ index 0000000..1c4d06f
 +    let there = kept.join(&name).exists();
 +    let slot = |how: &str| post(&s.url, &s.key, &format!("/slots/0?action={how}"), json!({"filename":name}));
 +    if there { let _ = slot("restore"); }
-+    read(&s.url, &s.key, "")?;
++    take_in(&s.url, &s.key, "")?;
 +    if !there { fs::remove_dir_all(&kept)?; fs::create_dir_all(&kept)?; let _ = slot("save"); }
 +    Ok(s)
 +}
@@ -507,7 +505,7 @@ index 0000000..1c4d06f
 +}
 +
 +/// Has it read everything that comes before the user's words, and write nothing.
-+fn read(url: &str, key: &str, screen: &str) -> Result<()> {
++fn take_in(url: &str, key: &str, screen: &str) -> Result<()> {
 +    let mut m = messages();
 +    m.push(json!({"role":"user","content":format!("{screen}@@")}));
 +    let p = post(url, key, "/apply-template", json!({"messages":m,"chat_template_kwargs":{"enable_thinking":false}}))?;
@@ -521,7 +519,7 @@ index 0000000..1c4d06f
 +    static BUSY: AtomicBool = AtomicBool::new(false);
 +    if *READ.lock().unwrap() == screen || BUSY.swap(true, Relaxed) { return }
 +    std::thread::spawn(move || {
-+        if let Ok((url, key)) = up() && read(&url, &key, trim(&format!("{screen}\nUSER SAID: ")).trim_end()).is_ok() { *READ.lock().unwrap() = screen }
++        if let Ok((url, key)) = up() && take_in(&url, &key, trim(&format!("{screen}\nUSER SAID: ")).trim_end()).is_ok() { *READ.lock().unwrap() = screen }
 +        BUSY.store(false, Relaxed);
 +    });
 +}
@@ -531,9 +529,12 @@ index 0000000..1c4d06f
 +    TOLD.trim_end().split("\n---\n").enumerate().map(|(i, t)| json!({"role":match i { 0 => "system", i if i % 2 == 1 => "user", _ => "assistant" },"content":t})).collect()
 +}
 +
-+/// A step that's already been done. A model this small may start a job again from the top, and nobody wants a message sent twice.
-+pub fn again(ask: &str, line: &str) -> bool {
-+    ask.split_once("Done so far for this:\n").is_some_and(|(_, d)| d.lines().take_while(|l| l.starts_with('{')).any(|l| line.trim().starts_with(l)))
++/// Takes the steps that are complete out of what it has written so far, leaving out any that were done before.
++/// A model this small may start a job again from the top, and nobody wants a message sent twice.
++pub fn steps(held: &mut String, ask: &str) -> String {
++    if !held.trim_end().ends_with('}') || !held.trim().lines().all(|l| read(l).is_some()) { return String::new() }
++    let done = |l: &str| ask.split_once("Done so far for this:\n").is_some_and(|(_, d)| d.lines().take_while(|l| l.starts_with('{')).any(|d| l.starts_with(d)));
++    std::mem::take(held).trim().lines().filter(|l| !done(l)).map(|l| format!("{l}\n")).collect()
 +}
 +
 +/// The first controls on the screen, then any further down that share a word with what was said. More than that takes it too long to read.
@@ -560,7 +561,7 @@ index 0000000..1c4d06f
 +        let m = messages();
 +        assert_eq!(m[0]["role"], "system");
 +        assert_eq!(m.last().unwrap()["role"], "assistant");
-+        for m in m.iter().filter(|m| m["role"] == "assistant") { for l in m["content"].as_str().unwrap().lines() { assert!(crate::act::read(l).is_some(), "{l}") } }
++        for m in m.iter().filter(|m| m["role"] == "assistant") { for l in m["content"].as_str().unwrap().lines() { assert!(read(l).is_some(), "{l}") } }
 +    }
 +
 +    #[test]
@@ -578,7 +579,12 @@ index 0000000..1c4d06f
 +    #[test]
 +    fn never_does_a_step_twice() {
 +        let ask = "CONTROLS in the front window:\nDone so far for this:\n{\"do\":\"click\",\"id\":\"e1\"}\nCarry on until it's finished.\nUSER SAID: x";
-+        assert!(again(ask, "{\"do\":\"click\",\"id\":\"e1\"}\n") && !again(ask, "{\"do\":\"click\",\"id\":\"e12\"}") && !again("USER SAID: x", "{\"do\":\"click\",\"id\":\"e1\"}"));
++        let (one, two) = ("{\"do\":\"click\",\"id\":\"e1\"}", "{\"do\":\"click\",\"id\":\"e12\"}");
++        let run = |ask: &str, all: &str| { let mut held = String::new(); all.chars().map(|c| { held.push(c); steps(&mut held, ask) }).collect::<String>() };
++        assert_eq!(run("USER SAID: x", &format!("{one}\n{two}")), format!("{one}\n{two}\n"));
++        assert_eq!(run(ask, &format!("{one}\n{two}\n")), format!("{two}\n"));
++        // A bracket inside the words isn't the end of the step.
++        assert_eq!(run(ask, "{\"do\":\"done\",\"say\":\"a } b\"}"), "{\"do\":\"done\",\"say\":\"a } b\"}\n");
 +    }
 +
 +    /// A download page that sends at most `cut` bytes at a time.
