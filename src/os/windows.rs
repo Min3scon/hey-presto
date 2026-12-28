@@ -156,6 +156,9 @@ pub fn read_text(area: [i32; 4]) -> Vec<(String, [i32; 4])> {
     go().unwrap_or_default().into_iter().filter(|(_, r)| !(r[0] < bar[2] && r[2] > bar[0] && r[1] < bar[3] && r[3] > bar[1])).collect()
 }
 
+/// After a click on the taskbar or the tray, keys would go there instead of to the app in front.
+fn ready() { if let Some(h) = front().filter(|h| unsafe { GetForegroundWindow() } != *h) { let _ = raise(h); } }
+
 fn front() -> Option<HWND> {
     let h = unsafe { GetForegroundWindow() };
     if real_window(h) { return Some(h) }
@@ -472,6 +475,16 @@ pub fn press(e: &Handle) -> bool {
     false
 }
 
+/// Where a control is now, if it's still there.
+pub fn place_of(e: &Handle) -> Option<[i32; 4]> {
+    let r = unsafe { e.0.CurrentBoundingRectangle().ok()? };
+    (r.right > r.left && r.bottom > r.top).then_some([r.left, r.top, r.right, r.bottom])
+}
+
+/// A stand-in for tests.
+#[cfg(test)]
+pub fn nothing() -> Handle { uia().map(|a| unsafe { Handle(a.GetRootElement().unwrap()) }).unwrap() }
+
 pub fn focus_element(e: &Handle) -> bool {
     unsafe { e.0.SetFocus().is_ok() }
 }
@@ -624,6 +637,7 @@ fn vk(name: &str) -> Option<VIRTUAL_KEY> {
 }
 
 pub fn keys(combo: &str) -> Result<()> {
+    ready();
     for part in combo.split_whitespace() {
         let v = part.to_lowercase().split('+').map(|k| vk(k).ok_or_else(|| anyhow!("Unknown key \"{k}\""))).collect::<Result<Vec<_>>>()?;
         send(&v.iter().map(|k| key(*k, false)).chain(v.iter().rev().map(|k| key(*k, true))).collect::<Vec<_>>());
@@ -633,6 +647,7 @@ pub fn keys(combo: &str) -> Result<()> {
 }
 
 pub fn type_text(text: &str) {
+    ready();
     let mut v = vec![];
     for u in text.replace("\r\n", "\n").encode_utf16() {
         if u == 10 { v.push(key(VK_RETURN, false)); v.push(key(VK_RETURN, true)); continue }

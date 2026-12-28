@@ -410,7 +410,9 @@ pub fn refers(said: &str) -> bool {
     let s = clean(said).1.replace(['.', '\''], " ");
     let mut words = s.split_whitespace();
     let first = words.next().unwrap_or("");
-    !SELF.contains(&format!(" {first} ")) || words.any(|w| THERE.contains(&format!(" {w} ")))
+    // Talk that starts like a chat between people gets no picture of the screen unless it points at something.
+    let first = format!(" {first} ");
+    !(SELF.contains(&first) || TALK.contains(&first)) || words.any(|w| THERE.contains(&format!(" {w} ")))
 }
 
 /// Does this carry on from what was just said? "...except the first one", "actually, make it blue".
@@ -469,7 +471,8 @@ mod tests {
         assert_eq!(w("Can you play the video with ten minute pasta recipe in the thumbnail?").as_deref(), Some("ten minute pasta recipe"));
         assert_eq!(w("click on the video with was it worth it in the thumbnail").as_deref(), Some("was it worth it"));
         assert_eq!(w("click the video called why i'm finally getting rid of my cybertruck").as_deref(), Some("why i'm finally getting rid of my cybertruck"));
-        for s in ["play the one with the guy holding the globe", "open the one he's in"] { assert!(refers(s), "{s}") }
+        for s in ["play the one with the guy holding the globe", "open the one he's in", "i think that's peru", "guess for me"] { assert!(refers(s), "{s}") }
+        for s in ["yeah we should have pasta tonight", "i was talking to dad about running"] { assert!(!refers(s), "{s}") }
         for s in ["play the one with the red car", "click the second one", "play this", "open the one under it", "what's on my screen", "play the one where he's holding spaghetti"] { assert!(w(s).is_none(), "{s}") }
         assert!(same("ten", "10") && same("subscription", "subscriptions") && same("priceless", "pricless") && !same("history", "home") && !same("car", "cat"));
     }

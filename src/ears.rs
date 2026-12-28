@@ -82,8 +82,11 @@ fn work(audio: Receiver<Vec<f32>>, rate: i32, rec: Recogniser, quick: impl Fn(&s
     let (mut phrase, mut text) = (Vec::<f32>::new(), String::new());
     // How much of the phrase the words cover, and how long working them out took.
     let (mut read, mut cost) = (0, Duration::ZERO);
+    // Whether the words cover everything said so far.
+    let mut fresh = false;
     while let Ok(chunk) = audio.recv() {
         buf.extend(chunk);
+        while let Ok(more) = audio.try_recv() { buf.extend(more) }
         while buf.len() >= n {
             let frame: Vec<f32> = buf.drain(..n).collect();
             let rms = (frame.iter().map(|x| x * x).sum::<f32>() / n as f32).sqrt();
@@ -107,22 +110,26 @@ fn work(audio: Receiver<Vec<f32>>, rate: i32, rec: Recogniser, quick: impl Fn(&s
                 phrase.extend(before.drain(..));
             }
             phrase.extend(&frame);
+            if gate.quiet == 0 { fresh = false }
             if gate.quiet == 0 { out(Heard::Level((rms * up * 3.0).min(1.0))) }
             let long = phrase.len() / rate as usize;
             // A phrase takes longer to read the longer it is, so a very long one is taken in parts, at a pause if there is one.
             let over = gate.quiet >= OVER || (long > 15 && gate.quiet > READ) || long > 25;
             // Show words while they talk, but never spend more than a fifth of the time on it, and read the whole phrase once they stop.
             let due = Duration::from_secs_f32((phrase.len() - read) as f32 / rate as f32) > (cost * 5).max(Duration::from_millis(450));
-            if (gate.quiet == 0 && due && buf.len() < n * 5) || gate.quiet == READ || (over && gate.quiet < READ) {
+            // On a slow computer, wait a little longer to be sure it's the end before reading it all again.
+            let wait = (cost.as_millis() as u32 / 40).clamp(READ, THINK);
+            let behind = buf.len() > n * 5;
+            if (gate.quiet == 0 && due && !behind) || (!fresh && gate.quiet >= wait && (!behind || gate.quiet >= THINK)) || (over && !fresh) {
                 let begun = Instant::now();
                 let new = rec.words(rate, &phrase, up);
-                (read, cost) = (phrase.len(), begun.elapsed());
+                (read, cost, fresh) = (phrase.len(), begun.elapsed(), true);
                 if trace { println!("read {:.1} s in {} ms: {new}", read as f32 / rate as f32, cost.as_millis()) }
                 if new != text { text = new; if !text.is_empty() { out(Heard::Partial(text.clone())) } }
             }
             let ended = Instant::now() - Duration::from_secs_f32(gate.quiet as f32 * FRAME + buf.len() as f32 / rate as f32);
             // A complete command needs no more waiting. Ask more than once, because the words on screen may still be being read. Anything else gets time for a breath.
-            if over || (gate.quiet >= ACT && gate.quiet % 3 == ACT % 3 && quick(&text)) {
+            if over || (gate.quiet >= ACT && gate.quiet % 3 == ACT % 3 && fresh && quick(&text)) {
                 out(Heard::Final(std::mem::take(&mut text), ended));
                 gate = Gate { floor: gate.floor, loud: 0, quiet: 0, open: false };
                 phrase.clear();

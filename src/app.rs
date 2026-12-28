@@ -1,6 +1,6 @@
 //! Joins it together: words come in, get sorted, and turn into actions.
 use crate::{
-    act::{Action, Doer, Next, View, asked_for, risky, said_send, read},
+    act::{Action, Doer, Next, View, asked_for, enters, risky, said_send, read},
     brain::{self, Account, Brain, everyone},
     ears::{self, Heard},
     instant, os,
@@ -80,6 +80,11 @@ pub struct App {
     text: Mutex<Option<(Instant, Vec<Vec<(String, [i32; 4])>>)>>,
     mic: Mutex<Option<Sender<()>>>,
     turn: AtomicU64,
+    /// Counts the times it was switched on, so what an earlier time started knows to end.
+    ons: AtomicU64,
+    looking: AtomicBool,
+    /// The last request turned out not to be for Presto.
+    ignored: AtomicBool,
     /// Prints what happens, for testing from a terminal.
     pub talk: bool,
     /// Says what it would do without doing it, also for testing.
@@ -100,7 +105,7 @@ impl App {
         let (tx, rx) = channel();
         let ui = Ui { on: false, loading: false, mode: Mode::Idle, text: String::new(), note: String::new(), level: 0.0, panel: false, rows: vec![], size: cfg.size, name_only: cfg.name_only, mic: cfg.mic.clone() };
         let long_ago = Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now);
-        let a = Arc::new(Self { cfg: Mutex::new(cfg), ui: Mutex::new(ui), brain: Mutex::new(brain), jobs: tx, now: Mutex::new(None), next: Mutex::default(), asking: Mutex::new(None), last: Mutex::new(long_ago), hold: Mutex::new(long_ago), known: Mutex::default(), view: Mutex::new(None), text: Mutex::new(None), mic: Mutex::new(None), turn: AtomicU64::new(0), talk, dry: talk && std::env::var_os("PRESTO_DRY").is_some() });
+        let a = Arc::new(Self { cfg: Mutex::new(cfg), ui: Mutex::new(ui), brain: Mutex::new(brain), jobs: tx, now: Mutex::new(None), next: Mutex::default(), asking: Mutex::new(None), last: Mutex::new(long_ago), hold: Mutex::new(long_ago), known: Mutex::default(), view: Mutex::new(None), text: Mutex::new(None), mic: Mutex::new(None), turn: AtomicU64::new(0), ons: AtomicU64::new(0), looking: AtomicBool::new(false), ignored: AtomicBool::new(false), talk, dry: talk && std::env::var_os("PRESTO_DRY").is_some() });
         let b = a.clone();
         thread::Builder::new().name("hands".into()).spawn(move || b.work(rx))?;
         thread::spawn(os::load_apps);
@@ -230,8 +235,10 @@ impl App {
 
     fn look(&self) -> Duration {
         let t = Instant::now();
+        if self.looking.swap(true, Relaxed) { return Duration::ZERO }
         let v = View::now();
         *self.view.lock().unwrap() = Some((t, Arc::new(v)));
+        self.looking.store(false, Relaxed);
         t.elapsed()
     }
 
@@ -242,14 +249,14 @@ impl App {
 
     /// Keeps up with the screen while listening, so it's already known when somebody speaks. Nothing leaves the computer here.
     /// It only looks again after the mouse or keyboard was used, or the window changed, and never spends more than a fortieth of the time on it.
-    fn watch(self: &Arc<Self>) {
+    fn watch(self: &Arc<Self>, on: u64) {
         let me = self.clone();
         thread::spawn(move || {
             os::give_way();
             let (mut cost, mut last) = (Duration::ZERO, String::new());
             loop {
                 thread::sleep(Duration::from_millis(400));
-                if me.mic.lock().unwrap().is_none() { return }
+                if me.mic.lock().unwrap().is_none() || me.ons.load(Relaxed) != on { return }
                 if me.now.lock().unwrap().is_some() || me.cfg.lock().unwrap().name_only { continue }
                 let since = me.view.lock().unwrap().as_ref().map_or(Duration::from_secs(3600), |v| v.0.elapsed());
                 let (idle, (front, full)) = (os::idle(), os::in_front());
@@ -289,6 +296,9 @@ impl App {
 
     /// What can be done at once, what's left for the AI, and the screen it was decided from.
     fn plan(&self, t: &str) -> (Vec<Action>, String, Option<Arc<View>>) {
+        // "Hit subscribe" and "enter" turn up in videos and chat, so only the AI or a request just before makes them real.
+        let c = instant::clean(t);
+        if !c.0 && (c.1 == "enter" || ["hit ", "pick ", "choose "].iter().any(|p| c.1.starts_with(p))) && !self.recent() { return (vec![], t.into(), None) }
         let named = |t: &str| self.pick(t).map(|(a, v)| (a, String::new(), Some(v)));
         if instant::points(t) { if let Some(p) = named(t) { return p } }
         let (a, rest) = instant::steps(t);
@@ -301,6 +311,7 @@ impl App {
     pub fn on(self: &Arc<Self>) {
         let (tx, rx) = channel::<()>();
         if self.mic.lock().unwrap().replace(tx).is_some() { return }
+        let on = self.ons.fetch_add(1, Relaxed) + 1;
         self.show(|u| { u.on = true; u.loading = true });
         let me = self.clone();
         thread::spawn(move || {
@@ -309,7 +320,7 @@ impl App {
             let (a, b, c) = (me.clone(), me.clone(), me.clone());
             let r = ears::listen(&model_dir(), &mic, move |t| a.quick(t), move |h| b.heard(h), move |e| { c.off(); c.say(Mode::Problem, &format!("The microphone stopped: {e}"), "") });
             match r {
-                Ok(_listening) => { me.show(|u| u.loading = false); me.watch();
+                Ok(_listening) => { me.show(|u| u.loading = false); me.watch(on);
                     let mut first = true;
                     while rx.recv_timeout(Duration::from_secs(20)) == Err(RecvTimeoutError::Timeout) {
                         if std::mem::take(&mut first) { me.check_accounts(true) }
@@ -325,7 +336,8 @@ impl App {
     pub fn off(self: &Arc<Self>) {
         self.stop();
         *self.mic.lock().unwrap() = None; // the listening thread ends when this goes
-        if let Ok(b) = self.brain.try_lock() { b.cool_down() }
+        let me = self.clone();
+        thread::spawn(move || { let b = me.brain.lock().unwrap(); b.wait_until_warm(); if me.mic.lock().unwrap().is_none() { b.cool_down() } });
         self.show(|u| { u.on = false; u.loading = false; u.mode = Mode::Idle });
     }
 
@@ -333,12 +345,13 @@ impl App {
         instant::stop(t) || (!self.unnamed(t) && self.plan(t).1.is_empty()) || (instant::yes_no(t).is_some() && self.asking.lock().unwrap().is_some())
     }
 
-    fn recent(&self) -> bool { self.now.lock().unwrap().is_some() || self.last.lock().unwrap().elapsed() < Duration::from_secs(12) }
+    fn recent(&self) -> bool { self.now.lock().unwrap().as_ref().is_some_and(|j| j.acted.load(Relaxed) || j.yes || instant::for_us(&j.text, false)) || self.last.lock().unwrap().elapsed() < Duration::from_secs(12) }
 
     /// The user wants to be called by name first, and wasn't.
     fn unnamed(&self, t: &str) -> bool { self.cfg.lock().unwrap().name_only && !instant::clean(t).0 }
 
     pub fn heard(self: &Arc<Self>, h: Heard) {
+        if !self.talk && self.mic.lock().unwrap().is_none() { return }
         match h {
             Heard::Start => {
                 *self.hold.lock().unwrap() = Instant::now() + Duration::from_millis(900);
@@ -411,7 +424,11 @@ impl App {
 
     fn answer(self: &Arc<Self>, yes: bool) {
         let Some(q) = self.asking.lock().unwrap().take() else { return };
-        if !yes { return self.say(Mode::Done, "OK, I won't", "") }
+        if !yes {
+            self.say(Mode::Done, "OK, I won't", "");
+            if self.now.lock().unwrap().is_none() { self.go_on() }
+            return
+        }
         self.queue(Job { text: format!("Yes to \"{q}\". Carry on."), plan: vec![], rest: "yes".into(), view: None, ended: Instant::now(), settled: Arc::new(AtomicBool::new(true)), stop: Arc::default(), acted: Arc::default(), yes: true });
     }
 
@@ -427,14 +444,25 @@ impl App {
                 if self.do_plan(&j) && !j.rest.is_empty() { self.think(&j) }
                 done.store(true, Relaxed);
             });
-            let mut now = self.now.lock().unwrap();
-            if now.as_ref().is_some_and(|n| Arc::ptr_eq(&n.stop, &j.stop)) {
-                *now = self.next.lock().unwrap().pop_front();
-                if let Some(n) = now.as_ref() { let _ = self.jobs.send(n.clone()); }
-            }
-            drop(now);
-            *self.last.lock().unwrap() = Instant::now();
+            let mine = self.now.lock().unwrap().as_ref().is_some_and(|n| Arc::ptr_eq(&n.stop, &j.stop));
+            if mine { self.go_on() }
+            if !self.ignored.swap(false, Relaxed) { *self.last.lock().unwrap() = Instant::now() }
         }
+    }
+
+    /// Starts whatever was said next, unless a question is still waiting for its answer.
+    fn go_on(self: &Arc<Self>) {
+        // What's on screen has changed since it was said, so decide again what it means.
+        *self.view.lock().unwrap() = None;
+        if self.asking.lock().unwrap().is_some() { *self.now.lock().unwrap() = None; return }
+        // Both locks together, so nothing said at this moment is left behind and "stop" still works.
+        let n = { let mut now = self.now.lock().unwrap(); let n = self.next.lock().unwrap().pop_front(); *now = n.clone(); n };
+        let Some(mut n) = n else { return };
+        if !n.yes && (n.view.is_some() || instant::target(&n.text).is_some()) {
+            *self.view.lock().unwrap() = Some((Instant::now(), Arc::new(settle(&n.stop, false))));
+            (n.plan, n.rest, n.view) = self.plan(&n.text);
+        }
+        let _ = self.jobs.send(n);
     }
 
     /// The steps that need no AI. False if one went wrong.
@@ -515,7 +543,7 @@ impl App {
                         self.say(Mode::Working, &label(&a, name.as_deref(), false), "");
                     }
                     d.allowed = yes || match name.as_deref() { Some(n) => asked_for(&own, n), None => matches!(a, Action::Type { .. } | Action::Key { .. }) && said_send(&own) };
-                    if name.as_deref().is_some_and(risky) || matches!(a, Action::Type { enter: true, .. }) || matches!(&a, Action::Key { keys } if keys.to_lowercase().ends_with("enter")) { yes = false }
+                    if name.as_deref().is_some_and(risky) || matches!(a, Action::Type { enter: true, .. }) || matches!(&a, Action::Key { keys } if enters(keys)) { yes = false }
                     match if self.dry && !matches!(a, Action::Done { .. } | Action::Ask { .. } | Action::Ignore | Action::Look) { Ok(Next::Go) } else { d.run(&a) } {
                         Ok(Next::Go) => {}
                         // Say it's finished now; the AI's own sign-off can take another second.
@@ -537,10 +565,10 @@ impl App {
             if j.stop.load(Relaxed) { return }
             if let Err(e) = r { return self.say(Mode::Problem, &e.to_string(), "") }
             // Anything said meanwhile goes in with the next step: another job, or a change of mind.
-            let extra: Vec<Job> = self.next.lock().unwrap().drain(..).collect();
+            let extra: Vec<Job> = if matches!(end, Some(Next::Ask(_))) { vec![] } else { self.next.lock().unwrap().drain(..).collect() };
             let new: Vec<String> = extra.iter().map(|n| instant::clean(&n.text).1).collect();
             let so_far = |log: &VecDeque<String>| if log.is_empty() { String::new() } else { format!("Done so far for this:\n{}\n", log.iter().cloned().collect::<Vec<_>>().join("\n")) };
-            if !new.is_empty() && !matches!(end, Some(Next::Ask(_))) {
+            if !new.is_empty() {
                 let over = matches!(end, Some(Next::Done(_) | Next::Ignore));
                 view = Arc::new(settle(&j.stop, opened));
                 (opened, picture, still) = (false, true, 0);
@@ -572,7 +600,7 @@ impl App {
                     ask = format!("The screen now:\n{}\n{}Carry on until it's finished.\nUSER SAID: {wish}", view.describe(true), so_far(&log));
                 }
                 Some(Next::Ask(q)) => { *self.asking.lock().unwrap() = Some(q.clone()); return self.say(Mode::Ask, &q, "") }
-                Some(Next::Ignore) => return self.show(|u| u.mode = Mode::Idle),
+                Some(Next::Ignore) => { self.ignored.store(!j.acted.load(Relaxed), Relaxed); return self.show(|u| u.mode = Mode::Idle) }
                 Some(Next::Done(_)) => return,
                 _ => return self.say(Mode::Done, "Done", &seconds(began.elapsed())),
             }

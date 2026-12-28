@@ -93,7 +93,7 @@ impl View {
 
     /// None if nothing fits. Something that fits more than one thing gives `Some(None)`.
     fn pick_from<'e>(t: &crate::instant::Target, from: &'e [Element]) -> Option<Option<&'e Element>> {
-        let all: Vec<&Element> = from.iter().filter(|e| matches!(e.kind, "link" | "button" | "tab" | "item" | "menu" | "checkbox" | "radio") && !risky(&e.name) && !crate::app::skips(e)).collect();
+        let all: Vec<&Element> = from.iter().filter(|e| matches!(e.kind, "link" | "button" | "tab" | "item" | "menu" | "checkbox" | "radio") && !careful(e) && !crate::app::skips(e)).collect();
         let words = |e: &Element| plain(&e.name).split(' ').map(str::to_string).collect::<Vec<_>>();
         let hits: Vec<&Element> = all.into_iter().filter(|e| { let n = words(e); t.words.iter().all(|w| n.iter().any(|x| crate::instant::same(w, x))) }).collect();
         if hits.is_empty() || (!t.sure && t.words.len() < 2 && !hits.iter().any(|e| words(e).len() == 1)) { return None }
@@ -112,6 +112,7 @@ impl View {
     pub fn spot(&self, said: &str, text: &[Vec<(String, [i32; 4])>]) -> Option<Pt> {
         let t = Self::named(said).filter(|t| t.sure || t.words.len() > 1)?;
         text.iter().map(|x| self.places(&t, x)).find(|p| !p.is_empty()).filter(|p| p.len() == 1).map(|p| p[0])
+            .filter(|p| !self.screen.elements.iter().any(|e| careful(e) && holds(e.rect, *p)))
     }
 
     fn places(&self, t: &crate::instant::Target, text: &[(String, [i32; 4])]) -> Vec<Pt> {
@@ -208,6 +209,13 @@ pub fn risky(name: &str) -> bool {
     w.len() <= 6 && (w.first().is_some_and(|x| RISKY.contains(x)) || w.last().is_some_and(|x| RISKY.contains(x)) || n.contains("place order") || n.contains("place your order"))
 }
 
+/// A control that can do something that can't be undone. A link's name is often a title, so only a button's whole name counts.
+fn careful(e: &Element) -> bool {
+    let n = e.name.to_lowercase();
+    let w: Vec<&str> = n.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    risky(&n) || (!matches!(e.kind, "link" | "tab" | "edit" | "document") && w.len() <= 8 && w.iter().any(|x| RISKY.contains(x)))
+}
+
 /// A name without the things that vary: case, curly quotes, menu dots and shortcut marks.
 pub fn plain(s: &str) -> String { s.to_lowercase().replace('’', "'").chars().filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '\'')).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ") }
 
@@ -229,6 +237,9 @@ pub fn asked_for(said: &str, name: &str) -> bool {
     let n = name.to_lowercase();
     RISKY.iter().any(|r| n.contains(r) && said.split(|c: char| !c.is_alphanumeric()).any(|w| w == *r)) && !["pay", "buy", "purchase", "order", "transfer", "checkout", "donate", "book"].iter().any(|m| n.contains(m))
 }
+
+/// Does this shortcut press Enter?
+pub fn enters(keys: &str) -> bool { keys.to_lowercase().split_whitespace().any(|k| k.ends_with("enter") || k.ends_with("return")) }
 
 /// Is this somewhere that pressing Enter sends a message to people?
 fn messaging(title: &str, app: &str) -> bool {
@@ -310,11 +321,21 @@ impl Doer<'_> {
         false
     }
 
+    fn press(&self, e: &Element, count: u8, right: bool) -> Result<()> {
+        (self.point)(middle(e.rect));
+        if !right && count < 2 && !matches!(e.kind, "edit" | "document") && os::press(&e.handle) { return Ok(()) }
+        // It may have moved or gone since it was seen.
+        let r = os::place_of(&e.handle).ok_or_else(|| anyhow!("\"{}\" is no longer there", e.name))?;
+        os::click(middle(r), count, right);
+        Ok(())
+    }
+
     pub fn run(&mut self, a: &Action) -> Result<Next> {
         if self.stopped() { bail!("Stopped") }
         // In a chat or an email, Enter can send something that can't be taken back.
-        let enter = match a { Action::Type { enter, .. } => *enter, Action::Key { keys } => keys.to_lowercase().ends_with("enter"), _ => false };
-        if enter && !self.allowed && os::windows().iter().any(|w| w.front && messaging(&w.title, &w.app)) {
+        let enter = match a { Action::Type { enter, .. } => *enter, Action::Key { keys } => enters(keys), _ => false };
+        let chat = (enter || matches!(a, Action::Type { text, .. } if text.contains('\n'))) && os::windows().iter().any(|w| w.front && messaging(&w.title, &w.app));
+        if chat && enter && !self.allowed {
             if let Action::Type { text, id, .. } = a { self.run(&Action::Type { text: text.clone(), id: id.clone(), enter: false })?; }
             return Ok(Next::Ask("Send it?".into()));
         }
@@ -330,24 +351,20 @@ impl Doer<'_> {
             Action::Focus { window } => { self.canvas = None; os::focus(window)? }
             Action::Click { id: Some(id), count, right, .. } => {
                 let e = self.view.find(id)?;
-                if !self.allowed && risky(&e.name) { return Ok(Next::Ask(format!("Press \"{}\"?", e.name))) }
-                let c = [(e.rect[0] + e.rect[2]) / 2, (e.rect[1] + e.rect[3]) / 2];
-                (self.point)(c);
-                if *right || *count > 1 || matches!(e.kind, "edit" | "document") || !os::press(&e.handle) { os::click(c, *count, *right) }
+                if !self.allowed && careful(e) { return Ok(Next::Ask(format!("Press \"{}\"?", e.name))) }
+                self.press(e, *count, *right)?
             }
             Action::Click { name: Some(want), count, right, .. } => {
                 let mut found = None;
                 self.wait(4000, || { found = named(want, os::look().elements); found.is_some() });
                 let e = found.ok_or_else(|| anyhow!("There's nothing called \"{want}\" on screen"))?;
                 // Being allowed to press "Send" doesn't stretch to "Send payment".
-                if risky(&e.name) && !(self.allowed && plain(&e.name) == plain(want)) { return Ok(Next::Ask(format!("Press \"{}\"?", e.name))) }
-                let c = [(e.rect[0] + e.rect[2]) / 2, (e.rect[1] + e.rect[3]) / 2];
-                (self.point)(c);
-                if *right || *count > 1 || matches!(e.kind, "edit" | "document") || !os::press(&e.handle) { os::click(c, *count, *right) }
+                if careful(&e) && !(self.allowed && plain(&e.name) == plain(want)) { return Ok(Next::Ask(format!("Press \"{}\"?", e.name))) }
+                self.press(&e, *count, *right)?
             }
             Action::Click { x: Some(x), y: Some(y), count, right, .. } => {
                 let p = self.view.real(*x, *y);
-                if let Some(e) = self.view.screen.elements.iter().find(|e| risky(&e.name) && e.rect[0] <= p[0] && p[0] <= e.rect[2] && e.rect[1] <= p[1] && p[1] <= e.rect[3]) {
+                if let Some(e) = self.view.screen.elements.iter().find(|e| careful(e) && holds(e.rect, p)) {
                     if !self.allowed { return Ok(Next::Ask(format!("Press \"{}\"?", e.name))) }
                 }
                 (self.point)(p);
@@ -363,7 +380,11 @@ impl Doer<'_> {
                     if !e.value.is_empty() && e.kind != "document" { os::keys(&format!("{}+a", os::MOD))? }
                 }
                 if os::password_focused() { bail!("That's a password box, so you'll need to type it yourself") }
-                os::type_text(text);
+                // A new line in a chat would send what's been typed so far.
+                for (i, l) in if chat { text.split('\n').collect() } else { vec![text.as_str()] }.into_iter().enumerate() {
+                    if i > 0 { os::keys("shift+enter")? }
+                    os::type_text(l)
+                }
                 if *enter { os::keys("enter")? }
             }
             Action::Key { keys } => {
@@ -470,6 +491,11 @@ mod tests {
     fn asks_before_the_things_you_cannot_undo() {
         for n in ["Send", "Send (Ctrl+Enter)", "Delete", "Place your order", "Buy now", "Post"] { assert!(risky(n), "{n}") }
         for n in ["Blog post about trains and how they work in the snow", "Close", "Address and search bar", "Search"] { assert!(!risky(n), "{n}") }
+        let e = |kind, name: &str| Element { id: String::new(), kind, name: name.into(), value: String::new(), selected: false, rect: [0; 4], handle: os::nothing() };
+        for n in ["Confirm and pay £20", "Yes, delete it", "Send message"] { assert!(careful(&e("button", n)), "{n}") }
+        assert!(!careful(&e("link", "Why I had to delete my channel")) && !careful(&e("button", "Play video")));
+        for k in ["enter", "ctrl+return", "Tab Enter", "numpadenter"] { assert!(enters(k), "{k}") }
+        assert!(!enters("ctrl+s") && !enters("tab"));
         assert!(asked_for("send it to sam", "Send") && !asked_for("write to sam", "Send") && !asked_for("buy it", "Buy now"));
     }
 

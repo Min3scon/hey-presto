@@ -527,6 +527,13 @@ pub fn press(e: &Handle) -> bool {
     act(&e.0, "AXPress") || (ax::<CFString>(&e.0, "AXRole").is_some_and(|r| r.to_string() == "AXRow") && set(&e.0, "AXSelected", CFBoolean::new(true)))
 }
 
+/// Where a control is now, if it's still there.
+pub fn place_of(e: &Handle) -> Option<[i32; 4]> { Some(rect(&*ax::<AXValue>(&e.0, "AXPosition")?, &*ax::<AXValue>(&e.0, "AXSize")?)).filter(|r| !empty(*r)) }
+
+/// A stand-in for tests.
+#[cfg(test)]
+pub fn nothing() -> Handle { Handle(unsafe { AXUIElement::new_system_wide() }) }
+
 pub fn focus_element(e: &Handle) -> bool {
     set(&e.0, "AXFocused", CFBoolean::new(true))
 }
