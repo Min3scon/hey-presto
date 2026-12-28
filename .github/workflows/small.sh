@@ -9,9 +9,9 @@ sysctl hw.optional.arm.FEAT_SME hw.optional.avx2_0 hw.optional.avx512f 2>/dev/nu
 say -o a.wav --data-format=LEI16@16000 "[[slnc 12000]] Open text edit. [[slnc 1500]] Close every tab except the crazy uncle one. [[slnc 1500]] Turn the volume down to thirty. [[slnc 1500]] Search YouTube for running shoes and put on the newest video. [[slnc 1500]] Can you make a shopping list in Notes with eggs, milk and bread? [[slnc 1500]] Move this window to the left and open the calculator on the right. [[slnc 1500]] What is the weather going to be like in Manchester tomorrow afternoon? [[slnc 1500]] I want you to write a note about my run this morning and say that it was six miles along the river with two friends and that the wind was behind us on the way home and then put the note in the folder called training and send a copy of it to my coach with a short message that says I am ready for the race on Saturday morning [[slnc 1500]] Scroll down. [[slnc 9000]] Stop."
 say -v Daniel -o b.wav --data-format=LEI16@16000 "[[slnc 1000]] Draw a house with a red door. [[slnc 1500]] Reply to the last email and say I'll be there at half past seven. [[slnc 1500]] Which of these is the cheapest? [[slnc 1500]] Put the brightness up a bit. [[slnc 1500]] Go back to the page I was reading before lunch." || true
 
-cp -R "$app" plain.app; rm plain.app/Contents/Resources/speech/*; cp "$plain"/{encoder.int8.onnx,decoder.int8.onnx,joiner.int8.onnx,tokens.txt} plain.app/Contents/Resources/speech/
+cp -R "$app" plain.app; rm plain.app/Contents/Resources/speech/{*.onnx,*.bin}; cp "$plain"/{encoder.int8.onnx,decoder.int8.onnx,joiner.int8.onnx,tokens.txt} plain.app/Contents/Resources/speech/
 cp -R "$app" here.app; rm -r here.app/Contents/Resources/speech
-time "$app/Contents/MacOS/Hey Presto" pack "$plain" here.app/Contents/Resources/speech
+time "$app/Contents/MacOS/Hey Presto" pack "$plain" here.app/Contents/Resources/speech; cp assets/bpe.vocab here.app/Contents/Resources/speech/
 cp -R "$app" shipped.app
 for a in shipped here; do echo "$a"; (cd $a.app/Contents/Resources/speech; shasum -a 256 * | cut -c1-16,65-; ls -l | awk '{print $5, $9}'); done
 
