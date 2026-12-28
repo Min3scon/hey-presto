@@ -197,6 +197,7 @@ HARMLESS = {"look", "done", "wait"}
 def whole(case, acts):
     """Whether everything it wrote is right, not only the first line."""
     want = case[2] if isinstance(case[2], list) else [case[2]]
+    if not want: return bool(acts) and all(a and a.get("do") in HARMLESS for a in acts)
     left = list(want)
     for n, a in enumerate(acts):
         if left and right((case[0], case[1], left[0]), a): left.pop(0); continue
@@ -216,6 +217,23 @@ SHOW = [
     ("chat", "draw an arrow to the button for calling her", f"mark:{e('chat', 'Voice call')}"),
     ("shop", "put a box around the red one", f"mark:{e('shop', 'Swan')} | mark:{e('shop', 'Add to basket: Swan')}"),
 ]
+# Later steps: what was already done, then what's left (nothing, for a job that's finished). Fixed before the first run.
+def j(**a): return __import__("json").dumps(a, separators=(",", ":"))
+STEPS = [
+    ("trains", "open the train times and only show direct ones", [c("trains", "Direct trains")], [j(do="focus", window="Leeds to York - Train times")]),
+    ("cal", "go to next week and show it as a month", [], [j(do="click", id=e("cal", "Next week")), j(do="click", id=e("cal", "Month"))]),
+    ("iplayer", "open iplayer and put on the baking one", [c("iplayer", "The Great Village")], [j(do="url", url="https://www.bbc.co.uk/iplayer")]),
+    ("letter", "open a blank page and write dear sarah thank you for the flowers", ["type~(?i)dear sarah"], [j(do="open", app="TextEdit"), j(do="key", keys="cmd+n")]),
+    ("shop", "put the red one in my basket and go to the basket", [c("shop", "Basket")], [j(do="click", id=e("shop", "Add to basket: Swan"))]),
+    ("files", "go to my downloads and open the boiler quote", [c("files", "boiler quote")], [j(do="click", id=e("files", "Downloads"))]),
+    ("maps", "find the way from leeds to whitby by public transport", [c("maps", "Public transport")], [j(do="url", url="https://www.google.co.uk/maps/dir/Leeds/Whitby")]),
+    ("settings", "open settings and show me the bluetooth page", [c("settings", "Bluetooth")], [j(do="open", app="System Settings")]),
+    ("news", "go on the bbc news and open the lighthouse story", [c("news", "Lighthouse")], [j(do="url", url="https://www.bbc.co.uk/news")]),
+    ("chat", "tell sue yes he can borrow it", [], [j(do="type", text="Yes, he can borrow it.", enter=True, id=e("chat", "Type a message"))]),
+]
+def describe_step(case):
+    screen, said = describe(case[0], case[1]).split("\nUSER SAID: ")
+    return f"The screen now:\n{screen}\nDone so far for this:\n" + "\n".join(case[3]) + f"\nCarry on until it's finished.\nUSER SAID: {said}"
 HOW = [" draw ", " circle ", " underline ", " highlight ", " box around ", " arrow ", " point ", " mark ", " on my screen ", " on the screen ", " where is ", " where's ", " where are ", " where do ", " where can ", " how do ", " how can ", " how to ", " teach ", " explain ", " show me how ", " show me where ", " show me which "]
 def shows(said):
     """The same choice as shown() in instant.rs."""

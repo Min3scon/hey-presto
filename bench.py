@@ -1,5 +1,5 @@
 """Puts the forty requests to a model on this computer and marks the first action.
-  bench.py NAME full|short|shots|plus|line|gated|both|brief|local [part/parts] [no-grammar] [new|new2|multi|show] [early] [whole]     needs llama-server on port 8080. Adds to results/NAME.jsonl"""
+  bench.py NAME full|short|shots|plus|line|gated|both|brief|local [part/parts] [no-grammar] [new|new2|multi|show|steps] [early] [whole]     needs llama-server on port 8080. Adds to results/NAME.jsonl"""
 import json, os, re, statistics as st, sys, time, urllib.request
 import cases, shots
 
@@ -66,8 +66,8 @@ def main():
     global EARLIER; EARLIER = {"shots": shots.SHOTS, "both": shots.TURNS, "brief": shots.TURNS, "local": shots.MORE}.get(which, [])
     global WHOLE; WHOLE = "whole" in rest
     system = shots.SYSTEM if which in ("shots", "brief") else shots.LOCAL if which == "local" else read("full") if which == "both" else read("full") + "\n" + read("extra") if which in ("line", "gated") else read("full") + "\n" + without(read("extra")) if which == "plus" else read(which)
-    kind = next((k for k in ("new", "new2", "multi", "show") if k in rest), "forty")
-    todo = {"new": cases.NEW, "new2": cases.NEW2, "multi": cases.MULTI, "show": cases.SHOW, "forty": cases.CASES}[kind]
+    kind = next((k for k in ("new", "new2", "multi", "show", "steps") if k in rest), "forty")
+    todo = {"new": cases.NEW, "new2": cases.NEW2, "multi": cases.MULTI, "show": cases.SHOW, "steps": cases.STEPS, "forty": cases.CASES}[kind]
     os.makedirs(os.path.join(HERE, "results"), exist_ok=True); out = open(os.path.join(HERE, "results", f"{name}-{which}-{kind}-{part}.jsonl"), "w", encoding="utf-8")
     t = time.time(); *_, w = ask(system, "Warm-up. Nothing on screen.\n\nUSER SAID: hello", grammar); print(f"{name} {which}: reading the instructions the first time took {time.time() - t:.1f} s, {w.get('prompt_n')} tokens", flush=True)
     got = []
@@ -75,7 +75,7 @@ def main():
     # Those with the same instructions run together, so they're only read twice.
     for i, case in sorted(enumerate(todo), key=lambda x: told(x[1])):
         if i % parts != part - 1: continue
-        text = cases.describe(case[0], case[1])
+        text = cases.describe_step(case) if kind == "steps" else cases.describe(case[0], case[1])
         if "early" in rest: print(f"   read the screen beforehand in {early(system, text):.1f} s", flush=True)
         said, a, act, tm = ask(system if told(case) else without(system), text, grammar)
         r = dict(name=name, prompt=which, case=i, screen=case[0], ask=case[1], said=said, right=cases.whole(case, lines(said)) if WHOLE else cases.right(case, a), act=round(act, 2), read=tm.get("prompt_n"), read_speed=round(tm.get("prompt_per_second") or 0, 1), write_speed=round(tm.get("predicted_per_second") or 0, 1), wrote=tm.get("predicted_n"))
