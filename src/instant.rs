@@ -13,7 +13,7 @@ pub fn clean(said: &str) -> (bool, String) {
     }
     loop {
         let before = s.len();
-        for p in ["please ", "can you ", "could you ", "would you ", "will you ", "okay ", "ok ", "right ", "so ", "now ", "then ", "just ", "and ", "i want you to ", "go ahead and "] {
+        for p in ["please ", "can you ", "could you ", "would you ", "will you ", "okay ", "ok ", "right ", "so ", "now ", "then ", "just ", "and ", "i want you to ", "i need you to ", "i'd like you to ", "let's ", "go ahead and "] {
             if let Some(r) = s.strip_prefix(p) { s = r.into() }
         }
         for p in [" please", " for me", " now", " thanks", " thank you"] {
@@ -169,12 +169,13 @@ pub fn yes_no(said: &str) -> Option<bool> {
     }
 }
 
-const VERBS: &str = " open close draw find search look put play pause make write type click press go show send delete remove move turn set start stop scroll read summarise summarize reply create add change edit fix book order buy check copy paste save download print switch bring pull tell give explain translate rename tidy organise organize sort fill select highlight zoom skip watch message email text call remind schedule paint sketch colour color rub undo redo google launch load log sign join leave mute quit clear pick choose get take use compare calculate work plan finish carry continue follow like subscribe comment post share upload drag drop resize minimise maximise record count convert ";
+const VERBS: &str = " open close draw find search look put play pause make write type click press go show send delete remove move turn set start stop scroll read summarise summarize reply create add change edit fix book order buy check copy paste save download print switch bring pull tell give explain translate rename tidy organise organize sort fill select highlight zoom skip watch message email text call remind schedule paint sketch colour color rub undo redo google launch load log sign join leave mute quit clear pick choose get take use compare calculate work plan finish carry continue follow like subscribe comment post share upload drag drop resize minimise maximise record count convert rewind unmute unpause resume refresh reload restart screenshot install uninstall rewrite shorten define spell list ";
 const FOLLOW: &str = " except only just without with apart no not actually wait instead also another more bigger smaller again the other that it and but what how where when who why is are does ";
 
 /// Words that only make sense about a computer. With a question or "in ..." in front, they settle it.
 const THINGS: &str = " screen tab tabs window windows app apps browser page website desktop file files folder document email emails inbox download downloads chrome youtube google paint notepad word excel spreadsheet powerpoint spotify discord video volume wifi bluetooth cursor mouse keyboard clipboard ";
-const ASKING: &str = " what what's whats which where where's how who who's is are does when why in on using with ";
+/// How people start when they're talking to each other or about something, rather than asking for it.
+const TALK: &str = " i i'm i've i'd i'll we we're we've we'll you you're you've you'll he he's she she's they they're it it's that that's this these those my our your his her their the a an some yeah yes yep yup nah no nope oh ah hmm well maybe because but and did didn't do don't does doesn't have has had was were wasn't there there's if honestly actually mate dad mum bro dude guys sorry thanks to of at not every most so ";
 
 /// Is this meant for the computer? Decided here, so other talk never leaves it.
 /// `recent` is true for a few seconds after Presto last did something.
@@ -189,7 +190,10 @@ pub fn for_us(said: &str, recent: bool) -> bool {
     // "Tell Sam I said hi" is for us; "look I told you" and "go on then" are people talking.
     let chat = ["look i", "look at you", "look you", "go on", "get out", "come on", "tell me about it", "stop it", "give me a", "leave me", "leave it", "get off", "call me", "play with", "go away", "start again", "take care", "watch out", "wait for", "pick up", "get your", "put your", "like i", "like the", "like that", "like a", "like it", "like you", "like we", "use to", "work is", "text me"];
     if chat.iter().any(|c| s.starts_with(c)) { return false }
-    let about_it = ASKING.contains(&first) && s.split(' ').skip(1).any(|w| THINGS.contains(&format!(" {w} ")));
+    let has = |list: &str| s.split(' ').skip(1).any(|w| list.contains(&format!(" {w} ")));
+    // Anything else about the computer is for us too, unless it sounds like people talking.
+    let wish = ["i want to ", "i need to ", "i'd like to ", "is ", "does "].iter().any(|w| s.starts_with(w));
+    let about_it = (wish || !TALK.contains(&first)) && !THINGS.contains(&first) && has(THINGS) && !has(" you your you're we our he she they him her ");
     VERBS.contains(&first) || about_it || (recent && FOLLOW.contains(&first))
 }
 
@@ -239,8 +243,8 @@ mod tests {
 
     #[test]
     fn knows_who_is_being_spoken_to() {
-        for s in ["draw a house", "close every tab except the crazy uncle one", "can you make a shopping list", "hey presto what's the weather", "in paint draw a cat", "what's on my screen", "which tab is playing music"] { assert!(for_us(s, false), "{s}") }
-        for s in ["yeah i think we should have pasta for dinner tonight", "what time are you back", "look i told you already", "go on then", "stop", "no not that one", "i'll open it later", "what are you doing", "in a minute", "did you see that video", "on your left"] { assert!(!for_us(s, false), "{s}") }
+        for s in ["draw a house", "close every tab except the crazy uncle one", "can you make a shopping list", "hey presto what's the weather", "in paint draw a cat", "what's on my screen", "which tab is playing music", "keep going back in this tab until it shows the crazy uncle video", "is my wifi on", "i want to see my emails", "I need you to sort out these files", "another tab please", "full screen the video"] { assert!(for_us(s, false), "{s}") }
+        for s in ["yeah i think we should have pasta for dinner tonight", "what time are you back", "look i told you already", "go on then", "stop", "no not that one", "i'll open it later", "what are you doing", "in a minute", "did you see that video", "on your left", "my laptop screen is broken", "are you watching that video", "the video was so good", "keep going mate", "is your phone on the desktop", "video games are fun", "i was on youtube all night"] { assert!(!for_us(s, false), "{s}") }
         assert!(joins("Except the crazy uncle one.") && joins("actually, make it blue") && joins("and the music") && !joins("open chrome"));
         assert!(for_us("no make it red", true));
         assert!(!for_us("yeah i think we should have pasta", true));
