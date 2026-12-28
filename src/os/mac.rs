@@ -615,6 +615,16 @@ pub fn click(at: Pt, count: u8, right: bool) {
     mouse(CGEventType::MouseMoved, home, 0);
 }
 
+/// One quick press, leaving the pointer there for the next. `to` puts it back.
+pub fn tap(at: Pt) {
+    if !may_act() { return }
+    mouse(CGEventType::MouseMoved, at, 0);
+    mouse(CGEventType::LeftMouseDown, at, 1);
+    mouse(CGEventType::LeftMouseUp, at, 1);
+}
+
+pub fn to(p: Pt) { if may_act() { mouse(CGEventType::MouseMoved, p, 0) } }
+
 pub fn scroll(by: i32) {
     let Some(w) = front().filter(|_| may_act()) else { return };
     let home = cursor();

@@ -621,6 +621,14 @@ pub fn click(at: Pt, count: u8, right: bool) {
     send(&[mouse(MOUSEEVENTF_MOVE, home[0], home[1], 0)]);
 }
 
+/// One quick press, leaving the pointer there for the next. `to` puts it back.
+pub fn tap(at: Pt) {
+    super::windows_ui::unshield();
+    send(&[mouse(MOUSEEVENTF_MOVE, at[0], at[1], 0), mouse(MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_MOVE, at[0], at[1], 0), mouse(MOUSEEVENTF_LEFTUP | MOUSEEVENTF_MOVE, at[0], at[1], 0)]);
+}
+
+pub fn to(p: Pt) { send(&[mouse(MOUSEEVENTF_MOVE, p[0], p[1], 0)]) }
+
 pub fn scroll(by: i32) {
     let Some(h) = front() else { return };
     let mut r = RECT::default();

@@ -6,10 +6,11 @@ use tiny_skia::{Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, Premultipl
 pub enum Mode { Idle, Hearing, Working, Done, Ask, Problem }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Hit { Power, Settings, Yes, No, Stop, Account(usize), Connect(usize), First(usize), Smaller, Bigger, NameOnly, Mic, Quit }
+pub enum Hit { Power, Settings, Yes, No, Stop, Account(usize), Connect(usize), First(usize), More, Smaller, Bigger, NameOnly, Mic, Quit }
 
+/// `at` is its place in the list of accounts.
 #[derive(Clone, PartialEq)]
-pub struct Row { pub name: String, pub state: String, pub on: bool, pub ready: bool, pub button: &'static str }
+pub struct Row { pub at: usize, pub name: String, pub state: String, pub on: bool, pub ready: bool, pub button: &'static str }
 
 #[derive(Clone)]
 pub struct Ui {
@@ -21,6 +22,8 @@ pub struct Ui {
     pub note: String,
     pub level: f32,
     pub panel: bool,
+    /// The panel shows the AIs that could be added, in place of the ones that are set up.
+    pub more: bool,
     pub rows: Vec<Row>,
     pub size: f32,
     pub name_only: bool,
@@ -155,6 +158,9 @@ pub const PANEL: f32 = 600.0;
 const ROW: f32 = 44.0;
 
 /// `k` is how many real pixels one design pixel takes on this screen, and `room` is how many the screen is high.
+/// An answer rather than a label. It's set smaller, so it all fits.
+pub fn long(text: &str) -> bool { text.len() > 90 }
+
 pub fn paint_all(u: &Ui, k: f32, room: f32) -> Painted {
     let k = k * u.size;
     let big = 27.0;
@@ -167,15 +173,17 @@ pub fn paint_all(u: &Ui, k: f32, room: f32) -> Painted {
     };
     let ask = u.mode == Mode::Ask;
     let max = 620.0;
-    let mut lines = wrap(shown, big, true, max);
-    if lines.len() > 3 { let n = lines.len() - 3; if u.mode == Mode::Hearing { lines.drain(..n); } else { lines.truncate(3); lines[2].push('…') } }
-    let tw = lines.iter().map(|l| width(l, big, true)).fold(0.0, f32::max);
-    let note_w = if u.note.is_empty() || calm { 0.0 } else { width(&u.note, 18.0, false) + 18.0 };
+    let answer = u.mode == Mode::Done && long(shown);
+    let (big, bold, step, most) = if answer { (23.0, false, 30.0, 8) } else { (big, true, 33.0, 3) };
+    let mut lines = wrap(shown, big, bold, max);
+    if lines.len() > most { let n = lines.len() - most; if u.mode == Mode::Hearing { lines.drain(..n); } else { lines.truncate(most); lines[most - 1].push('…') } }
+    let tw = lines.iter().map(|l| width(l, big, bold)).fold(0.0, f32::max);
+    let note_w = if u.note.is_empty() || calm || answer { 0.0 } else { width(&u.note, 18.0, false) + 18.0 };
     let extra = if ask { width("Yes", 20.0, true) + width("No", 20.0, true) + 60.0 + 26.0 } else if u.mode == Mode::Working { 88.0 } else { 0.0 };
-    let bar_h = 64.0 + (lines.len() as f32 - 1.0) * 33.0;
+    let bar_h = 64.0 + (lines.len() as f32 - 1.0) * step;
     let bar_w = (66.0 + tw + note_w + extra + 58.0).max(196.0);
-    let rows = u.rows.len() as f32;
-    let panel_h = 76.0 + rows * ROW + 26.0 + 3.0 * ROW + 70.0;
+    let rows: Vec<&Row> = u.rows.iter().filter(|r| r.ready != u.more).collect();
+    let panel_h = 76.0 + rows.len() as f32 * ROW + if u.more { 56.0 } else { ROW + 26.0 + 3.0 * ROW + 70.0 };
     let w = if u.panel { bar_w.max(PANEL) } else { bar_w } + 24.0;
     let h = bar_h + 24.0 + if u.panel { panel_h + 10.0 } else { 0.0 };
     // The settings shrink to fit a small screen, so Quit is always in reach.
@@ -201,9 +209,9 @@ pub fn paint_all(u: &Ui, k: f32, room: f32) -> Painted {
     }
     p.hit(x, 10.0, 60.0, bar_h, Hit::Power);
 
-    let top = cy - (lines.len() as f32 - 1.0) * 16.5;
+    let top = cy - (lines.len() as f32 - 1.0) * step / 2.0;
     let tint = if calm { DIM } else if u.mode == Mode::Problem { FLAME } else { PAPER };
-    for (i, l) in lines.iter().enumerate() { p.text(l, x + 64.0, top + i as f32 * 33.0, big, true, tint); }
+    for (i, l) in lines.iter().enumerate() { p.text(l, x + 64.0, top + i as f32 * step, big, bold, tint); }
     let mut right = x + bar_w - 20.0;
     // Settings: two sliders.
     for (dy, dot) in [(-5.0, 6.0), (5.0, -6.0)] {
@@ -227,20 +235,27 @@ pub fn paint_all(u: &Ui, k: f32, room: f32) -> Painted {
         shade(&mut p, px, y, PANEL, panel_h, 26.0);
         p.round(px, y, PANEL, panel_h, 26.0, INK, 0.98);
         let (l, r) = (px + 28.0, px + PANEL - 28.0);
-        p.text("AI accounts", l, y + 36.0, 22.0, true, PAPER);
+        p.text(if u.more { "Add an AI" } else { "AI accounts" }, l, y + 36.0, 22.0, true, PAPER);
         let hint = "Used from the top down";
-        p.text(hint, r - width(hint, 16.0, false), y + 36.0, 16.0, false, DIM);
+        if u.more { p.button("Back", r, y + 36.0, 16.0, false, Hit::More); } else { p.text(hint, r - width(hint, 16.0, false), y + 36.0, 16.0, false, DIM); }
         y += 64.0;
-        for (i, row) in u.rows.iter().enumerate() {
+        for (i, row) in rows.iter().enumerate() {
             let c = y + ROW / 2.0;
-            p.text(&row.name, l, c, 20.0, true, if row.on && row.ready { PAPER } else { DIM });
-            p.text(&row.state, l + 132.0, c, 17.0, false, if row.state == "Ready" { PAPER } else { DIM });
-            p.switch(r, c, row.on && row.ready, Hit::Account(i));
-            let mut at = r - 62.0;
-            if !row.button.is_empty() { at -= p.button(row.button, at, c, 16.0, false, Hit::Connect(i)) + 8.0 }
-            if i > 0 && row.ready { p.button("Use first", at, c, 16.0, false, Hit::First(i)); }
+            p.text(&row.name, l, c, 20.0, true, if row.on || u.more { PAPER } else { DIM });
+            p.text(&row.state, l + 132.0, c, if u.more { 16.0 } else { 17.0 }, false, if row.state == "Ready" { PAPER } else { DIM });
+            let mut at = r;
+            if !u.more { p.switch(r, c, row.on, Hit::Account(row.at)); at -= 62.0 }
+            if !row.button.is_empty() { at -= p.button(row.button, at, c, 16.0, false, Hit::Connect(row.at)) + 8.0 }
+            if i > 0 && !u.more { p.button("Use first", at, c, 16.0, false, Hit::First(row.at)); }
             y += ROW;
         }
+        if u.more {
+            p.text("Whichever you use gets your words and a picture of your screens", l, y + 24.0, 16.0, false, DIM);
+            return Painted { pix: p.pix, hits: p.hits, on: u.on }
+        }
+        p.text("Add a free AI", l, y + ROW / 2.0, 20.0, true, PAPER);
+        p.button("Show", r, y + ROW / 2.0, 16.0, rows.is_empty(), Hit::More);
+        y += ROW;
         p.line(&[(l, y + 13.0), (r, y + 13.0)], 1.0, LIFT, 1.0);
         y += 26.0;
         p.text("Text size", l, y + ROW / 2.0, 20.0, true, PAPER);
@@ -290,16 +305,32 @@ mod tests {
     use super::*;
 
     pub fn sample(mode: Mode, text: &str, panel: bool) -> Ui {
-        let row = |n: &str, s: &str, on, ready, button| Row { name: n.into(), state: s.into(), on, ready, button };
-        Ui { on: true, loading: false, mode, text: text.into(), note: "0.3 s".into(), level: 0.7, panel, size: 1.0, name_only: false, mic: "Analogue 1 + 2 (Focusrite USB Audio)".into(),
-            rows: vec![row("Claude", "Ready", true, true, ""), row("ChatGPT", "Needs signing in", true, true, "Sign in"), row("Grok", "Not installed", true, false, "Get it"), row("Cloudflare", "Still needs the account ID", true, false, "Paste key")] }
+        let row = |at, n: &str, s: &str, ready, button| Row { at, name: n.into(), state: s.into(), on: true, ready, button };
+        let add = |at, n: &str, button| row(at, n, crate::services::about(n), false, button);
+        Ui { on: true, loading: false, mode, text: text.into(), note: "ChatGPT, 0.3 s".into(), level: 0.7, panel, more: false, size: 1.0, name_only: false, mic: "Analogue 1 + 2 (Focusrite USB Audio)".into(),
+            rows: vec![row(0, "Claude", "Ready", true, ""), row(1, "ChatGPT", "Needs signing in", true, "Sign in"), row(6, "Vercel", "Needs a card added", true, "New key"), row(5, "Cloudflare", "Still needs the account ID", false, "Paste key"), add(7, "OpenRouter", "Get a key"), add(9, "On this Mac", "Get 2.6 GB"), add(2, "Grok", "Get it"), add(3, "Kimi", "Get it"), add(4, "Qwen", "Get it"), add(8, "DeepSeek", "Get a key")] }
+    }
+
+    /// The most there can be of each: every AI set up, and none of them.
+    #[test]
+    fn the_panel_fits_a_small_screen_and_every_line_fits_beside_its_button() {
+        let all: Vec<_> = crate::brain::everyone().iter().map(|a| a.label().to_string()).collect();
+        for (more, ready) in [(false, true), (true, false)] {
+            let u = Ui { more, rows: all.iter().enumerate().map(|(at, n)| Row { at, name: n.clone(), state: if ready { "Used up for today" } else { crate::services::about(n) }.into(), on: true, ready, button: if ready { "New key" } else { "Get a key" } }).collect(), ..sample(Mode::Idle, "", true) };
+            let p = paint_all(&u, 1.0, 1e4);
+            assert!(p.pix.height() < 900, "{more}: {}", p.pix.height());
+            assert_eq!(p.hits.iter().filter(|h| h.1 == Hit::More).count(), 1);
+            for i in 0..all.len() { assert_eq!(p.hits.iter().filter(|h| h.1 == Hit::Connect(i)).count(), 1) }
+            if let Some(d) = std::env::var_os("PRESTO_SHOTS") { p.pix.save_png(std::path::Path::new(&d).join(format!("panel-{more}.png"))).unwrap() }
+        }
+        for n in &all { let s = crate::services::about(n); assert!(132.0 + width(s, 16.0, false) + 12.0 < PANEL - 56.0 - width("Get 2.6 GB", 16.0, true) - 24.0, "{s}") }
+        assert!(width("Whichever you use gets your words and a picture of your screens", 16.0, false) < PANEL - 56.0);
     }
 
     #[test]
     fn what_a_key_still_needs_fits_beside_its_button() {
-        let fits = |s: &str, button: &str| assert!(132.0 + width(s, 17.0, false) + 12.0 < PANEL - 56.0 - 62.0 - width(button, 16.0, true) - 24.0, "{s}");
-        for s in ["Still needs the account ID", "Used up for today"] { fits(s, "Paste key") }
-        fits("By Alibaba, packed by Unsloth", "Get 2.6 GB");
+        let fits = |s: &str, button: &str| assert!(132.0 + width(s, 17.0, false) + 8.0 < PANEL - 56.0 - 62.0 - width(button, 16.0, true) - 32.0 - width("Use first", 16.0, true) - 24.0, "{s}");
+        for s in ["Used up for today", "Needs a card added", "Allow free models"] { fits(s, "Paste key") }
         assert!(width("On this Mac", 20.0, true) + 12.0 < 132.0);
     }
 
@@ -315,7 +346,8 @@ mod tests {
 
     #[test]
     fn every_state_draws_and_its_buttons_are_inside() {
-        for (m, t) in [(Mode::Idle, ""), (Mode::Hearing, "close every tab except the crazy uncle one and the other one that has the really long name about trains in it please"), (Mode::Working, "Drawing"), (Mode::Done, "Opened Google Chrome"), (Mode::Ask, "Send it to Sam?"), (Mode::Problem, "Calculator isn't installed on this PC")] {
+        for (m, t) in [(Mode::Idle, ""), (Mode::Hearing, "close every tab except the crazy uncle one and the other one that has the really long name about trains in it please"), (Mode::Working, "Drawing"), (Mode::Done, "Opened Google Chrome"), (Mode::Ask, "Send it to Sam?"), (Mode::Problem, "Calculator isn't installed on this PC"),
+            (Mode::Done, "Yes, it was a good one. You were two nil down at half time and still won three two, and the winner came in the last minute. The first half was poor though, because they kept getting in behind on the left.")] {
             for panel in [false, true] {
                 let p = paint_all(&sample(m, t, panel), 1.5, 1e4);
                 assert!(paint_all(&sample(m, t, true), 1.5, 700.0).pix.height() <= 701, "{m:?}: Quit is off the bottom");

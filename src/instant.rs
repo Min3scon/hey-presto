@@ -514,6 +514,8 @@ pub fn maybe(said: &str, recent: bool) -> bool {
     let Some(first) = words.next() else { return false };
     if named || recent { return true }
     let has = |list: &str| s.split(' ').any(|w| list.contains(&format!(" {} ", w.trim_end_matches("'s"))));
+    // The words come with their punctuation, so a question shows. Whether it was asked of somebody else is for the AI to judge.
+    if said.trim_end().ends_with('?') && said.split_whitespace().count() > 2 { return true }
     said.split_whitespace().count() > 1 && (!TALK.contains(&format!(" {first} ")) || has(VERBS) || has(THINGS) || has(" this that here these those it game map move level round answer guess loud quiet dark bright big small tiny slow stuck wrong broken "))
 }
 
@@ -747,6 +749,8 @@ mod tests {
         for s in ["where is this", "play this", "what's the best move here", "take the horse", "i think it's peru so click there", "guess for me", "who's winning", "it's too loud", "i can't read this", "that's wrong go back", "next round", "which one should i pick", "my turn is over now you go"] { assert!(maybe(s, false), "{s}") }
         for s in ["yeah i think we should have pasta for dinner tonight", "yeah", "i was so tired yesterday", "hello"] { assert!(!maybe(s, false), "{s}") }
         assert!(maybe("blue", true));
+        for s in ["Was that any good?", "Do you think he deserved it?", "Is it worth it?"] { assert!(maybe(s, false), "{s}") }
+        for s in ["Yeah?", "You what?"] { assert!(!maybe(s, false), "{s}") }
     }
 
     #[test]

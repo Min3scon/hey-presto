@@ -1,10 +1,10 @@
 //! Joins it together: words come in, get sorted, and turn into actions.
 use crate::{tube::{self, Channel}, 
-    act::{Action, Doer, Next, Page, View, agreed, asked_for, enters, grave, read, said_run, said_send},
+    act::{Action, Doer, Next, Page, View, agreed, asked_for, enters, read, said_run, said_send},
     brain::{self, Account, Brain, everyone},
     ears::{self, Heard},
-    gpt, instant, local, names, os,
-    ui::{Hit, Mode, Painted, Row, Ui, paint_all},
+    gpt, instant, local, names, os, services,
+    ui::{self, Hit, Mode, Painted, Row, Ui, paint_all},
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -34,12 +34,12 @@ impl Config {
     }
     /// Brings saved accounts up to date, because companies retire models and change their terms.
     fn renew(&mut self) {
-        let old = brain::retired();
+        let old = services::retired();
         self.accounts.retain(|a| a.ready() || !old.iter().any(|o| o.label() == a.label()));
-        for a in old.into_iter().chain(everyone().into_iter().rev()) {
+        for a in old.iter().cloned().chain(everyone().into_iter().rev()) {
             match self.accounts.iter_mut().find(|x| x.label() == a.label()) {
                 Some(x) => (x.url, x.model) = (a.url, a.model),
-                None if brain::retired().contains(&a) => {}
+                None if old.contains(&a) => {}
                 // New ones go above the other web services, and below the apps somebody already has.
                 None if a.kind == "here" => self.accounts.push(a),
                 None => { let i = self.accounts.iter().rposition(|x| !matches!(x.kind.as_str(), "key" | "here")).map_or(0, |i| i + 1); self.accounts.insert(i, a) }
@@ -63,6 +63,8 @@ struct Job {
     /// The screen the plan was made from.
     view: Option<Arc<View>>,
     ended: Instant,
+    /// When they had really finished. It may have been started before that.
+    over: Arc<Mutex<Instant>>,
     settled: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     /// Something has been done, so starting again would do it twice.
@@ -85,6 +87,10 @@ pub struct App {
     hold: Mutex<Instant>,
     /// What the last check said about each account.
     known: Mutex<Vec<(String, String)>>,
+    /// The services whose key page has been opened, so what's copied next is meant to be a key.
+    paged: Mutex<Vec<String>>,
+    /// The AI that has just taken over from another one. The brain sets it, and can't be asked while it's thinking.
+    who: Arc<Mutex<Option<String>>>,
     /// The screen as it was last seen, and when.
     view: Mutex<Option<(Instant, Arc<View>)>>,
     /// The words inside pictures on that screen, read only when somebody might be pointing at them.
@@ -108,11 +114,15 @@ pub struct App {
     log: Option<Mutex<std::fs::File>>,
     /// The last request turned out not to be for Presto.
     ignored: AtomicBool,
+    /// The AI that's next can be asked again and again while somebody is talking.
+    eager: AtomicBool,
     /// Prints what happens, for testing from a terminal.
     pub talk: bool,
     /// Says what it would do without doing it, also for testing.
     dry: bool,
 }
+
+fn rest(u: &mut Ui, busy: bool) { u.note.clear(); if busy { u.mode = Mode::Working; u.text = "Thinking".into() } else { u.mode = Mode::Idle } }
 
 fn seconds(d: Duration) -> String { format!("{:.1} s", d.as_secs_f32().max(0.1)) }
 
@@ -126,10 +136,11 @@ impl App {
         os::full_speed();
         let cfg = Config::load();
         let brain = Brain::new(&os::data_dir(), cfg.accounts.clone())?;
+        let who = brain.who.clone();
         let (tx, rx) = channel();
-        let ui = Ui { on: false, loading: false, mode: Mode::Idle, text: String::new(), note: String::new(), level: 0.0, panel: false, rows: vec![], size: cfg.size, name_only: cfg.name_only, mic: cfg.mic.clone() };
+        let ui = Ui { on: false, loading: false, mode: Mode::Idle, text: String::new(), note: String::new(), level: 0.0, panel: false, more: false, rows: vec![], size: cfg.size, name_only: cfg.name_only, mic: cfg.mic.clone() };
         let long_ago = Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now);
-        let a = Arc::new(Self { cfg: Mutex::new(cfg), ui: Mutex::new(ui), brain: Mutex::new(brain), jobs: tx, now: Mutex::new(None), next: Mutex::default(), asking: Mutex::new(None), last: Mutex::new(long_ago), hold: Mutex::new(long_ago), known: Mutex::default(), view: Mutex::new(None), text: Mutex::new(None), names: Mutex::default(), mic: Mutex::new(None), turn: AtomicU64::new(0), ons: AtomicU64::new(0), looking: Mutex::new(()), went: Mutex::new(None), pages: Mutex::default(), channels: Mutex::default(), given: Mutex::default(), log: log_file(talk), ignored: AtomicBool::new(false), talk, dry: talk && std::env::var_os("PRESTO_DRY").is_some() });
+        let a = Arc::new(Self { cfg: Mutex::new(cfg), ui: Mutex::new(ui), brain: Mutex::new(brain), jobs: tx, now: Mutex::new(None), next: Mutex::default(), asking: Mutex::new(None), last: Mutex::new(long_ago), hold: Mutex::new(long_ago), known: Mutex::default(), paged: Mutex::default(), who, view: Mutex::new(None), text: Mutex::new(None), names: Mutex::default(), mic: Mutex::new(None), turn: AtomicU64::new(0), ons: AtomicU64::new(0), looking: Mutex::new(()), went: Mutex::new(None), pages: Mutex::default(), channels: Mutex::default(), given: Mutex::default(), log: log_file(talk), ignored: AtomicBool::new(false), eager: AtomicBool::new(false), talk, dry: talk && std::env::var_os("PRESTO_DRY").is_some() });
         let b = a.clone();
         thread::Builder::new().name("hands".into()).spawn(move || b.work(rx))?;
         let c = a.clone();
@@ -156,14 +167,15 @@ impl App {
             // Clear it once there's been time to read it, unless something newer is showing.
             // A question lapses too, so a "yeah" said to someone else later can't set it off.
             let (me, n) = (self.clone(), self.turn.fetch_add(1, Relaxed) + 1);
-            let hold = Duration::from_millis(if mode == Mode::Ask { 20_000 } else { 2600 + 45 * text.len() as u64 });
+            let hold = Duration::from_millis(if mode == Mode::Ask { 20_000 } else { 2600 + if ui::long(text) { 65 } else { 45 } * text.len() as u64 });
             thread::spawn(move || {
                 thread::sleep(hold);
                 if me.turn.load(Relaxed) != n { return }
                 let unanswered = me.asking.lock().unwrap().take().is_some();
                 // Whatever was waiting behind the question would come as a surprise by now.
                 if unanswered && !std::mem::take(&mut *me.next.lock().unwrap()).is_empty() { return me.say(Mode::Done, "No answer, so I left the rest", "") }
-                me.show(|u| if matches!(u.mode, Mode::Done | Mode::Problem | Mode::Ask) { u.mode = Mode::Idle })
+                let busy = me.busy();
+                me.show(|u| if matches!(u.mode, Mode::Done | Mode::Problem | Mode::Ask) { rest(u, busy) })
             });
         } else { self.turn.fetch_add(1, Relaxed); }
     }
@@ -182,19 +194,21 @@ impl App {
         thread::spawn(move || {
             let accounts = me.cfg.lock().unwrap().accounts.clone();
             let resting = me.brain.try_lock().map(|b| b.resting()).unwrap_or_default();
-            let rows = accounts.iter().map(|a| {
+            let mut rows: Vec<Row> = accounts.iter().enumerate().map(|(at, a)| {
                 let ready = a.ready();
                 let rest = resting.iter().find(|r| r.0 == a.label()).map(|r| r.1.clone());
                 let key = a.kind == "key";
                 let known = me.known.lock().unwrap().iter().find(|k| k.0 == a.label()).map(|k| k.1.clone());
-                let state = match rest.or(known) { Some(r) => sentence(&r), None if ready && !a.on => "Off".into(), None if ready => "Checking".into(), None if key => sentence(a.wants().unwrap_or("no key yet")), None => "Not installed".into() };
+                let half = a.wants().filter(|w| key && w.starts_with("still"));
+                let state = match rest.or(known) { Some(r) => sentence(&r), None if ready && !a.on => "Off".into(), None if ready => "Checking".into(), None => half.map_or(services::about(a.label()).into(), sentence) };
                 let here = a.kind == "here";
                 let gpt = a.kind == "chatgpt";
-                let state = if gpt && state == "Not installed" { "Not signed in".into() } else { state };
-                let state = if here && state == "Not installed" { "By Alibaba, packed by Unsloth".into() } else { state };
-                let button = if here { if ready { "Remove" } else { "Get 2.6 GB" } } else if key { "Paste key" } else if gpt && !ready || state == "Needs signing in" { "Sign in" } else if !ready { "Get it" } else { "" };
-                Row { name: a.label().into(), state, on: a.on, ready, button }
+                let paste = half.is_some() || me.paged.lock().unwrap().iter().any(|p| p == a.label());
+                let button = if here { if ready { "Remove" } else { "Get 2.6 GB" } } else if key { if paste { "Paste key" } else if ready { "New key" } else { "Get a key" } } else if gpt && !ready || state == "Needs signing in" { "Sign in" } else if !ready { "Get it" } else { "" };
+                Row { at, name: a.label().into(), state, on: a.on, ready, button }
             }).collect();
+            // The order only means something for the ones that are set up.
+            rows.sort_by_key(|r| !r.ready && !services::free(&r.name));
             me.show(|u| u.rows = rows);
         });
     }
@@ -234,7 +248,7 @@ impl App {
         if let Some(w) = a.wants() { return self.say(Mode::Done, &format!("{n} {w}. Copy it, then press Paste key"), "") }
         self.say(Mode::Working, &format!("Trying {n}"), "");
         match self.try_out(a) {
-            Ok(()) => self.say(Mode::Done, &format!("{n} is ready"), ""),
+            Ok(()) => { self.paged.lock().unwrap().retain(|p| p != n); self.show(|u| u.more = false); self.rows(); self.say(Mode::Done, &format!("{n} is ready"), "") }
             Err("wrong key") => self.say(Mode::Problem, &format!("{n} didn't accept that. Copy it again, then press Paste key"), ""),
             Err(e) => self.say(Mode::Problem, &format!("{n}: {e}"), ""),
         }
@@ -264,15 +278,32 @@ impl App {
     /// Signs in to ChatGPT on OpenAI's own page, and gets the program for it first if it's missing.
     fn chatgpt(self: &Arc<Self>) {
         match gpt::sign_in(&|t| self.say(Mode::Working, t, "")) {
-            Ok(plan) => { self.forget_rest(); self.say(Mode::Done, &format!("ChatGPT is ready: {plan}"), ""); self.check_accounts(false) }
+            Ok(plan) => { self.forget_rest(); self.show(|u| u.more = false); self.say(Mode::Done, &format!("ChatGPT is ready: {plan}"), ""); self.check_accounts(false) }
             Err(e) => { self.rows(); self.say(Mode::Problem, &e.to_string(), "") }
         }
+    }
+
+    /// Puts the AI somebody asked for by name at the top of the list. `names` are the ones they could mean.
+    fn prefer(self: &Arc<Self>, names: &[&str]) {
+        let all = self.cfg.lock().unwrap().accounts.clone();
+        let Some(a) = names.iter().find_map(|n| all.iter().find(|a| a.label() == *n && a.ready())) else {
+            let offered = all.iter().any(|a| a.label() == names[0]);
+            return self.say(Mode::Problem, &if offered { format!("{} isn't set up yet. Press the sliders to add it", names[0]) } else { format!("{} isn't offered, because its free terms rule this out", names[0]) }, "")
+        };
+        self.change(|c| if let Some(i) = c.accounts.iter().position(|x| x.label() == a.label()) { let mut a = c.accounts.remove(i); a.on = true; c.accounts.insert(0, a) });
+        self.say(Mode::Done, &format!("Using {} now", a.label()), "");
+    }
+
+    /// How long an answer took, with which AI gave it if that has changed. A long answer has no room beside it, so there it waits for the next one.
+    fn by(&self, text: &str, took: Duration) -> String {
+        match self.who.lock().unwrap().take_if(|_| !ui::long(text)) { Some(w) => format!("{w}, {}", seconds(took)), None => seconds(took) }
     }
 
     pub fn click(self: &Arc<Self>, h: Hit) {
         match h {
             Hit::Power => if self.ui.lock().unwrap().on { self.off() } else { self.on() },
-            Hit::Settings => { self.show(|u| u.panel = !u.panel); self.rows(); if self.ui.lock().unwrap().panel { self.check_accounts(false) } }
+            Hit::Settings => { self.show(|u| { u.panel = !u.panel; u.more = false }); self.rows(); if self.ui.lock().unwrap().panel { self.check_accounts(false) } }
+            Hit::More => self.show(|u| u.more = !u.more),
             Hit::Yes => self.answer(true),
             Hit::No => self.answer(false),
             Hit::Stop => self.stop(),
@@ -289,22 +320,26 @@ impl App {
                     if me.ui.lock().unwrap().on { me.off(); me.on() }
                 });
             }
-            Hit::Account(i) => self.change(|c| if let Some(a) = c.accounts.get_mut(i) { a.on = !a.on }),
+            // Switching it off and on also tries it again.
+            Hit::Account(i) => self.change(|c| if let Some(a) = c.accounts.get_mut(i) { a.on = !a.on; self.known.lock().unwrap().retain(|k| k.0 != a.label()) }),
             Hit::First(i) => self.change(|c| if i < c.accounts.len() { let a = c.accounts.remove(i); c.accounts.insert(0, a) }),
             Hit::Connect(i) => {
                 let Some(a) = self.cfg.lock().unwrap().accounts.get(i).cloned() else { return };
                 if a.kind == "here" { let me = self.clone(); thread::spawn(move || me.model()); return }
                 if a.kind == "chatgpt" { let me = self.clone(); thread::spawn(move || me.chatgpt()); return }
                 if a.kind == "key" {
-                    match os::clipboard().map(|k| k.trim().to_string()).filter(|k| a.fits(k)) {
+                    // What's on the clipboard is only looked at once the button says so.
+                    let paste = a.wants().is_some_and(|w| w.starts_with("still")) || self.paged.lock().unwrap().iter().any(|p| p == a.label());
+                    match paste.then(os::clipboard).flatten().map(|k| k.trim().to_string()).filter(|k| a.fits(k)) {
                         // Trying it goes over the web, so not on the drawing thread.
                         Some(k) => { let me = self.clone(); thread::spawn(move || me.new_key(&a, &k)); return }
                         None => {
-                            let _ = os::open_url(key_page(a.label()));
+                            if let Some(p) = services::key_page(a.label()) { let _ = os::open_url(p); }
+                            if !paste { self.paged.lock().unwrap().push(a.label().into()) }
                             let how = match a.wants() {
                                 Some(w) if w.starts_with("still") => format!("{} {w}. Copy it, then press Paste key", a.label()),
                                 _ if a.label() == "Cloudflare" => "There, press Use REST API, make a token and copy it. Then press Paste key".into(),
-                                _ => "Copy your key, then press Paste key again".into(),
+                                _ => "Make a key there and copy it. Then press Paste key".into(),
                             };
                             self.say(Mode::Problem, &how, "");
                         }
@@ -554,19 +589,23 @@ impl App {
     }
 
     pub fn off(self: &Arc<Self>) {
+        *self.mic.lock().unwrap() = None; // the listening thread ends when this goes, so nothing new can begin after the stop
         self.stop();
         crate::marks::clear();
-        *self.mic.lock().unwrap() = None; // the listening thread ends when this goes
         let me = self.clone();
         thread::spawn(move || { let b = me.brain.lock().unwrap(); b.wait_until_warm(); if me.mic.lock().unwrap().is_none() { b.cool_down() } });
         self.show(|u| { u.on = false; u.loading = false; u.mode = Mode::Idle });
     }
 
     pub fn quick(&self, t: &str) -> bool {
-        instant::stop(t) || (!self.unnamed(t) && self.plan(t).1.is_empty()) || (instant::yes_no(t).is_some() && self.asking.lock().unwrap().is_some())
+        instant::stop(t) || (!self.unnamed(t) && (services::asked(t).is_some() || self.plan(t).1.is_empty())) || (instant::yes_no(t).is_some() && self.asking.lock().unwrap().is_some())
     }
 
-    fn recent(&self) -> bool { self.now.lock().unwrap().as_ref().is_some_and(|j| j.settled.load(Relaxed) && (j.acted.load(Relaxed) || j.yes || instant::for_us(&j.text, false))) || self.last.lock().unwrap().elapsed() < Duration::from_secs(12) }
+    /// Just after something was done or while an answer is showing, what's said next is probably for Presto too.
+    fn recent(&self) -> bool {
+        let answering = { let u = self.ui.lock().unwrap(); u.mode == Mode::Done && ui::long(&u.text) };
+        answering || self.now.lock().unwrap().as_ref().is_some_and(|j| j.settled.load(Relaxed) && (j.acted.load(Relaxed) || j.yes || instant::for_us(&j.text, false))) || self.last.lock().unwrap().elapsed() < Duration::from_secs(12)
+    }
 
     /// The user wants to be called by name first, and wasn't.
     fn unnamed(&self, t: &str) -> bool { self.cfg.lock().unwrap().name_only && !instant::clean(t).0 }
@@ -589,15 +628,21 @@ impl App {
                 // Only words that carry on from the request are worth waiting for, not any noise.
                 *self.hold.lock().unwrap() = Instant::now() + Duration::from_millis(if instant::joins(&t) { 1500 } else { 0 });
                 if self.unnamed(&t) { return }
-                if let Ok(b) = self.brain.try_lock() { b.warm_up() }
+                if let Ok(b) = self.brain.try_lock() { b.warm_up(); self.eager.store(b.eager(), Relaxed) }
                 if instant::for_us(&t, self.recent()) && self.now.lock().unwrap().is_none() && let (Ok(b), Some(v)) = (self.brain.try_lock(), self.seen()) { b.early(|| v.1.describe(true, "")) }
                 self.read(&t);
                 if let Some(w) = instant::newest(&t).filter(|w| w.contains(' ') && instant::for_us(&t, false)) { self.fetch(&w) }
                 // Always show what was heard, so it's never a mystery whether it's listening.
-                self.show(|u| if !matches!(u.mode, Mode::Working | Mode::Ask) { u.mode = Mode::Hearing; u.text = sentence(&instant::clean(&t).1); u.note.clear() })
+                self.show(|u| if !matches!(u.mode, Mode::Working | Mode::Ask) { u.mode = Mode::Hearing; u.text = sentence(&instant::clean(&t).1); u.note.clear() });
+                // Start on the first words that sound like a request, so the screen is already with the AI when they stop. Putting it right afterwards costs a hundredth of a second.
+                if self.eager.load(Relaxed) && self.asking.lock().unwrap().is_none() && t.split_whitespace().count() > 2 && instant::for_us(&t, self.recent()) && self.now.lock().unwrap().is_none() && services::asked(&t).is_none() && self.plan(&t).0.is_empty() { self.begin(&t, Instant::now(), false) }
             }
-            Heard::Pause(t, ended) => if !self.unnamed(&t) && self.plan(&t).0.is_empty() && instant::for_us(&t, self.recent()) && self.now.lock().unwrap().is_none() { self.begin(&t, ended, false) },
-            Heard::Final(t, ended) => if t.is_empty() { self.quiet() } else { self.said(&t, ended) },
+            Heard::Pause(t, ended) => if !self.unnamed(&t) && services::asked(&t).is_none() && self.plan(&t).0.is_empty() && instant::for_us(&t, self.recent()) && self.now.lock().unwrap().as_ref().is_none_or(|j| self.eager.load(Relaxed) && !j.settled.load(Relaxed) && !alike(&j.text, &t)) { self.begin(&t, ended, false) },
+            Heard::Final(t, ended) => if t.is_empty() {
+                // It was only noise after all.
+                if let Some(j) = self.now.lock().unwrap().as_ref().filter(|j| !j.settled.load(Relaxed)) { j.stop.store(true, Relaxed) }
+                self.quiet()
+            } else { self.said(&t, ended) },
         }
     }
 
@@ -614,11 +659,13 @@ impl App {
         // Worked out before `now` is locked, because working it out looks at `now` too.
         let quick = self.plan(t).1.is_empty();
         // Already working on exactly this from the pause a moment ago: let it act.
-        if let Some(j) = self.now.lock().unwrap().as_ref().filter(|j| j.text == t && !j.settled.load(Relaxed) && !quick) { j.settled.store(true, Relaxed); return }
+        let same = self.now.lock().unwrap().clone().filter(|j| alike(&j.text, t) && !j.settled.load(Relaxed) && !j.stop.load(Relaxed) && !quick);
+        if let Some(j) = same { *j.over.lock().unwrap() = ended; j.settled.store(true, Relaxed); return self.stage(&j, "Thinking") }
         if let Some(j) = self.now.lock().unwrap().as_ref().filter(|j| !j.settled.load(Relaxed)) { j.stop.store(true, Relaxed) }
         if instant::stop(t) { return self.stop() }
         if self.asking.lock().unwrap().is_some() { if let Some(y) = instant::yes_no(t) { return self.answer(y) } }
         if self.unnamed(t) { return self.quiet() }
+        if let Some(names) = services::asked(t) { return self.prefer(names) }
         // Sound can change while something else is being done, without getting in its way.
         if let Some(p) = instant::parse(t).filter(|p| p.iter().all(|a| matches!(a, Action::Volume { .. })) && self.now.lock().unwrap().is_some()) {
             for a in p { if let Action::Volume { to, by } = a { let _ = os::volume(to, by); } }
@@ -628,19 +675,32 @@ impl App {
         self.quiet()
     }
 
-    fn quiet(&self) { self.show(|u| if u.mode == Mode::Hearing { u.mode = Mode::Idle }) }
+    /// "Listening" is only for when that's all it's doing.
+    fn quiet(&self) { let busy = self.busy(); self.show(|u| if u.mode == Mode::Hearing { rest(u, busy) }) }
+
+    /// Is it working on something that was asked for?
+    fn busy(&self) -> bool { self.now.lock().unwrap().as_ref().is_some_and(|j| j.settled.load(Relaxed) && !j.stop.load(Relaxed)) }
+
+    /// What it's doing about these words, once they're all said. Until then the bar shows the words themselves.
+    fn stage(self: &Arc<Self>, j: &Job, doing: &str) {
+        if j.settled.load(Relaxed) && !j.stop.load(Relaxed) && self.ui.lock().unwrap().mode != Mode::Done { self.say(Mode::Working, doing, &if j.yes { String::new() } else { sentence(&instant::clean(&j.text).1) }) }
+    }
 
     fn begin(self: &Arc<Self>, text: &str, ended: Instant, settled: bool) {
         let (plan, rest, view) = self.plan(text);
         if settled && let Some((app, page)) = instant::place(&plan) { *self.went.lock().unwrap() = Some((Instant::now(), app, page)) }
-        self.queue(Job { text: text.into(), plan, rest, view, ended, settled: Arc::new(AtomicBool::new(settled)), stop: Arc::default(), acted: Arc::default(), yes: false });
+        self.queue(Job { text: text.into(), plan, rest, view, ended, over: Arc::new(Mutex::new(ended)), settled: Arc::new(AtomicBool::new(settled)), stop: Arc::default(), acted: Arc::default(), yes: false });
     }
 
     fn queue(self: &Arc<Self>, j: Job) {
         *self.asking.lock().unwrap() = None; // moving on is not a yes
         let mut now = self.now.lock().unwrap();
         // Busy, so this waits its turn. An AI job reads it at its next step, so it can also be a change of mind.
-        if now.as_ref().is_some_and(|n| n.settled.load(Relaxed) && !n.stop.load(Relaxed)) { return self.next.lock().unwrap().push_back(j) }
+        if now.as_ref().is_some_and(|n| n.settled.load(Relaxed) && !n.stop.load(Relaxed)) {
+            // Half a request can't wait in line, and the whole of it is on its way.
+            if !j.settled.load(Relaxed) { return }
+            return self.next.lock().unwrap().push_back(j)
+        }
         if let Some(old) = now.replace(j.clone()) { old.stop.store(true, Relaxed) }
         let _ = self.jobs.send(j);
     }
@@ -660,7 +720,7 @@ impl App {
             thread::spawn(move || me.go_on(None)); // it may have to wait for a page
             return
         }
-        self.queue(Job { text: format!("Yes to \"{q}\". Carry on."), plan: vec![], rest: "yes".into(), view: None, ended: Instant::now(), settled: Arc::new(AtomicBool::new(true)), stop: Arc::default(), acted: Arc::default(), yes: true });
+        self.queue(Job { text: format!("Yes to \"{q}\". Carry on."), plan: vec![], rest: "yes".into(), view: None, ended: Instant::now(), over: Arc::new(Mutex::new(Instant::now())), settled: Arc::new(AtomicBool::new(true)), stop: Arc::default(), acted: Arc::default(), yes: true });
     }
 
     // ---------- doing ----------
@@ -676,7 +736,9 @@ impl App {
                 done.store(true, Relaxed);
             });
             self.go_on(Some(&j));
-            if !self.ignored.swap(false, Relaxed) { *self.last.lock().unwrap() = Instant::now() }
+            let busy = self.busy();
+            self.show(|u| if u.mode == Mode::Working && !busy { rest(u, false) });
+            if !self.ignored.swap(false, Relaxed) && j.settled.load(Relaxed) { *self.last.lock().unwrap() = Instant::now() }
         }
     }
 
@@ -703,9 +765,11 @@ impl App {
     /// The steps that need no AI. False if one went wrong.
     fn do_plan(self: &Arc<Self>, j: &Job) -> bool {
         if j.plan.is_empty() { return true }
+        while !j.settled.load(Relaxed) && !j.stop.load(Relaxed) { thread::sleep(Duration::from_millis(5)) }
+        if j.stop.load(Relaxed) { return false }
         j.acted.store(true, Relaxed);
         let v = j.view.clone().unwrap_or_else(|| Arc::new(View::blank()));
-        let mut d = Doer { view: &v, stop: &j.stop, point: &os::point, allowed: true, run: true, canvas: None, pen: String::new(), tools: None, playing: String::new(), home: None, loading: false };
+        let mut d = Doer { view: &v, stop: &j.stop, point: &os::point, tell: &|t| self.say(Mode::Working, t, ""), allowed: true, asked: "", run: true, canvas: None, pen: String::new(), tools: None, playing: String::new(), home: None, loading: false };
         let mut end = String::new();
         let page = |a: &Action| matches!(a, Action::Url { .. } | Action::Play { .. });
         for (i, a) in j.plan.iter().enumerate() {
@@ -733,6 +797,8 @@ impl App {
         let page = matches!(j.plan.last(), Some(Action::Url { .. } | Action::Play { .. }));
         // The AI can often say what to do on a page before it has loaded, so don't wait for it.
         let opening = page || matches!(j.plan.last(), Some(Action::Open { .. }));
+        *crate::grid::BOARD.lock().unwrap() = None;
+        if fresh.is_none() { self.stage(j, "Reading the screen") }
         let mut view = fresh.unwrap_or_else(|| Arc::new(if j.plan.is_empty() || self.dry { View::now() } else if opening { View::front() } else { settle(&j.stop, page) }));
         // Seeing the screen costs time, so leave it out of the few requests that can't be about it.
         let mut plain = j.plan.is_empty() && !j.yes && instant::general(&j.text);
@@ -744,12 +810,19 @@ impl App {
         let before = if instant::earlier(&wish) { let p = self.pages.lock().unwrap(); if p.is_empty() { String::new() } else { format!("PAGES OPEN EARLIER, newest first. Go back to one with url:\n{}\n", p.iter().rev().take(10).map(|p| format!("\"{}\" {}", p.title, p.url)).collect::<Vec<_>>().join("\n")) } } else { String::new() };
         let before = before + &given.map(|l| choose(&l)).unwrap_or_default();
         let mut ask = format!("{}\n{before}USER SAID: {wish}{already}", view.describe(picture, if sees { &wish } else { "" }));
+        let mut short = Some(format!("(They hadn't finished talking. The picture is the same as before.)\n{ask}"));
+        // Whether the next round is about a game that's under way.
+        let mut game = false;
         let sure = j.yes || !j.plan.is_empty() || instant::for_us(&j.text, false);
         // Only words plainly said to Presto can give permission for something that can't be undone.
         // The words of a yes repeat the question, so they'd allow it again and again.
         let mut own = if sure && !j.yes { wish.clone() } else { String::new() };
-        // A yes is for the one step that was asked about.
+        // One yes covers the rest of the job, apart from anything serious that wasn't in the question.
         let mut yes = j.yes;
+        // A command is serious, so a yes is for that one only.
+        let mut run = yes && j.text.contains("Run that command");
+        // How often the AI has asked again after a yes, and whether the question was its own rather than Presto's.
+        let (mut again, mut its) = (0, false);
         let mut began = j.ended;
         let (mut problems, mut first, mut did, mut opened) = (0, None::<Duration>, 0, page);
         // The last things done, so a long job can carry on even if the AI starts a new conversation.
@@ -772,21 +845,25 @@ impl App {
         for round in 0.. {
             if j.stop.load(Relaxed) { return }
             let t = Instant::now();
-            let shots = if picture { view.pictures() } else { vec![] };
+            let shots = if picture { view.pictures() } else { &[] };
             self.note(|| format!("{:>6} ms  asking, {} pictures in {} ms, {} characters", j.ended.elapsed().as_millis(), shots.len(), t.elapsed().as_millis(), ask.len()));
-            if round > 0 && self.ui.lock().unwrap().mode != Mode::Done { self.say(Mode::Working, "Working out the next step", &last) }
+            if round == 0 { self.stage(j, "Thinking") } else if self.ui.lock().unwrap().mode != Mode::Done { self.say(Mode::Working, if game { "Thinking about the next move" } else { "Thinking about the next step" }, &last) }
             let (mut buf, mut end, mut failed) = (String::new(), None::<Next>, None::<String>);
             let r = {
                 let mut brain = self.brain.lock().unwrap();
-                let mut d = Doer { view: &view, stop: &j.stop, point: &os::point, allowed: yes, run: yes || said_run(&own), canvas: None, pen: String::new(), tools: None, playing: String::new(), home: home.take(), loading: opened };
+                brain.long = game;
+                brain.view = short.take().filter(|_| !j.yes).map(|s| (view.clone(), s));
+                let mut d = Doer { view: &view, stop: &j.stop, point: &os::point, tell: &|t| self.say(Mode::Working, t, ""), allowed: yes, asked: if yes { &j.text } else { "" }, run: run || said_run(&own), canvas: None, pen: String::new(), tools: None, playing: String::new(), home: home.take(), loading: opened };
                 let mut line = |l: &str| {
                     if end.is_some() || failed.is_some() || j.stop.load(Relaxed) { return }
                     let Some(a) = read(l) else { if !l.trim().is_empty() { self.note(|| format!("not an action: {}", l.trim())) } return };
                     let more = || did == 0 && *self.hold.lock().unwrap() > Instant::now() && j.ended.elapsed() < Duration::from_secs(5);
                     while (!j.settled.load(Relaxed) || more()) && !j.stop.load(Relaxed) { thread::sleep(Duration::from_millis(5)) }
                     if j.stop.load(Relaxed) { return }
+                    if round == 0 && did == 0 { began = *j.over.lock().unwrap() }
                     self.note(|| format!("{:>6} ms  {}", j.ended.elapsed().as_millis(), l.trim()));
-                    let name = match &a { Action::Click { id: Some(i), .. } | Action::Close { id: Some(i), .. } => view.screen.elements.iter().find(|e| e.id == *i).map(|e| e.name.clone()), Action::Click { name, .. } => name.clone(), _ => None };
+                    let name = match &a { Action::Click { id: Some(i), .. } | Action::Close { id: Some(i), .. } => view.screen.elements.iter().find(|e| e.id == *i).map(|e| e.name.clone()), Action::Click { x: Some(x), y: Some(y), .. } => view.risk(*x, *y), Action::Click { name, .. } => name.clone(), _ => None };
+                    its = matches!(a, Action::Ask { .. });
                     if !matches!(a, Action::Look | Action::Done { .. } | Action::Ignore | Action::Ask { .. } | Action::Wait { .. }) {
                         first.get_or_insert_with(|| began.elapsed());
                         did += 1;
@@ -799,25 +876,29 @@ impl App {
                         last = label(&a, name.as_deref(), true);
                     }
                     d.allowed = yes && name.as_deref().is_none_or(|n| agreed(&j.text, n)) || match name.as_deref() { Some(n) => asked_for(&own, n), None => matches!(a, Action::Type { .. } | Action::Key { .. }) && said_send(&own) };
-                    if name.as_deref().is_some_and(grave) || matches!(a, Action::Type { enter: true, .. } | Action::Click { x: Some(_), .. }) || matches!(&a, Action::Key { keys } if enters(keys)) { yes = false }
+                    let enter = matches!(&a, Action::Type { enter, text, .. } if *enter || text.contains('\n')) || matches!(&a, Action::Key { keys } if enters(keys));
                     match if self.dry && !matches!(a, Action::Done { .. } | Action::Ask { .. } | Action::Ignore | Action::Look) { Ok(Next::Go) } else { d.run(&a) } {
                         Ok(Next::Go) => {}
                         // Say it's finished now; the AI's own sign-off can take another second.
-                        Ok(Next::Done(s)) => { self.say(Mode::Done, if s.is_empty() { "Done" } else { &s }, &seconds(first.filter(|_| did == 1).unwrap_or(began.elapsed()))); end = Some(Next::Done(s)) }
+                        Ok(Next::Done(s)) => { self.say(Mode::Done, if s.is_empty() { "Done" } else { &s }, &self.by(&s, first.filter(|_| did == 1).unwrap_or(began.elapsed()))); end = Some(Next::Done(s)) }
                         Ok(n) => end = Some(n),
                         Err(e) => failed = Some(e.to_string()),
                     }
+                    if enter && end.is_none() { run = false; d.run = said_run(&own) }
                 };
-                if round == 0 && sure { self.show(|u| { u.mode = Mode::Working; u.text = sentence(&wish); u.note.clear() }) }
-                let r = brain.ask(&ask, &shots, std::mem::take(&mut plain), &j.stop, &mut |t| {
+                let r = brain.ask(&ask, shots, std::mem::take(&mut plain), &j.stop, &mut |t| {
                     buf.push_str(t);
                     while let Some(i) = buf.find('\n') { let l: String = buf.drain(..=i).collect(); line(&l) }
                     // Act the moment an action is complete rather than waiting for the next line to begin.
                     if buf.trim_end().ends_with('}') && read(&buf).is_some() { line(&std::mem::take(&mut buf)) }
+                    // An answer shows as it's written, not once it's finished.
+                    if let Some(s) = saying(&buf).filter(|_| j.settled.load(Relaxed) && !j.acted.load(Relaxed) && !j.stop.load(Relaxed)) { self.show(|u| { u.mode = Mode::Done; u.text = s; u.note.clear() }) }
                 });
                 line(&buf);
                 r
             };
+            // Nothing is shown or decided until they've finished talking.
+            while !j.settled.load(Relaxed) && !j.stop.load(Relaxed) { thread::sleep(Duration::from_millis(5)) }
             if j.stop.load(Relaxed) { return }
             if let Err(e) = r { return self.say(Mode::Problem, &e.to_string(), "") }
             // Anything said meanwhile goes in with the next step: another job, or a change of mind.
@@ -828,7 +909,9 @@ impl App {
                 let over = matches!(end, Some(Next::Done(_) | Next::Ignore));
                 view = Arc::new(settle(&j.stop, opened));
                 (opened, picture, still) = (false, true, 0);
-                if over { own.clear(); yes = false; did = 0; first = None; began = extra[0].ended }
+                // A yes was for the job it was said about.
+                (yes, run) = (false, false);
+                if over { own.clear(); did = 0; first = None; began = extra[0].ended }
                 for n in extra.iter().filter(|n| instant::for_us(&n.text, false)) { own += " "; own += &instant::clean(&n.text).1 }
                 let new = new.join(", then ");
                 wish = if over { new.clone() } else { format!("{wish}, then: {new}") };
@@ -864,10 +947,23 @@ impl App {
                     picture = false;
                     ask = format!("{}{}USER SAID: {wish}", so_far(&log), choose(&l));
                 }
+                Some(Next::Ask(q)) if yes && its && again < 3 && !crate::act::serious(&q) => {
+                    again += 1;
+                    picture = false;
+                    ask = format!("They've already said yes, and that covers this too. Carry on without asking.\n{}USER SAID: {wish}", so_far(&log));
+                }
+                Some(Next::Told(t)) => {
+                    (still, problems) = (0, 0);
+                    // An AI that can't remember the board needs to see it again.
+                    game = sees;
+                    if !sees { view = Arc::new(View::now()) }
+                    picture = !sees;
+                    ask = if sees { format!("{t}\nUSER SAID: {wish}") } else { format!("The screen now:\n{}\n{t}\nUSER SAID: {wish}", view.describe(true, "")) };
+                }
                 Some(Next::Ask(q)) => { *self.asking.lock().unwrap() = Some(q.clone()); return self.say(Mode::Ask, &q, "") }
                 Some(Next::Ignore) => { self.ignored.store(!j.acted.load(Relaxed), Relaxed); return self.show(|u| u.mode = Mode::Idle) }
                 Some(Next::Done(_)) => return,
-                _ => return self.say(Mode::Done, "Done", &seconds(began.elapsed())),
+                _ => return self.say(Mode::Done, "Done", &self.by("", began.elapsed())),
             }
         }
     }
@@ -954,6 +1050,7 @@ fn label(a: &Action, name: Option<&str>, past: bool) -> String {
         Action::Key { keys } => match keys.as_str() { "playpause" => "Play / pause".into(), "mute" => "Mute".into(), "nexttrack" => "Next".into(), "previoustrack" => "Previous".into(), k => sentence(&k.replace('+', " + ")) },
         Action::Draw { .. } => p("Drawing", "Drew it"),
         Action::Drag { .. } => p("Dragging", "Dragged it"),
+        Action::Grid { go, .. } => if go.is_empty() { p("Getting the next reply ready", "Got a reply ready") } else { p("Playing it", "Played it") },
         Action::Mark { .. } => p("Drawing on your screen", "Drew it"),
         Action::Unmark => p("Clearing the drawings", "Cleared"),
         Action::Scroll { .. } => p("Scrolling", "Scrolled"),
@@ -978,8 +1075,16 @@ fn log_file(talk: bool) -> Option<Mutex<std::fs::File>> {
     std::fs::OpenOptions::new().append(true).open(std::env::current_exe().ok()?.with_file_name("log.txt")).ok().map(Mutex::new)
 }
 
-fn key_page(name: &str) -> &'static str {
-    match name { "Cloudflare" => "https://dash.cloudflare.com/?to=/:account/ai/workers-ai", "Groq" => "https://console.groq.com/keys", "Gemini" => "https://aistudio.google.com/apikey", "OpenRouter" => "https://openrouter.ai/settings/keys", _ => "https://platform.deepseek.com/api_keys" }
+/// The same words, whatever the capitals and full stops. The first try at hearing something has fewer of them.
+fn alike(a: &str, b: &str) -> bool { let w = |s: &str| instant::clean(s).1; w(a) == w(b) }
+
+/// The words so far of an answer that's still being written, up to the last whole one.
+fn saying(line: &str) -> Option<String> {
+    let (head, s) = line.split_once("\"say\"")?;
+    if !head.contains("\"done\"") { return None }
+    let s = s.trim_start_matches([':', ' ']).strip_prefix('"')?;
+    let s = &s[..s.rfind(' ')?];
+    Some(s.replace("\\n", " ").replace("\\\"", "\"").trim_end_matches('\\').into())
 }
 
 fn get_page(kind: &str) -> &'static str {
@@ -989,6 +1094,29 @@ fn get_page(kind: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_same_words_heard_twice_are_one_request() {
+        assert!(alike("solve this puzzle", "Solve this puzzle.") && alike("Hey Presto, open that", "open that"));
+        assert!(!alike("close the tab", "Close the tab next to it.") && !alike("play the one", "don't play the one"));
+    }
+
+    #[test]
+    fn it_only_says_listening_when_nothing_is_going_on() {
+        let mut u = Ui { on: true, loading: false, mode: Mode::Hearing, text: String::new(), note: "x".into(), level: 0.0, panel: false, rows: vec![], size: 1.0, name_only: false, mic: String::new(), more: false };
+        rest(&mut u, true);
+        assert!(u.mode == Mode::Working && u.text == "Thinking");
+        rest(&mut u, false);
+        assert!(u.mode == Mode::Idle);
+    }
+
+    #[test]
+    fn an_answer_shows_while_it_is_written() {
+        assert_eq!(saying(r#"{"do":"done","say":"It was \"clo"#).as_deref(), Some("It was"));
+        assert_eq!(saying(r#"{"do":"done","say":"It was \"close\" at the"#).as_deref(), Some("It was \"close\" at"));
+        assert_eq!(saying(r#"{"do": "done", "say": "Not bad at"#).as_deref(), Some("Not bad"));
+        for s in [r#"{"do":"done","say":"Yes"#, r#"{"do":"open","app":"Paint an"#, ""] { assert_eq!(saying(s), None, "{s}") }
+    }
 
     #[test]
     fn saved_accounts_are_brought_up_to_date() {
@@ -1001,9 +1129,9 @@ mod tests {
         if local::offered() { assert_eq!(c.accounts.pop().unwrap().kind, "here") }
         let names: Vec<_> = c.accounts.iter().map(Account::label).collect();
         assert_eq!(names[..3], ["OpenRouter", "Claude", "ChatGPT"]);
-        assert_eq!(names[names.len() - 4..], ["Cloudflare", "Groq", "DeepSeek", "Mine"]);
+        assert_eq!(names[names.len() - 5..], ["Cloudflare", "Vercel", "Groq", "DeepSeek", "Mine"]);
         assert!(c.accounts.iter().all(|a| a.model != "old") && c.accounts.contains(&mine));
         let free: Vec<_> = everyone().into_iter().filter(|a| a.kind == "key").map(|a| a.name).collect();
-        assert_eq!(free, ["Cloudflare", "OpenRouter", "DeepSeek"]);
+        assert_eq!(free, ["Cloudflare", "Vercel", "OpenRouter", "DeepSeek"]);
     }
 }

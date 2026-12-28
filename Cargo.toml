@@ -5,6 +5,10 @@ edition = "2024"
 license = "MIT"
 description = "Talk to your computer. It does it."
 
+[features]
+# A hidden browser page in place of the desktop, for timing whole jobs.
+page = []
+
 [dependencies]
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }

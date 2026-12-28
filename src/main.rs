@@ -4,12 +4,14 @@ mod app;
 mod brain;
 mod ears;
 mod gpt;
+mod grid;
 mod instant;
 mod local;
 mod marks;
 mod names;
 mod os;
 mod pack;
+mod services;
 mod tube;
 mod ui;
 
@@ -20,6 +22,7 @@ fn main() -> anyhow::Result<()> {
         // Testing from a terminal: say it, play a recording of it, or show what Presto sees.
         Some("do") => {
             let p = app::App::new(true)?;
+            if cfg!(feature = "page") { p.warm(); for t in &a[1..] { match t.parse() { Ok(s) => std::thread::sleep(std::time::Duration::from_secs(s)), _ => p.run_once(t) } } return Ok(()) }
             // Each one is a request. A number waits that many seconds.
             show(&p, move |p| for t in &a[1..] { match t.parse() { Ok(s) => std::thread::sleep(std::time::Duration::from_secs(s)), _ => p.run_once(t) } })?;
         }
