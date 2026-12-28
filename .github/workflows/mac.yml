@@ -63,6 +63,7 @@ jobs:
           app="dist/Hey Presto.app/Contents"
           du -sh "$app" dist/Hey-Presto-Mac.zip
           mkdir -p shots; sips -s format png "$app/Resources/icon.icns" --out shots/icon.png
+          for f in "$app/MacOS/"* "$app/Frameworks/"*; do echo "$f"; vtool -show-build "$f" | grep -E "architecture|minos|version"; done
           lipo -info "$app/MacOS/Hey Presto" "$app"/Frameworks/*
           otool -L "$app/MacOS/Hey Presto" "$app"/Frameworks/libsherpa* | grep -v "/System\|/usr/lib"
           otool -l "$app/MacOS/Hey Presto" | grep -A2 LC_RPATH

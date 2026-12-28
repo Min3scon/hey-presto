@@ -32,6 +32,7 @@ install_name_tool -add_rpath @loader_path "$in/Frameworks/$engine"
 model=sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06
 [ -d "target/$model" ] || curl -fsSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$model.tar.bz2" | tar xj -C target
 cp "target/$model"/{encoder.onnx,decoder.onnx,joiner.onnx,tokens.txt} "$in/Resources/speech/"
+cp LICENSE CREDITS.md "$in/Resources/"
 
 mkdir -p target/icon.iconset
 for s in 16 32 128 256 512; do
