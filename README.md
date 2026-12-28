@@ -18,13 +18,24 @@ Say "open Chrome", "put on the newest video from MKBHD", "close every tab except
 
 Opening apps and websites, playing YouTube videos, volume, scrolling and tabs all work with no account. Anything that needs thinking uses an AI. Press the sliders on the bar to see which ones you have.
 
-| AI | What you need |
+**Free**
+
+| AI | How | Good to know |
+|---|---|---|
+| Groq | Free account, then paste a key | The free model can't see pictures, so it relies on the names of buttons |
+| Gemini | Free Google account, then paste a key | Can see pictures |
+| OpenRouter | Free account, then paste a key | About 50 requests a day |
+
+Press **Paste key** and Hey Presto opens the right page. Copy your key there, then press it again.
+
+**With a paid plan**
+
+| AI | How |
 |---|---|
-| Claude | [Claude Code](https://code.claude.com/docs/en/setup), signed in. Needs a paid plan |
-| ChatGPT | [Codex](https://developers.openai.com/codex/cli), signed in |
-| Grok | [Grok's command-line app](https://x.ai/cli), signed in |
+| Claude | [Claude Code](https://code.claude.com/docs/en/setup), signed in. Pro or Max |
+| ChatGPT | [Codex](https://developers.openai.com/codex/cli), signed in. OpenAI lists the version this uses from Plus up |
+| Grok | [Grok Build](https://x.ai/cli), signed in. SuperGrok or X Premium+ |
 | Kimi, Qwen | Their own command-line apps, signed in |
-| Groq, Gemini, OpenRouter | A key from their website. They have free allowances, with limits |
 | DeepSeek | A key with credit on it |
 
 Connect more than one and Hey Presto uses them from the top down. When one reaches its limit it moves to the next by itself, and comes back later.
