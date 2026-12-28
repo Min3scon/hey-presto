@@ -48,7 +48,7 @@ impl Recogniser {
             c.model_config.bpe_vocab = Some(bpe.to_string_lossy().into_owned());
         }
         let r = Self(OfflineRecognizer::create(&c).ok_or_else(|| anyhow!("The speech files in {} are missing or damaged", dir.display()))?, can);
-        r.words(16000, &vec![0.0; 16000], 1.0, &["Presto".into()]); // the first go is the slow one, so spend it now
+        crate::os::keep(|| r.words(16000, &vec![0.0; 16000], 1.0, &["Presto".into()])); // the first go is the slow one, so spend it now
         Ok(r)
     }
 
