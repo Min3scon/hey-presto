@@ -59,6 +59,7 @@ impl Account {
             (false, false) => None,
             (true, false) => Some("still needs the account ID"),
             (false, true) if !id.is_empty() => Some("still needs the token"),
+            _ if matches!(self.name.as_str(), "Cloudflare" | "OpenRouter") => Some("free, needs a key"),
             _ => Some("no key yet"),
         }
     }
