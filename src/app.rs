@@ -743,6 +743,7 @@ impl App {
             }
             if let Some(e) = failed {
                 problems += 1;
+                self.note(|| format!("{:>6} ms  that failed: {e}", j.ended.elapsed().as_millis()));
                 if problems > 3 { return self.say(Mode::Problem, &e, "") }
                 view = Arc::new(View::now());
                 picture = true;

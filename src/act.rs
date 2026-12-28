@@ -311,6 +311,12 @@ fn fit(want: &str, name: &str) -> Option<usize> {
     format!(" {n} ").contains(&format!(" {w} ")).then(|| n.len() + if n.starts_with(&w) { 0 } else { 100 })
 }
 
+/// The same control after its page was drawn again: the same kind and name, nearest to where it was.
+fn same(e: &Element, all: Vec<Element>) -> Option<Element> {
+    let (a, b) = (middle(e.rect), |n: &Element| middle(n.rect));
+    all.into_iter().filter(|n| n.kind == e.kind && n.name == e.name && !n.name.trim().is_empty()).min_by_key(|n| (b(n)[0] - a[0]).abs() + (b(n)[1] - a[1]).abs())
+}
+
 fn named(want: &str, all: Vec<Element>) -> Option<Element> {
     all.into_iter().filter_map(|e| Some((fit(want, &e.name)?, e))).min_by_key(|x| x.0).map(|x| x.1)
 }
@@ -435,8 +441,15 @@ impl Doer<'_> {
     fn press(&self, e: &Element, count: u8, right: bool) -> Result<()> {
         (self.point)(middle(e.rect));
         if !right && count < 2 && !matches!(e.kind, "edit" | "document") && os::press(&e.handle) { return Ok(()) }
-        // It may have moved or gone since it was seen.
-        let r = os::place_of(&e.handle).ok_or_else(|| anyhow!("\"{}\" is no longer there", e.name))?;
+        // It may have moved since it was seen, or the page may have drawn it again.
+        let r = match os::place_of(&e.handle) {
+            Some(r) => r,
+            None => {
+                let n = same(e, os::look().elements).ok_or_else(|| anyhow!("\"{}\" is no longer there", e.name))?;
+                if !right && count < 2 && !matches!(n.kind, "edit" | "document") && os::press(&n.handle) { return Ok(()) }
+                n.rect
+            }
+        };
         os::click(middle(r), count, right);
         Ok(())
     }
