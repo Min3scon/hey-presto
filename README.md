@@ -27,6 +27,7 @@ Opening apps and websites, playing YouTube videos, volume, scrolling and tabs al
 | Cloudflare | Free account with no card, then paste a token | Can see pictures. About 200 to 350 requests a day (our estimate). Cloudflare says it doesn't train on what you send |
 | OpenRouter | Free account, then paste a key | Can see pictures. 50 requests a day. The company running the model may keep what you send |
 | ChatGPT | The ChatGPT desktop app or [Codex](https://developers.openai.com/codex/cli), signed in | [OpenAI says](https://help.openai.com/en/articles/11369540) Codex is included across ChatGPT plans, including Free and Go, so a free account may work. We haven't tested a free account |
+| On this Mac | Press **Get 2.6 GB** | For Macs with an Apple chip. Used when the others have run out or there's no internet, and nothing you say or show leaves the Mac. It can't see pictures or draw, and it's slower. The model is Qwen 3.5 4B, made by Alibaba and [packed by Unsloth](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF). [llama.cpp](https://github.com/ggml-org/llama.cpp) runs it. It needs 8 GB of disk free to start with and takes up 2.9 GB. It uses about 3 GB of memory, and gives that back after 10 minutes unused. Press **Remove** to take it off again |
 
 Press **Paste key** and Hey Presto opens the right page. Copy your key there, then press it again.
 

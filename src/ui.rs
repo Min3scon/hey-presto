@@ -297,7 +297,10 @@ mod tests {
 
     #[test]
     fn what_a_key_still_needs_fits_beside_its_button() {
-        for s in ["Still needs the account ID", "Used up for today"] { assert!(132.0 + width(s, 17.0, false) + 12.0 < PANEL - 56.0 - 62.0 - width("Paste key", 16.0, true) - 24.0, "{s}") }
+        let fits = |s: &str, button: &str| assert!(132.0 + width(s, 17.0, false) + 12.0 < PANEL - 56.0 - 62.0 - width(button, 16.0, true) - 24.0, "{s}");
+        for s in ["Still needs the account ID", "Used up for today"] { fits(s, "Paste key") }
+        fits("By Alibaba, packed by Unsloth", "Get 2.6 GB");
+        assert!(width("On this Mac", 20.0, true) + 12.0 < 132.0);
     }
 
     /// Run with PRESTO_ICON set to a folder to save the app's icon.

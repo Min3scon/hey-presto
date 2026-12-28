@@ -4,6 +4,7 @@ mod app;
 mod brain;
 mod ears;
 mod instant;
+mod local;
 mod marks;
 mod names;
 mod os;

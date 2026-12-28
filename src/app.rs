@@ -3,7 +3,7 @@ use crate::{tube::{self, Channel},
     act::{Action, Doer, Next, Page, View, agreed, asked_for, enters, grave, read, said_run, said_send},
     brain::{self, Account, Brain, everyone},
     ears::{self, Heard},
-    instant, names, os,
+    instant, local, names, os,
     ui::{Hit, Mode, Painted, Row, Ui, paint_all},
 };
 use anyhow::Result;
@@ -41,7 +41,8 @@ impl Config {
                 Some(x) => (x.url, x.model) = (a.url, a.model),
                 None if brain::retired().contains(&a) => {}
                 // New ones go above the other web services, and below the apps somebody already has.
-                None => { let i = self.accounts.iter().rposition(|x| x.kind != "key").map_or(0, |i| i + 1); self.accounts.insert(i, a) }
+                None if a.kind == "here" => self.accounts.push(a),
+                None => { let i = self.accounts.iter().rposition(|x| !matches!(x.kind.as_str(), "key" | "here")).map_or(0, |i| i + 1); self.accounts.insert(i, a) }
             }
         }
     }
@@ -186,7 +187,9 @@ impl App {
                 let key = a.kind == "key";
                 let known = me.known.lock().unwrap().iter().find(|k| k.0 == a.label()).map(|k| k.1.clone());
                 let state = match rest.or(known) { Some(r) => sentence(&r), None if ready && !a.on => "Off".into(), None if ready => "Checking".into(), None if key => sentence(a.wants().unwrap_or("no key yet")), None => "Not installed".into() };
-                let button = if key { "Paste key" } else if !ready { "Get it" } else if state == "Needs signing in" { "Sign in" } else { "" };
+                let here = a.kind == "here";
+                let state = if here && state == "Not installed" { "By Alibaba, packed by Unsloth".into() } else { state };
+                let button = if here { if ready { "Remove" } else { "Get 2.6 GB" } } else if key { "Paste key" } else if !ready { "Get it" } else if state == "Needs signing in" { "Sign in" } else { "" };
                 Row { name: a.label().into(), state, on: a.on, ready, button }
             }).collect();
             me.show(|u| u.rows = rows);
@@ -235,6 +238,26 @@ impl App {
         self.check_accounts(false);
     }
 
+    /// Downloads the model that runs on the Mac, or takes it off again.
+    fn model(self: &Arc<Self>) {
+        if local::ready() {
+            let r = local::remove();
+            self.forget_rest();
+            return match r { Ok(()) => self.say(Mode::Done, "Removed, and 2.6 GB is free again", ""), Err(e) => self.say(Mode::Problem, &e.to_string(), "") }
+        }
+        let state = |s: Option<String>| {
+            { let mut k = self.known.lock().unwrap(); k.retain(|k| k.0 != local::NAME); k.extend(s.map(|s| (local::NAME.into(), s))) }
+            if self.ui.lock().unwrap().panel { self.rows() }
+        };
+        self.say(Mode::Done, "Downloading in the background. You can carry on", "");
+        let so_far = std::cell::Cell::new(u64::MAX);
+        let r = local::get(&|n| if so_far.replace(n) != n { state(Some(format!("Downloading {n}%"))) });
+        // A second press while it's downloading changes nothing.
+        if r.as_ref().is_err_and(|e| e.to_string().contains("already")) { return self.say(Mode::Done, "It's still downloading", "") }
+        state(None);
+        match r { Ok(()) => { self.forget_rest(); self.say(Mode::Done, "The AI on this Mac is ready", "") } Err(e) => self.say(Mode::Problem, &e.to_string(), "") }
+    }
+
     pub fn click(self: &Arc<Self>, h: Hit) {
         match h {
             Hit::Power => if self.ui.lock().unwrap().on { self.off() } else { self.on() },
@@ -259,6 +282,7 @@ impl App {
             Hit::First(i) => self.change(|c| if i < c.accounts.len() { let a = c.accounts.remove(i); c.accounts.insert(0, a) }),
             Hit::Connect(i) => {
                 let Some(a) = self.cfg.lock().unwrap().accounts.get(i).cloned() else { return };
+                if a.kind == "here" { let me = self.clone(); thread::spawn(move || me.model()); return }
                 if a.kind == "key" {
                     match os::clipboard().map(|k| k.trim().to_string()).filter(|k| a.fits(k)) {
                         // Trying it goes over the web, so not on the drawing thread.
@@ -554,6 +578,7 @@ impl App {
                 *self.hold.lock().unwrap() = Instant::now() + Duration::from_millis(if instant::joins(&t) { 1500 } else { 0 });
                 if self.unnamed(&t) { return }
                 if let Ok(b) = self.brain.try_lock() { b.warm_up() }
+                if instant::for_us(&t, self.recent()) && self.now.lock().unwrap().is_none() && let (Ok(b), Some(v)) = (self.brain.try_lock(), self.seen()) { b.early(|| v.1.describe(true, "")) }
                 self.read(&t);
                 if let Some(w) = instant::newest(&t).filter(|w| w.contains(' ') && instant::for_us(&t, false)) { self.fetch(&w) }
                 // Always show what was heard, so it's never a mystery whether it's listening.
@@ -960,6 +985,8 @@ mod tests {
         let mut c = Config { accounts: vec![old("OpenRouter"), Account::cli("claude"), Account::cli("chatgpt"), old("Groq"), old("Gemini"), old("DeepSeek"), mine.clone()], ..Config::default() };
         c.renew();
         // Groq has a key here, and Gemini doesn't.
+        // The model on the Mac itself comes after everything, where there is one.
+        if local::offered() { assert_eq!(c.accounts.pop().unwrap().kind, "here") }
         let names: Vec<_> = c.accounts.iter().map(Account::label).collect();
         assert_eq!(names[..3], ["OpenRouter", "Claude", "ChatGPT"]);
         assert_eq!(names[names.len() - 4..], ["Cloudflare", "Groq", "DeepSeek", "Mine"]);

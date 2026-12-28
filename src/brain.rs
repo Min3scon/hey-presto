@@ -1,5 +1,5 @@
 //! Talks to whichever AI account is working, and moves to the next one when a limit is reached.
-use crate::{instant, marks, os};
+use crate::{instant, local, marks, os};
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,7 +17,7 @@ const EXTRA: &str = include_str!("extra.txt");
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Account {
-    /// claude, chatgpt, grok, qwen, kimi, or key for a service reached with an API key.
+    /// claude, chatgpt, grok, qwen, kimi, key for a service reached with an API key, or here for the model on the Mac itself.
     pub kind: String,
     #[serde(default)]
     pub name: String,
@@ -44,6 +44,7 @@ impl Account {
         Some(match self.kind.as_str() { "claude" => "claude auth login", "chatgpt" => "codex login", "grok" => "grok login", "qwen" => "qwen auth", "kimi" => "kimi login", _ => return None })
     }
     pub fn ready(&self) -> bool {
+        if self.kind == "here" { return local::ready() }
         match self.program() { Some(p) => find(p).is_some(), None => self.wants().is_none() }
     }
     /// The account ID and key somebody pasted. Only Cloudflare needs the ID, and the two are kept together as "ID key".
@@ -99,12 +100,15 @@ fn own_id(accounts: &str, token: &str) -> Option<String> {
 }
 
 pub fn everyone() -> Vec<Account> {
-    vec![
+    let mut all = vec![
         Account::cli("claude"), Account::cli("chatgpt"), Account::cli("grok"), Account::cli("kimi"), Account::cli("qwen"),
         Account::key("Cloudflare", "https://api.cloudflare.com/client/v4/accounts/{id}/ai/v1", "@cf/google/gemma-4-26b-a4b-it"),
         Account::key("OpenRouter", "https://openrouter.ai/api/v1", "google/gemma-4-26b-a4b-it:free"),
         Account::key("DeepSeek", "https://api.deepseek.com/v1", "deepseek-flash"),
-    ]
+    ];
+    // Last, for when none of the others can answer.
+    if local::offered() { all.push(Account { name: local::NAME.into(), ..Account::cli("here") }) }
+    all
 }
 
 /// No longer offered: their terms rule out consumers, or free use in the UK. A key saved earlier still works.
@@ -353,7 +357,11 @@ fn client() -> &'static ureq::Agent {
 
 /// Any service that speaks the common chat format: Cloudflare, OpenRouter, DeepSeek, or a model on this computer.
 fn web(a: &Account, past: &[(String, String)], ask: &str, pictures: &[Vec<u8>], stop: &AtomicBool, say: &mut dyn FnMut(&str)) -> Result<()> {
-    let mut messages = vec![json!({"role":"system","content":told(said(ask))})];
+    let here = a.kind == "here";
+    let mut messages = if here { local::messages() } else { vec![json!({"role":"system","content":told(said(ask))})] };
+    let short = if here { local::trim(ask) } else { String::new() };
+    if here && ask.starts_with("That step failed") { say(r#"{"do":"done","say":"That didn't work. Try saying it another way"}"#); return Ok(()) }
+    let (ask, pictures, past) = if here { (short.as_str(), &[][..], &[][..]) } else { (ask, pictures, past) };
     for (u, r) in past { messages.push(json!({"role":"user","content":u})); messages.push(json!({"role":"assistant","content":r})) }
     messages.push(if pictures.is_empty() { json!({"role":"user","content":ask}) } else {
         let mut c = vec![json!({"type":"text","text":ask})];
@@ -368,6 +376,7 @@ fn web(a: &Account, past: &[(String, String)], ask: &str, pictures: &[Vec<u8>], 
         "OpenRouter" => body["reasoning"] = json!({"effort":"none"}),
         // It doesn't say how short an answer is cut if nobody asks for a length, and a drawing is long.
         "Cloudflare" => { body["chat_template_kwargs"] = json!({"enable_thinking":false}); body["max_completion_tokens"] = json!(4000); body["temperature"] = json!(0) }
+        local::NAME => { body["chat_template_kwargs"] = json!({"enable_thinking":false}); body["max_tokens"] = json!(500); body["temperature"] = json!(0); body["grammar"] = json!(local::GRAMMAR) }
         _ => {}
     }
     // Nothing can interrupt a wait for the network, so it happens on its own thread, and "stop" just walks away from it.
@@ -376,6 +385,7 @@ fn web(a: &Account, past: &[(String, String)], ask: &str, pictures: &[Vec<u8>], 
     let name = a.label().to_string();
     std::thread::spawn(move || if let Err(e) = fetch(&a, body, |l| tx.send(Ok(l)).is_ok()) { let _ = tx.send(Err(e)); });
     let (mut last, mut begun) = (Instant::now(), false);
+    let mut steps = local::Steps::new(ask);
     loop {
         if stop.load(Ordering::Relaxed) { return Ok(()) }
         let l = match rx.recv_timeout(Duration::from_millis(30)) {
@@ -384,7 +394,9 @@ fn web(a: &Account, past: &[(String, String)], ask: &str, pictures: &[Vec<u8>], 
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         };
-        if let Some(Ok(v)) = l.strip_prefix("data:").map(|d| serde_json::from_str::<Value>(d.trim())) { if let Some(t) = v["choices"][0]["delta"]["content"].as_str() { say(t) } }
+        if let Some(Ok(v)) = l.strip_prefix("data:").map(|d| serde_json::from_str::<Value>(d.trim())) && let Some(t) = v["choices"][0]["delta"]["content"].as_str() {
+            if here { let new = steps.more(t); if !new.is_empty() { say(&new) } } else { say(t) }
+        }
         // The step it asked for is carried out inside `say`, which may take a while, so the quiet starts after it.
         (last, begun) = (Instant::now(), true);
     }
@@ -392,8 +404,8 @@ fn web(a: &Account, past: &[(String, String)], ask: &str, pictures: &[Vec<u8>], 
 
 /// Sends a request and hands over the answer line by line, for as long as `line` wants more.
 fn fetch(a: &Account, mut body: Value, line: impl Fn(String) -> bool) -> Result<()> {
-    let (id, key) = a.saved();
-    let at = format!("{}/chat/completions", a.url.trim_end_matches('/').replace("{id}", &id));
+    let (id, key) = if a.kind == "here" { local::up()? } else { a.saved() };
+    let at = format!("{}/chat/completions", if a.kind == "here" { id + "/v1" } else { a.url.trim_end_matches('/').replace("{id}", &id) });
     let send = |b: &Value| client().post(&at).header("Authorization", format!("Bearer {key}")).send_json(b);
     loop {
         // The service may have closed the connection that was kept. No answer has begun, so asking once more is safe.
@@ -443,6 +455,8 @@ pub fn check(a: &Account, dir: &Path) -> Result<String> {
         let plan = v["subscriptionType"].as_str().unwrap_or("");
         return Ok(if plan.is_empty() { "Ready".into() } else { format!("{}{} plan", plan[..1].to_uppercase(), &plan[1..]) });
     }
+    // Its file was checked when it came, and trying it would fill the memory for nothing.
+    if a.kind == "here" { return Ok("Ready".into()) }
     let (ask, go) = ("Test. Reply only {\"do\":\"ignore\"}", AtomicBool::new(false));
     if a.kind == "key" { web(a, &[], ask, &[], &go, &mut |_| {})? } else { once(a, dir, ask, &[], &go, &mut |_| {})? }
     Ok("Ready".into())
@@ -519,7 +533,13 @@ impl Brain {
 
     pub fn wait_until_warm(&self) { drop(self.warm.lock()) }
 
-    pub fn cool_down(&self) { if let Ok(mut w) = self.warm.try_lock() { *w = None } }
+    /// Lets the model on the Mac read the screen before it's asked, if it's the one that will be.
+    pub fn early(&self, screen: impl FnOnce() -> String) { if self.usable().next().is_some_and(|a| a.kind == "here") { local::early(screen()) } }
+
+    pub fn cool_down(&self) {
+        if local::offered() { local::stop() }
+        if let Ok(mut w) = self.warm.try_lock() { *w = None }
+    }
 
     /// Sends one request and passes back the reply as it arrives. Tries each account in turn.
     /// Whether the AI that's next in line can see pictures.
@@ -558,7 +578,7 @@ impl Brain {
                     }
                     r
                 }
-                "key" => web(&a, &self.past[self.past.len().saturating_sub(6)..], text, pictures, stop, &mut tell),
+                "key" | "here" => web(&a, &self.past[self.past.len().saturating_sub(6)..], text, pictures, stop, &mut tell),
                 _ => {
                     let before = self.past.last().map(|p| format!("(Last request: {} You did: {})\n", said(&p.0), p.1.replace('\n', " "))).unwrap_or_default();
                     once(&a, &self.dir, &format!("{before}{text}"), pictures, stop, &mut tell)
@@ -609,6 +629,51 @@ fn plugins() -> Vec<String> {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    /// The real thing, on a Mac: gets the model, asks it things, sees it go when it's unused, and leaves it running for the caller to see it stop with this program.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "downloads 2.6 GB"]
+    fn runs_on_the_mac_itself() {
+        let a = Account { name: local::NAME.into(), ..Account::cli("here") };
+        let running = || Command::new("pgrep").args(["-x", "llama-server"]).output().unwrap().status.success();
+        let secs = |t: Instant| t.elapsed().as_secs_f32();
+        let t = Instant::now();
+        if !a.ready() { local::get(&|_| {}).unwrap(); println!("downloaded and checked in {:.0} s", secs(t)) }
+        assert!(a.ready() && !running());
+        let t = Instant::now();
+        local::up().unwrap();
+        println!("qwen3.5-4b app: reading the instructions the first time took {:.1} s", secs(t));
+        let ask = |ask: &str| {
+            let (screen, said) = ask.rsplit_once("\nUSER SAID: ").unwrap();
+            let t = Instant::now();
+            local::early(screen.into());
+            while *local::READ.lock().unwrap() != screen { assert!(secs(t) < 120.0); std::thread::sleep(Duration::from_millis(20)) }
+            let (early, t, mut first, mut got) = (secs(t), Instant::now(), None, String::new());
+            web(&a, &[], ask, &[], &AtomicBool::new(false), &mut |s| { got += s; if got.contains('}') { first.get_or_insert(secs(t)); } }).unwrap();
+            println!("ok     {:.2}s read - at -/s wrote - at -/s | {said} -> {got:?}\n   screen read beforehand in {early:.1} s, all of it in {:.1} s", first.unwrap_or(0.0), secs(t));
+        };
+        let all: Vec<String> = serde_json::from_str(&std::fs::read_to_string(std::env::var("PRESTO_ASKS").unwrap()).unwrap()).unwrap();
+        for a in &all { ask(a) }
+        // Stop has to free it straight away, even in the middle of reading.
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        let said = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(300)); s.store(true, Ordering::Relaxed); Instant::now() });
+        web(&a, &[], &all[0].replace("SCREEN", "SCREEN NOW"), &[], &stop, &mut |_| {}).unwrap();
+        let t = said.join().unwrap();
+        println!("stopped in {:.3} s", secs(t));
+        assert!(secs(t) < 0.3);
+        local::REST.store(1, Ordering::Relaxed);
+        let t = Instant::now();
+        while running() { assert!(secs(t) < 40.0); std::thread::sleep(Duration::from_millis(200)) }
+        println!("unloaded");
+        local::REST.store(600, Ordering::Relaxed);
+        let t = Instant::now();
+        ask(&all[0]);
+        println!("and back in {:.1} s", secs(t));
+        assert!(running());
+        if std::env::var_os("PRESTO_STAY").is_some() { println!("staying"); std::thread::sleep(Duration::from_secs(600)) }
+    }
 
     #[test]
     fn only_hears_about_marking_when_it_is_wanted() {
