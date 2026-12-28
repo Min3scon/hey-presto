@@ -1,7 +1,28 @@
+diff --git a/README.md b/README.md
+index fa0473d..da94a87 100644
+--- a/README.md
++++ b/README.md
+@@ -27,6 +27,7 @@ Opening apps and websites, playing YouTube videos, volume, scrolling and tabs al
+ | Cloudflare | Free account with no card, then paste a token | Can see pictures. About 200 to 350 requests a day (our estimate). Cloudflare says it doesn't train on what you send |
+ | OpenRouter | Free account, then paste a key | Can see pictures. 50 requests a day. The company running the model may keep what you send |
+ | ChatGPT | The ChatGPT desktop app or [Codex](https://developers.openai.com/codex/cli), signed in | [OpenAI says](https://help.openai.com/en/articles/11369540) Codex is included across ChatGPT plans, including Free and Go, so a free account may work. We haven't tested a free account |
++| On this Mac | Press **Get 2.6 GB** | For Macs with an Apple chip. Used when the others have run out or there's no internet, and nothing you say or show leaves the Mac. It can't see pictures or draw, and it's slower. The model is Qwen 3.5 4B, made by Alibaba and [packed by Unsloth](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF). [llama.cpp](https://github.com/ggml-org/llama.cpp) runs it. It needs 8 GB of disk free to start with and takes up 2.9 GB. It uses about 3 GB of memory, and gives that back after 10 minutes unused |
+ 
+ Press **Paste key** and Hey Presto opens the right page. Copy your key there, then press it again.
+ 
 diff --git a/src/app.rs b/src/app.rs
-index cf71f67..3506906 100644
+index cf71f67..a7ba25e 100644
 --- a/src/app.rs
 +++ b/src/app.rs
+@@ -3,7 +3,7 @@ use crate::{tube::{self, Channel},
+     act::{Action, Doer, Next, Page, View, agreed, asked_for, enters, grave, read, said_run, said_send},
+     brain::{self, Account, Brain, everyone},
+     ears::{self, Heard},
+-    instant, names, os,
++    instant, local, names, os,
+     ui::{Hit, Mode, Painted, Row, Ui, paint_all},
+ };
+ use anyhow::Result;
 @@ -41,7 +41,8 @@ impl Config {
                  Some(x) => (x.url, x.model) = (a.url, a.model),
                  None if brain::retired().contains(&a) => {}
@@ -66,14 +87,23 @@ index cf71f67..3506906 100644
                  self.read(&t);
                  if let Some(w) = instant::newest(&t).filter(|w| w.contains(' ') && instant::for_us(&t, false)) { self.fetch(&w) }
                  // Always show what was heard, so it's never a mystery whether it's listening.
+@@ -960,6 +985,8 @@ mod tests {
+         let mut c = Config { accounts: vec![old("OpenRouter"), Account::cli("claude"), Account::cli("chatgpt"), old("Groq"), old("Gemini"), old("DeepSeek"), mine.clone()], ..Config::default() };
+         c.renew();
+         // Groq has a key here, and Gemini doesn't.
++        // The model on the Mac itself comes after everything, where there is one.
++        if local::offered() { assert_eq!(c.accounts.pop().unwrap().kind, "here") }
+         let names: Vec<_> = c.accounts.iter().map(Account::label).collect();
+         assert_eq!(names[..3], ["OpenRouter", "Claude", "ChatGPT"]);
+         assert_eq!(names[names.len() - 4..], ["Cloudflare", "Groq", "DeepSeek", "Mine"]);
 diff --git a/src/brain.rs b/src/brain.rs
-index f2e167e..7a402eb 100644
+index f2e167e..f4915ad 100644
 --- a/src/brain.rs
 +++ b/src/brain.rs
 @@ -1,5 +1,5 @@
  //! Talks to whichever AI account is working, and moves to the next one when a limit is reached.
 -use crate::{instant, marks, os};
-+use crate::{instant, local, marks, os};
++use crate::{act, instant, local, marks, os};
  use anyhow::{Result, anyhow, bail};
  use serde::{Deserialize, Serialize};
  use serde_json::{Value, json};
@@ -132,7 +162,35 @@ index f2e167e..7a402eb 100644
          _ => {}
      }
      // Nothing can interrupt a wait for the network, so it happens on its own thread, and "stop" just walks away from it.
-@@ -392,8 +400,8 @@ fn web(a: &Account, past: &[(String, String)], ask: &str, pictures: &[Vec<u8>],
+@@ -375,7 +383,7 @@ fn web(a: &Account, past: &[(String, String)], ask: &str, pictures: &[Vec<u8>],
+     let a = a.clone();
+     let name = a.label().to_string();
+     std::thread::spawn(move || if let Err(e) = fetch(&a, body, |l| tx.send(Ok(l)).is_ok()) { let _ = tx.send(Err(e)); });
+-    let (mut last, mut begun) = (Instant::now(), false);
++    let (mut last, mut begun, mut held) = (Instant::now(), false, String::new());
+     loop {
+         if stop.load(Ordering::Relaxed) { return Ok(()) }
+         let l = match rx.recv_timeout(Duration::from_millis(30)) {
+@@ -384,7 +392,17 @@ fn web(a: &Account, past: &[(String, String)], ask: &str, pictures: &[Vec<u8>],
+             Err(RecvTimeoutError::Timeout) => continue,
+             Err(RecvTimeoutError::Disconnected) => return Ok(()),
+         };
+-        if let Some(Ok(v)) = l.strip_prefix("data:").map(|d| serde_json::from_str::<Value>(d.trim())) { if let Some(t) = v["choices"][0]["delta"]["content"].as_str() { say(t) } }
++        if let Some(Ok(v)) = l.strip_prefix("data:").map(|d| serde_json::from_str::<Value>(d.trim())) && let Some(t) = v["choices"][0]["delta"]["content"].as_str() {
++            if here {
++                // One whole step at a time, to leave out any that's already done.
++                held += t;
++                if held.trim_end().ends_with('}') && held.lines().all(|l| act::read(l).is_some()) {
++                    let new: String = held.lines().filter(|l| !local::again(ask, l)).map(|l| format!("{l}\n")).collect();
++                    held.clear();
++                    if !new.is_empty() { say(&new) }
++                }
++            } else { say(t) }
++        }
+         // The step it asked for is carried out inside `say`, which may take a while, so the quiet starts after it.
+         (last, begun) = (Instant::now(), true);
+     }
+@@ -392,8 +410,8 @@ fn web(a: &Account, past: &[(String, String)], ask: &str, pictures: &[Vec<u8>],
  
  /// Sends a request and hands over the answer line by line, for as long as `line` wants more.
  fn fetch(a: &Account, mut body: Value, line: impl Fn(String) -> bool) -> Result<()> {
@@ -143,7 +201,7 @@ index f2e167e..7a402eb 100644
      let send = |b: &Value| client().post(&at).header("Authorization", format!("Bearer {key}")).send_json(b);
      loop {
          // The service may have closed the connection that was kept. No answer has begun, so asking once more is safe.
-@@ -443,6 +451,8 @@ pub fn check(a: &Account, dir: &Path) -> Result<String> {
+@@ -443,6 +461,8 @@ pub fn check(a: &Account, dir: &Path) -> Result<String> {
          let plan = v["subscriptionType"].as_str().unwrap_or("");
          return Ok(if plan.is_empty() { "Ready".into() } else { format!("{}{} plan", plan[..1].to_uppercase(), &plan[1..]) });
      }
@@ -152,7 +210,7 @@ index f2e167e..7a402eb 100644
      let (ask, go) = ("Test. Reply only {\"do\":\"ignore\"}", AtomicBool::new(false));
      if a.kind == "key" { web(a, &[], ask, &[], &go, &mut |_| {})? } else { once(a, dir, ask, &[], &go, &mut |_| {})? }
      Ok("Ready".into())
-@@ -519,7 +529,12 @@ impl Brain {
+@@ -519,7 +539,13 @@ impl Brain {
  
      pub fn wait_until_warm(&self) { drop(self.warm.lock()) }
  
@@ -162,11 +220,12 @@ index f2e167e..7a402eb 100644
 +
 +    pub fn cool_down(&self) {
 +        if local::offered() { local::stop() }
-+        if let Ok(mut w) = self.warm.try_lock() { *w = None } }
++        if let Ok(mut w) = self.warm.try_lock() { *w = None }
++    }
  
      /// Sends one request and passes back the reply as it arrives. Tries each account in turn.
      /// Whether the AI that's next in line can see pictures.
-@@ -558,7 +573,7 @@ impl Brain {
+@@ -558,7 +584,7 @@ impl Brain {
                      }
                      r
                  }
@@ -175,7 +234,7 @@ index f2e167e..7a402eb 100644
                  _ => {
                      let before = self.past.last().map(|p| format!("(Last request: {} You did: {})\n", said(&p.0), p.1.replace('\n', " "))).unwrap_or_default();
                      once(&a, &self.dir, &format!("{before}{text}"), pictures, stop, &mut tell)
-@@ -610,6 +625,50 @@ mod tests {
+@@ -610,6 +636,50 @@ mod tests {
      use super::*;
      use std::net::TcpListener;
  
