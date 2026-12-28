@@ -394,7 +394,11 @@ fn elements(h: HWND, area: RECT) -> Result<Vec<Element>> {
         for p in [UIA_NamePropertyId, UIA_ControlTypePropertyId, UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId, UIA_ValueValuePropertyId, UIA_SelectionItemIsSelectedPropertyId] {
             cache.AddProperty(p)?;
         }
-        let found = a.ElementFromHandle(h)?.FindAllBuildCache(TreeScope_Descendants, &any.unwrap(), &cache)?;
+        // Leaving out what's scrolled away saves half the time. Tabs count even when they don't fit.
+        let shown = a.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &VARIANT::from(false))?;
+        let tab = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_TabItemControlTypeId.0))?;
+        let want = a.CreateOrCondition(&a.CreateAndCondition(&shown, &any.unwrap())?, &tab)?;
+        let found = a.ElementFromHandle(h)?.FindAllBuildCache(TreeScope_Descendants, &want, &cache)?;
         let mut out = vec![];
         for i in 0..found.Length()? {
             let e = found.GetElement(i)?;
@@ -412,6 +416,12 @@ fn elements(h: HWND, area: RECT) -> Result<Vec<Element>> {
         }
         Ok(out)
     }
+}
+
+/// The address of a web page, and whether it's still loading.
+pub fn address(h: &Handle) -> Option<(String, bool)> {
+    let get = |p| unsafe { h.0.GetCurrentPropertyValue(p) }.ok().and_then(|v| BSTR::try_from(&v).ok()).map(|s| s.to_string());
+    Some((get(UIA_ValueValuePropertyId)?, get(UIA_AriaPropertiesPropertyId).is_some_and(|s| s.contains("busy=true"))))
 }
 
 pub fn look() -> Screen {

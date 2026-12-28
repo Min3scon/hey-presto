@@ -28,6 +28,8 @@ struct State {
     at: Cell<[f64; 2]>,
     /// While the bar is dragged, where it is from the pointer.
     held: Cell<Option<[f64; 2]>>,
+    /// What's been drawn on the screen.
+    marks: RefCell<Vec<Retained<NSPanel>>>,
     /// The icon in the menu bar, and whether it's showing on or off.
     item: Retained<NSStatusItem>,
     lit: Cell<Option<bool>>,
@@ -60,6 +62,21 @@ pub fn point(p: Pt) {
         let _ = DispatchQueue::main().after(DispatchTime::try_from(Duration::from_millis(900)).unwrap(), move || state(|s| if s.moves.get() == n { s.arrow.orderOut(None) }));
     })
 }
+
+/// Picture dots for each unit of screen distance.
+pub const SHARP: f32 = 2.0;
+/// Leaves a picture on the screen that clicks go through, until `unmark`.
+pub fn mark(pix: tiny_skia::Pixmap, at: Pt) {
+    on_main(move |s| {
+        let (p, face) = panel(s.bar.mtm(), &NSView::new(s.bar.mtm()));
+        p.setIgnoresMouseEvents(true);
+        p.setFrame_display(frame(at[0] as f64, at[1] as f64, pix.width() as f64 / SHARP as f64, pix.height() as f64 / SHARP as f64), false);
+        show(&face, &pix);
+        p.orderFrontRegardless();
+        s.marks.borrow_mut().push(p);
+    })
+}
+pub fn unmark() { on_main(|s| for p in s.marks.take() { p.orderOut(None) }) }
 
 pub fn quit() {
     on_main(|s| {
@@ -230,7 +247,7 @@ pub fn run(hooks: Hooks) -> Result<()> {
     }
     item.setMenu(Some(&menu));
     let at = (hooks.place)(None).map_or_else(home, |p| p.map(f64::from));
-    STATE.with(|s| { let _ = s.set(State { hooks, bar, face, arrow, hits: RefCell::default(), at: Cell::new(at), held: Cell::new(None), item, lit: Cell::new(None), moves: Cell::new(0) }); });
+    STATE.with(|s| { let _ = s.set(State { hooks, bar, face, arrow, hits: RefCell::default(), at: Cell::new(at), held: Cell::new(None), item, lit: Cell::new(None), moves: Cell::new(0), marks: RefCell::default() }); });
     UP.store(true, Relaxed);
     state(|s| { redraw(s); s.bar.orderFrontRegardless() });
     shortcut();

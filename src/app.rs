@@ -398,6 +398,11 @@ impl App {
         let c = instant::clean(t);
         if !c.0 && (matches!(c.1.as_str(), "enter" | "back" | "down" | "forward" | "close the window") || ["hit ", "pick ", "choose "].iter().any(|p| c.1.starts_with(p))) && !self.recent() { return (vec![], t.into(), None) }
         let (first, more) = instant::cut(t);
+        // "Circle the search bar" needs no AI if there's no doubt which one it is.
+        if let Some((shape, what)) = instant::marks(&c.1).filter(|_| more.is_empty())
+            && let Some((a, v)) = self.pick(&format!("click {what}")) && let [Action::Click { id: Some(id), .. }] = &a[..] {
+            return (vec![Action::Mark { shape: Some(shape.into()), id: Some(id.clone()), at: None, line: None, text: None, color: None }], String::new(), Some(v))
+        }
         if let Some((mut a, v)) = self.recall(&first) {
             let (b, rest) = instant::steps(&more);
             a.extend(b);
@@ -448,6 +453,7 @@ impl App {
 
     pub fn off(self: &Arc<Self>) {
         self.stop();
+        crate::marks::clear();
         *self.mic.lock().unwrap() = None; // the listening thread ends when this goes
         let me = self.clone();
         thread::spawn(move || { let b = me.brain.lock().unwrap(); b.wait_until_warm(); if me.mic.lock().unwrap().is_none() { b.cool_down() } });
@@ -782,18 +788,36 @@ impl App {
 /// Wait for the screen to stop changing before looking at it again.
 fn settle(stop: &AtomicBool, page: bool) -> View {
     let begun = Instant::now();
-    thread::sleep(Duration::from_millis(if page { 500 } else { 200 }));
+    let (was, site) = if page { crate::act::LEFT.lock().unwrap().clone() } else { Default::default() };
+    // Without knowing the old page, give it time to go.
+    thread::sleep(Duration::from_millis(match (page, was.is_empty()) { (false, _) => 200, (_, true) => 500, _ => 50 }));
     let mark = |v: &View| (v.screen.windows.iter().find(|w| w.front).map(|w| w.title.clone()), v.screen.elements.len() / 4);
-    // After opening something, the other screens would only slow the AI down.
-    let front = || { let mut v = View::front(); if page { v.others.clear() } v };
-    let mut v = front();
+    let (mut old, mut since) = (None, begun);
     loop {
-        let old = mark(&v);
-        if stop.load(Relaxed) || begun.elapsed() > Duration::from_secs(5) { return v }
-        thread::sleep(Duration::from_millis(120));
-        v = front();
-        // A page that has only drawn its frame has links nowhere yet.
-        if mark(&v) == old && (!page || v.screen.elements.iter().filter(|e| e.kind == "link").count() > 6 || begun.elapsed() > Duration::from_secs(3)) { return v }
+        let t = Instant::now();
+        let mut v = View::front();
+        // After opening something, the other screens would only slow the AI down.
+        if page { v.others.clear() }
+        let now = Some(mark(&v));
+        let same = now == old;
+        old = now;
+        if stop.load(Relaxed) || begun.elapsed() > Duration::from_secs(5) || !page && same { return v }
+        if !same { since = t }
+        if page {
+            let e = &v.screen.elements;
+            let doc = e.iter().filter(|e| e.kind == "document").max_by_key(|e| (e.rect[2] - e.rect[0]) as i64 * (e.rect[3] - e.rect[1]) as i64);
+            let ready = match doc.and_then(|d| Some((os::address(&d.handle)?, d.rect))) {
+                // Some sites send you to another address first.
+                Some(((at, busy), p)) => (instant::host(&at) == site || begun.elapsed() > Duration::from_millis(1500)) && {
+                    // An empty frame has links along the top and side, but nothing lower down.
+                    let low = e.iter().filter(|e| matches!(e.kind, "link" | "item" | "button") && e.rect[2] > p[0] + (p[2] - p[0]) * 3 / 10 && (e.rect[1] + e.rect[3]) / 2 > p[1] + (p[3] - p[1]) * 6 / 10).count();
+                    low >= 3 && at != was || !busy && t - since >= Duration::from_millis(1500)
+                },
+                None => t - since >= Duration::from_secs(3),
+            };
+            if ready { return v }
+        }
+        thread::sleep(Duration::from_millis(if page { 25 } else { 120 }));
     }
 }
 
@@ -823,6 +847,8 @@ fn label(a: &Action, name: Option<&str>, past: bool) -> String {
         Action::Key { keys } => match keys.as_str() { "playpause" => "Play / pause".into(), "mute" => "Mute".into(), "nexttrack" => "Next".into(), "previoustrack" => "Previous".into(), k => sentence(&k.replace('+', " + ")) },
         Action::Draw { .. } => p("Drawing", "Drew it"),
         Action::Drag { .. } => p("Dragging", "Dragged it"),
+        Action::Mark { .. } => p("Drawing on your screen", "Drew it"),
+        Action::Unmark => p("Clearing the drawings", "Cleared"),
         Action::Scroll { .. } => p("Scrolling", "Scrolled"),
         Action::Close { window, .. } => {
             // "(3) A video - YouTube - Memory usage" is just "A video" to a person.

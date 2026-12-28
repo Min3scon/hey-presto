@@ -6,6 +6,9 @@ use std::{sync::atomic::{AtomicBool, Ordering}, thread::sleep, time::{Duration, 
 
 fn one() -> u8 { 1 }
 
+/// The page that was showing before the last one was opened, and the site being opened.
+pub static LEFT: std::sync::Mutex<(String, String)> = std::sync::Mutex::new((String::new(), String::new()));
+
 #[derive(Deserialize, Debug, Clone)]
 #[serde(tag = "do", rename_all = "lowercase")]
 pub enum Action {
@@ -18,6 +21,9 @@ pub enum Action {
     Key { keys: String },
     Draw { line: Vec<[f64; 2]>, color: Option<String>, fill: Option<String> },
     Drag { from: [f64; 2], to: [f64; 2] },
+    /// Drawing or writing over the screen itself.
+    Mark { shape: Option<String>, id: Option<String>, at: Option<Vec<f64>>, line: Option<Vec<[f64; 2]>>, text: Option<String>, color: Option<String> },
+    Unmark,
     Scroll { by: i32 },
     Close { id: Option<String>, window: Option<String> },
     Window { how: String },
@@ -388,6 +394,8 @@ impl Doer<'_> {
 
     /// Opens a page, in the tab this job has just made if it's the same site.
     fn go(&mut self, url: &str) -> Result<()> {
+        let was = self.view.screen.elements.iter().find(|e| e.kind == "document").and_then(|e| os::address(&e.handle));
+        *LEFT.lock().unwrap() = (was.map(|w| w.0).unwrap_or_default(), crate::instant::host(url).into());
         if self.home.take().is_some_and(|h| crate::instant::host(url).ends_with(&h)) && os::windows().iter().any(|w| w.front && crate::instant::browser(&w.app)) {
             let bar = os::look().elements.into_iter().find(|e| e.kind == "edit" && ["address and search", "enter address", "address field"].iter().any(|n| e.name.to_lowercase().contains(n)));
             if bar.is_some_and(|b| os::focus_element(&b.handle)) {
@@ -499,6 +507,22 @@ impl Doer<'_> {
                 let pts = [self.view.real(from[0], from[1]), self.view.real(to[0], to[1])];
                 os::stroke(&pts, |p| { (self.point)(p); !self.stopped() })?
             }
+            Action::Mark { shape, id, at, line, text, color } => {
+                let line: Vec<Pt> = line.iter().flatten().map(|p| self.view.real(p[0], p[1])).collect();
+                let ends = |p: &[Pt]| p.iter().fold([i32::MAX, i32::MAX, i32::MIN, i32::MIN], |r, p| [r[0].min(p[0]), r[1].min(p[1]), r[2].max(p[0]), r[3].max(p[1])]);
+                let on = match (id, at.as_deref()) {
+                    (Some(id), _) => self.view.find(id)?.rect,
+                    (_, Some([x, y])) => ends(&[self.view.real(*x, *y)]),
+                    (_, Some([x, y, u, v])) => ends(&[self.view.real(*x, *y), self.view.real(*u, *v)]),
+                    _ if !line.is_empty() => ends(&line),
+                    _ => bail!("The AI didn't say where to draw"),
+                };
+                let mid = middle(on);
+                (self.point)(mid);
+                let area = os::screens().into_iter().find(|s| holds(*s, mid)).unwrap_or(self.view.screen.area);
+                crate::marks::draw(shape.as_deref().unwrap_or(""), on, &line, text.as_deref().unwrap_or(""), color.as_deref().unwrap_or(""), area)
+            }
+            Action::Unmark => crate::marks::clear(),
             Action::Scroll { by } => os::scroll((*by).clamp(-40, 40)),
             Action::Close { id: Some(id), .. } => {
                 let e = self.view.find(id)?;
@@ -550,6 +574,9 @@ mod tests {
         assert!(matches!(read(r#"  - {"do":"click","id":"e4"},"#), Some(Action::Click { count: 1, .. })));
         assert!(matches!(read(r#"{"do":"look"}"#), Some(Action::Look)));
         assert!(matches!(read(r#"{"do":"draw","line":[[1,2],[3.5,4]]}"#), Some(Action::Draw { .. })));
+        assert!(matches!(read(r#"{"do":"mark","shape":"circle","id":"e4","text":"here"}"#), Some(Action::Mark { .. })));
+        assert!(matches!(read(r#"{"do":"mark","text":"hello","at":[100,200,500,300]}"#), Some(Action::Mark { .. })));
+        assert!(matches!(read(r#"{"do":"unmark"}"#), Some(Action::Unmark)));
         assert!(read("hint: it is already open").is_none() && read("} {").is_none() && read(r#"{"do":"format disk"}"#).is_none());
     }
 

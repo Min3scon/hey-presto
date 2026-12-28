@@ -4,6 +4,7 @@ mod app;
 mod brain;
 mod ears;
 mod instant;
+mod marks;
 mod os;
 mod tube;
 mod ui;
@@ -51,6 +52,17 @@ fn main() -> anyhow::Result<()> {
                 println!("{l}\n    at once: {now:?}\n    AI: {}", if rest.is_empty() || !instant::maybe(l, false) { "-" } else { &rest });
             }
         }
+        // How long each part of looking takes, over and over. Only looks.
+        Some("slow") => for i in 0..a.get(1).and_then(|n| n.parse().ok()).unwrap_or(20) {
+            let t = std::time::Instant::now();
+            let w = os::windows();
+            let t1 = t.elapsed().as_millis();
+            let n = os::look().elements.len();
+            let t2 = t.elapsed().as_millis();
+            let _ = os::screens().iter().filter_map(|s| os::pixels(*s, 1280)).count();
+            println!("{i}: windows {t1} ms, {n} controls in {} ms, pictures {} ms, in front: {}", t2 - t1, t.elapsed().as_millis() - t2, w.iter().find(|w| w.front).map_or("", |w| w.title.as_str()));
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        },
         Some("see") => {
             let v = act::View::now();
             print!("{}", v.describe(true, ""));
