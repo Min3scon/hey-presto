@@ -56,8 +56,11 @@ impl Gate {
         // Track the room's own noise: drop to it at once, creep up slowly.
         self.floor = if rms < self.floor { rms.max(0.00005) } else { (self.floor * 1.004).min(0.03) };
         // Once somebody is talking, anything far below their voice is a pause, even with a game or music playing.
-        let speech = rms > (self.floor * if self.open { 2.2 } else { 3.5 }).max(0.0007).max(if self.open { voice * 0.1 } else { 0.0 });
-        if speech { self.loud += 1; self.quiet = 0 } else { self.quiet += 1; if !self.open { self.loud = 0 } }
+        // The limit is for a bang, which is far louder than the talking after it.
+        let speech = rms > (self.floor * if self.open { 2.2 } else { 2.5 }).max(0.0007).max(if self.open { (voice * 0.1).min(0.008) } else { 0.0 });
+        if speech { self.loud += 1 } else { self.loud = 0 }
+        // After a real pause, a click or two isn't somebody carrying on.
+        if speech && (!self.open || self.loud >= 3 || self.quiet < THINK) { self.quiet = 0 } else { self.quiet += 1 }
         if !self.open && self.loud >= 3 { self.open = true }
     }
 }
@@ -67,7 +70,7 @@ const FRAME: f32 = 0.02;
 const READ: u32 = 4;
 const ACT: u32 = 7;
 const THINK: u32 = 10;
-const OVER: u32 = 35;
+const OVER: u32 = 40;
 
 /// Runs until the sender of audio goes away. `quick` says whether words so far are already a complete command.
 fn work(audio: Receiver<Vec<f32>>, rate: i32, rec: Recogniser, quick: impl Fn(&str) -> bool, mut out: impl FnMut(Heard)) {
@@ -82,8 +85,11 @@ fn work(audio: Receiver<Vec<f32>>, rate: i32, rec: Recogniser, quick: impl Fn(&s
     let (mut phrase, mut text) = (Vec::<f32>::new(), String::new());
     // How much of the phrase the words cover, and how long working them out took.
     let (mut read, mut cost) = (0, Duration::ZERO);
+    // Whether the words cover everything said so far.
+    let mut fresh = false;
     while let Ok(chunk) = audio.recv() {
         buf.extend(chunk);
+        while let Ok(more) = audio.try_recv() { buf.extend(more) }
         while buf.len() >= n {
             let frame: Vec<f32> = buf.drain(..n).collect();
             let rms = (frame.iter().map(|x| x * x).sum::<f32>() / n as f32).sqrt();
@@ -107,22 +113,26 @@ fn work(audio: Receiver<Vec<f32>>, rate: i32, rec: Recogniser, quick: impl Fn(&s
                 phrase.extend(before.drain(..));
             }
             phrase.extend(&frame);
+            if gate.quiet == 0 { fresh = false }
             if gate.quiet == 0 { out(Heard::Level((rms * up * 3.0).min(1.0))) }
             let long = phrase.len() / rate as usize;
             // A phrase takes longer to read the longer it is, so a very long one is taken in parts, at a pause if there is one.
             let over = gate.quiet >= OVER || (long > 15 && gate.quiet > READ) || long > 25;
             // Show words while they talk, but never spend more than a fifth of the time on it, and read the whole phrase once they stop.
             let due = Duration::from_secs_f32((phrase.len() - read) as f32 / rate as f32) > (cost * 5).max(Duration::from_millis(450));
-            if (gate.quiet == 0 && due && buf.len() < n * 5) || gate.quiet == READ || (over && gate.quiet < READ) {
+            // On a slow computer, wait a little longer to be sure it's the end before reading it all again.
+            let wait = (cost.as_millis() as u32 / 40).clamp(READ, THINK);
+            let behind = buf.len() > n * 5;
+            if (gate.quiet == 0 && due && !behind) || (!fresh && gate.quiet >= wait && (!behind || gate.quiet >= THINK)) || (over && !fresh) {
                 let begun = Instant::now();
                 let new = rec.words(rate, &phrase, up);
-                (read, cost) = (phrase.len(), begun.elapsed());
+                (read, cost, fresh) = (phrase.len(), begun.elapsed(), gate.quiet > 0);
                 if trace { println!("read {:.1} s in {} ms: {new}", read as f32 / rate as f32, cost.as_millis()) }
                 if new != text { text = new; if !text.is_empty() { out(Heard::Partial(text.clone())) } }
             }
             let ended = Instant::now() - Duration::from_secs_f32(gate.quiet as f32 * FRAME + buf.len() as f32 / rate as f32);
             // A complete command needs no more waiting. Ask more than once, because the words on screen may still be being read. Anything else gets time for a breath.
-            if over || (gate.quiet >= ACT && gate.quiet % 3 == ACT % 3 && quick(&text)) {
+            if over || (gate.quiet >= ACT && gate.quiet % 3 == ACT % 3 && fresh && quick(&text)) {
                 out(Heard::Final(std::mem::take(&mut text), ended));
                 gate = Gate { floor: gate.floor, loud: 0, quiet: 0, open: false };
                 phrase.clear();
@@ -166,6 +176,24 @@ pub fn listen(model: &Path, mic: &str, quick: impl Fn(&str) -> bool + Send + 'st
     };
     stream.play()?;
     Ok(Listening { _stream: stream })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_click_or_a_bang_is_not_somebody_talking() {
+        let mut g = Gate { floor: 0.0005, loud: 0, quiet: 0, open: false };
+        for _ in 0..20 { g.hear(0.02, 0.02) }
+        assert!(g.open && g.quiet == 0);
+        for i in 0..40 { g.hear(if i > 0 && i % 12 == 0 { 0.05 } else { 0.0005 }, 0.02) }
+        assert_eq!(g.quiet, 40, "clicks after they finished don't start the wait again");
+        for _ in 0..3 { g.hear(0.02, 0.02) }
+        assert_eq!(g.quiet, 0, "carrying on does");
+        g.hear(0.02, 0.6);
+        assert_eq!(g.quiet, 0, "nor does a bang make ordinary talking count as silence");
+    }
 }
 
 /// Plays a recording through exactly the same path as the microphone, at real speed.

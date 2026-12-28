@@ -32,6 +32,8 @@ struct State {
     scale: f32,
     /// Whether the tray icon is showing on or off.
     tray: Option<bool>,
+    /// When the tray icon was last clicked, so a double click doesn't switch it on and off again.
+    clicked: Option<std::time::Instant>,
 }
 
 fn hwnd(a: &AtomicIsize) -> Option<HWND> {
@@ -147,7 +149,10 @@ unsafe extern "system" fn bar(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
             WM_TIMER => { let _ = KillTimer(Some(h), w.0); if let Some(a) = hwnd(if w.0 == 1 { &ARROW } else { &SHEET }) { let _ = ShowWindow(a, SW_HIDE); } }
             WM_HOTKEY => (s.hooks.click)(Hit::Power),
             TRAY => match l.0 as u32 {
-                WM_LBUTTONUP => (s.hooks.click)(Hit::Power),
+                WM_LBUTTONUP => {
+                    let again = s.clicked.replace(std::time::Instant::now()).is_some_and(|t| t.elapsed().as_millis() < GetDoubleClickTime() as u128);
+                    if !again { (s.hooks.click)(Hit::Power) }
+                }
                 WM_RBUTTONUP => if let Some(hit) = menu(h, s.tray == Some(true)) { (s.hooks.click)(hit) },
                 _ => {}
             },
@@ -201,7 +206,7 @@ pub fn run(hooks: Hooks) -> Result<()> {
         SHEET.store(sheet.0 as isize, Ordering::Relaxed);
         let scale = GetDpiForWindow(h) as f32 / 96.0;
         let saved = (hooks.place)(None).filter(|p| !MonitorFromPoint(POINT_ { x: p[0], y: p[1] + 10 }, MONITOR_DEFAULTTONULL).is_invalid());
-        let mut s = Box::new(State { hooks, hits: vec![], at: saved.unwrap_or(home(scale)), scale, tray: None });
+        let mut s = Box::new(State { hooks, hits: vec![], at: saved.unwrap_or(home(scale)), scale, tray: None, clicked: None });
         TASKBAR.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
         SetWindowLongPtrW(h, GWLP_USERDATA, &mut *s as *mut _ as isize);
         redraw(h, &mut s);

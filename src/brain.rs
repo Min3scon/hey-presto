@@ -85,8 +85,8 @@ fn command(p: &Path, dir: &Path) -> Command {
 }
 
 /// Claude Code, started once and kept ready so each request skips the start-up wait.
-/// `owed` means the last answer was complete but its closing line is still to come.
-struct Warm { child: Child, input: ChildStdin, lines: Receiver<String>, turns: u32, owed: bool }
+/// `owed` means the last answer was complete but its closing line is still to come. `told` means it knows what was said before it started.
+struct Warm { child: Child, input: ChildStdin, lines: Receiver<String>, turns: u32, owed: bool, told: bool }
 
 impl Drop for Warm { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); } }
 
@@ -97,6 +97,13 @@ fn reader(r: impl Read + Send + 'static) -> Receiver<String> {
 }
 
 impl Warm {
+    /// The first request on a fresh start is the slow one, so spend it now.
+    fn ready(dir: &Path, a: &Account) -> Option<Self> {
+        let mut w = Self::start(dir, a).ok()?;
+        w.ask("Warm-up. Reply only {\"do\":\"ignore\"}", &[], &AtomicBool::new(false), &mut |_| {}).ok()?;
+        Some(w)
+    }
+
     fn start(dir: &Path, a: &Account) -> Result<Self> {
         let p = find("claude").ok_or_else(|| anyhow!("Claude Code isn't installed"))?;
         let model = if a.model.is_empty() { "claude-sonnet-5-6" } else { &a.model };
@@ -108,7 +115,7 @@ impl Warm {
         os::tie(&child);
         let input = child.stdin.take().unwrap();
         let lines = reader(child.stdout.take().unwrap());
-        Ok(Self { child, input, lines, turns: 0, owed: false })
+        Ok(Self { child, input, lines, turns: 0, owed: false, told: false })
     }
 
     fn send(&mut self, v: Value) -> Result<()> {
@@ -304,6 +311,7 @@ pub struct Brain {
     /// Accounts to leave alone until a time, after a limit or a failure.
     resting: Vec<(String, Instant, String)>,
     past: Vec<(String, String)>,
+    renewing: Arc<AtomicBool>,
     pub used: String,
 }
 
@@ -313,7 +321,7 @@ impl Brain {
         std::fs::create_dir_all(dir.join(".claude"))?;
         // Coding plugins the user may have would slow Claude down and change how it answers here.
         std::fs::write(dir.join(".claude/settings.json"), json!({"enabledPlugins": plugins().into_iter().filter(|p| !p.starts_with("project-boundary")).map(|p| (p, false)).collect::<std::collections::BTreeMap<_, _>>()}).to_string())?;
-        Ok(Self { dir, accounts, warm: Arc::default(), resting: vec![], past: vec![], used: String::new() })
+        Ok(Self { dir, accounts, warm: Arc::default(), resting: vec![], past: vec![], renewing: Arc::default(), used: String::new() })
     }
 
     pub fn set(&mut self, a: Vec<Account>) {
@@ -344,11 +352,7 @@ impl Brain {
         std::thread::spawn(move || {
             let mut w = w.lock().unwrap();
             if w.as_mut().is_some_and(|w| w.child.try_wait().ok().flatten().is_none()) { return }
-            *w = Warm::start(&dir, &a).ok().and_then(|mut w| {
-                // The first request on a fresh start is the slow one, so spend it now.
-                w.ask("Warm-up. Reply only {\"do\":\"ignore\"}", &[], &AtomicBool::new(false), &mut |_| {}).ok()?;
-                Some(w)
-            });
+            *w = Warm::ready(&dir, &a);
         });
     }
 
@@ -365,13 +369,30 @@ impl Brain {
             let r = match a.kind.as_str() {
                 "claude" => {
                     let mut w = self.warm.lock().unwrap();
-                    // A very long conversation gets slower, so begin again now and then.
-                    if w.as_mut().is_none_or(|w| w.turns > 40 || w.child.try_wait().ok().flatten().is_some()) { *w = Warm::start(&self.dir, &a).ok() }
-                    let r = match w.as_mut() { Some(w) => w.ask(text, pictures, stop, &mut tell), None => Err(anyhow!("Claude Code didn't start")) };
+                    if w.as_mut().is_none_or(|w| w.child.try_wait().ok().flatten().is_some()) { *w = Warm::start(&self.dir, &a).ok() }
+                    let r = match w.as_mut() {
+                        Some(w) => {
+                            let before = if std::mem::replace(&mut w.told, true) { String::new() } else { earlier(&self.past) };
+                            w.ask(&format!("{before}{text}"), pictures, stop, &mut tell)
+                        }
+                        None => Err(anyhow!("Claude Code didn't start")),
+                    };
                     if r.is_err() { *w = None }
+                    // Every answer makes the next one slower, so get a fresh start ready while nobody is waiting.
+                    if w.as_ref().is_some_and(|w| w.turns > 8) && !self.renewing.swap(true, Ordering::Relaxed) {
+                        let (w, dir, a, busy) = (self.warm.clone(), self.dir.clone(), a.clone(), self.renewing.clone());
+                        std::thread::spawn(move || {
+                            let new = Warm::ready(&dir, &a);
+                            let mut w = w.lock().unwrap();
+                            // It may have been switched off or replaced in the meantime.
+                            if new.is_some() && w.as_ref().is_some_and(|w| w.turns > 8) { *w = new }
+                            drop(w);
+                            busy.store(false, Ordering::Relaxed);
+                        });
+                    }
                     r
                 }
-                "key" => web(&a, &self.past, text, pictures, stop, &mut tell),
+                "key" => web(&a, &self.past[self.past.len().saturating_sub(6)..], text, pictures, stop, &mut tell),
                 _ => {
                     let before = self.past.last().map(|p| format!("(Last request: {} You did: {})\n", said(&p.0), p.1.replace('\n', " "))).unwrap_or_default();
                     once(&a, &self.dir, &format!("{before}{text}"), pictures, stop, &mut tell)
@@ -381,7 +402,7 @@ impl Brain {
                 Ok(()) => {
                     self.used = a.label().into();
                     self.past.push((format!("USER SAID: {}", said(text)), got));
-                    if self.past.len() > 6 { self.past.remove(0); }
+                    if self.past.len() > 20 { self.past.remove(0); }
                     return Ok(());
                 }
                 // Part of the job may already be done, so another AI must not start it again.
@@ -398,6 +419,13 @@ impl Brain {
         }
         bail!("{why}")
     }
+}
+
+/// The last few requests, for a conversation that has just begun.
+fn earlier(past: &[(String, String)]) -> String {
+    if past.is_empty() { return String::new() }
+    let l: Vec<String> = past.iter().map(|(u, r)| format!("They said: {}\nYou did: {}", said(u), r.trim().replace('\n', " "))).collect();
+    format!("Earlier, already dealt with:\n{}\n\nNow:\n", l.join("\n"))
 }
 
 fn said(t: &str) -> &str { t.rsplit("USER SAID: ").next().unwrap_or(t) }
@@ -440,6 +468,13 @@ mod tests {
     }
 
     const GOOD: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"do\\\":\\\"ig\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"nore\\\"}\"}}]}\n\ndata: [DONE]\n\n";
+
+    #[test]
+    fn a_fresh_start_knows_what_came_before() {
+        assert_eq!(earlier(&[]), "");
+        let e = earlier(&[("USER SAID: draw a house".into(), "{\"do\":\"draw\"}\n{\"do\":\"done\"}".into())]);
+        assert!(e.contains("They said: draw a house\nYou did: {\"do\":\"draw\"} {\"do\":\"done\"}") && e.ends_with("Now:\n") && !e.contains("USER SAID"), "{e}");
+    }
 
     #[test]
     fn moves_on_when_a_limit_is_reached_and_remembers() {

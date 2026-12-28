@@ -41,7 +41,7 @@ pub fn best_match(want: &str, names: &[&str]) -> Option<usize> {
         if s == w { return 0 }
         let words: Vec<String> = n.split_whitespace().map(squash).collect();
         if words.last() == Some(&w) { return 1 } // "chrome" is "Google Chrome"
-        if words.contains(&w) || s.starts_with(&w) && w.len() > 3 { return 2 }
+        if words.contains(&w) || w.len() > 3 && (s.starts_with(&w) || words.iter().any(|x| x.starts_with(&w))) { return 2 }
         99
     };
     names.iter().enumerate().map(|(i, n)| (score(n), n.len(), i)).filter(|x| x.0 < 99).min().map(|x| x.2)
